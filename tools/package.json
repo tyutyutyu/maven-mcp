@@ -5,11 +5,11 @@
   "license": "MIT",
   "engines": {
     "node": "26.13.1",
-    "npm": "12.2.2"
+    "npm": "12.2.3"
   },
-  "packageManager": "npm@12.2.2",
+  "packageManager": "npm@12.2.3",
   "devDependencies": {
-    "@modelcontextprotocol/inspector": "2.15.0",
-    "promptfoo": "0.125.1"
+    "@modelcontextprotocol/inspector": "2.16.0",
+    "promptfoo": "0.126.0"
   }
 }
