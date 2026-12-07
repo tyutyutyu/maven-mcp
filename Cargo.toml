@@ -22,7 +22,7 @@ cafebabe = "=0.9.0"
 flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
 clap = { version = "=4.6.10", features = ["derive"] }
 nix = { version = "=0.32.0", features = ["signal"] }
-rmcp = { version = "=3.12.0", features = ["client", "transport-child-process", "transport-io"] }
+rmcp = { version = "=3.12.1", features = ["client", "transport-child-process", "transport-io"] }
 rayon = "=1.12.0"
 quick-xml = { version = "=0.42.0", features = ["serialize"] }
 regex = "=1.13.2"
@@ -35,11 +35,11 @@ tokio-util = "=0.7.20"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 walkdir = "=2.5.1"
-zip = { version = "=9.8.2", default-features = false, features = ["deflate"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 insta = { version = "=1.49.0", features = ["json"] }
-rmcp = { version = "=3.12.0", features = ["client", "transport-child-process", "transport-io"] }
+rmcp = { version = "=3.12.1", features = ["client", "transport-child-process", "transport-io"] }
 serde_yaml_ng = "=0.10.0"
 tempfile = "=3.27.0"
 
