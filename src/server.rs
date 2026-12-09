@@ -19,6 +19,7 @@ use tokio::sync::{OwnedMutexGuard, Semaphore};
 use crate::blocking::{HeavyWork, HeavyWorkError, HeavyWorkLimits};
 use crate::build_info;
 use crate::config::Config;
+use crate::index::repository_root::{MixedRepositories, derive_repository_root};
 use crate::index::{
     ArtifactApiDiff, ArtifactHealth, ArtifactOutsideRepository, ClassDescription, ClassList,
     ClassLocation, ClassMemberMatch, ClassReference, ClassReferenceKind, DeclarationSourceLookup,
@@ -536,7 +537,17 @@ struct ResolvedClasspath {
     inputs: Option<ResolutionInputs>,
     /// The persisted classpath context of the resolution; empty without an on-disk cache.
     context: String,
+    /// The local repository root derived once from `paths`, or the error of a classpath that
+    /// mixes repositories.
+    repository_root: Result<Option<PathBuf>, MixedRepositories>,
 }
+
+/// The derived repository root and the stamped resolution inputs of a fresh classpath.
+type RootAndInputs = (
+    Result<Option<PathBuf>, MixedRepositories>,
+    Option<ResolutionInputs>,
+    OwnedMutexGuard<()>,
+);
 
 /// The serialization budget of one tool result: a result that fits one response is never
 /// rejected, and a larger one must fit the result store.
@@ -929,20 +940,25 @@ impl MavenMcpServer {
                     let classpath = cache
                         .load_classpath(&context)
                         .and_then(|payload| decode_payload::<ClasspathManifest>(&payload).ok())
-                        .and_then(|manifest| manifest.reusable_classpath(&context, &fingerprint));
+                        .and_then(|manifest| manifest.reusable_classpath(&context, &fingerprint))
+                        .map(|(paths, inputs)| {
+                            let repository_root = repository_root_for(&paths, &root, &config);
+                            (paths, inputs, repository_root)
+                        });
                     (classpath, context, ownership)
                 })
                 .await?
             }
             None => (None, String::new(), ownership),
         };
-        if let Some((paths, inputs)) = persisted {
+        if let Some((paths, inputs, repository_root)) = persisted {
             return Ok((
                 ResolvedClasspath {
                     paths,
                     persisted: true,
                     inputs: Some(inputs),
                     context,
+                    repository_root,
                 },
                 ownership,
             ));
@@ -967,35 +983,42 @@ impl MavenMcpServer {
                 None,
             ));
         }
-        let (inputs, ownership) = match self.index_cache {
-            Some(_) => {
-                self.capture_resolution_inputs(root, snapshot, &classpath.paths, started, ownership)
-                    .await?
-            }
-            None => (None, ownership),
-        };
+        let (repository_root, inputs, ownership) = self
+            .derive_root_and_capture_inputs(
+                root,
+                snapshot,
+                &classpath.paths,
+                started,
+                self.index_cache.is_some(),
+                ownership,
+            )
+            .await?;
         Ok((
             ResolvedClasspath {
                 paths: classpath.paths,
                 persisted: false,
                 inputs,
                 context,
+                repository_root,
             },
             ownership,
         ))
     }
 
-    /// Stamps every input of the classpath Maven just returned. Only inputs that were already
-    /// settled when Maven `started` describe what Maven read: a file changed during the run
-    /// or the following index build yields `None`, so that classpath is never persisted.
-    async fn capture_resolution_inputs(
+    /// Derives the local repository root of the classpath Maven just returned, once, and stamps
+    /// every input of it when `capture` is set. Only inputs that were already settled when Maven
+    /// `started` describe what Maven read: a file changed during the run or the following index
+    /// build yields `None`, so that classpath is never persisted. Both steps touch the file
+    /// system, so they run as one blocking job.
+    async fn derive_root_and_capture_inputs(
         &self,
         root: &Path,
         snapshot: &RunnerSnapshot,
         classpath: &[PathBuf],
         started: SystemTime,
+        capture: bool,
         ownership: OwnedMutexGuard<()>,
-    ) -> Result<(Option<ResolutionInputs>, OwnedMutexGuard<()>), ErrorData> {
+    ) -> Result<RootAndInputs, ErrorData> {
         let root = root.to_owned();
         let config = self.config.clone();
         let runner = Arc::clone(&snapshot.runner);
@@ -1003,18 +1026,26 @@ impl MavenMcpServer {
         let classpath = classpath.to_vec();
         self.blocking(move || {
             let repository_root = repository_root_for(&classpath, &root, &config);
-            let reactor_poms = reactor_poms(&runner);
-            let installation = runner.installation_configuration();
-            let inputs = resolution_inputs(&ResolutionSources {
-                root: &root,
-                config: &config,
-                classpath: &classpath,
-                repository_root: repository_root.as_deref(),
-                reactor_poms: &reactor_poms,
-                installation: &installation,
-            })
-            .filter(|inputs| project.was_settled_at(started) && inputs.was_settled_at(started));
-            (inputs, ownership)
+            let inputs = match (&repository_root, capture) {
+                // A mixed classpath fails the build explicitly; the inputs are not needed then.
+                (Ok(repository_root), true) => {
+                    let reactor_poms = reactor_poms(&runner);
+                    let installation = runner.installation_configuration();
+                    resolution_inputs(&ResolutionSources {
+                        root: &root,
+                        config: &config,
+                        classpath: &classpath,
+                        repository_root: repository_root.as_deref(),
+                        reactor_poms: &reactor_poms,
+                        installation: &installation,
+                    })
+                    .filter(|inputs| {
+                        project.was_settled_at(started) && inputs.was_settled_at(started)
+                    })
+                }
+                _ => None,
+            };
+            (repository_root, inputs, ownership)
         })
         .await
     }
@@ -1033,7 +1064,12 @@ impl MavenMcpServer {
             Ok(resolved) => resolved,
             Err(error) => return BuildOutcome::Failed(error),
         };
-        let repository_root = repository_root_for(&classpath.paths, root, &self.config);
+        let repository_root = match classpath.repository_root.clone() {
+            Ok(repository_root) => repository_root,
+            Err(error) => {
+                return BuildOutcome::Failed(ErrorData::invalid_params(error.to_string(), None));
+            }
+        };
         if !has_indexable_jars(&classpath.paths, root, repository_root.is_some()) {
             return BuildOutcome::Failed(ErrorData::invalid_params(
                 "Maven classpath did not contain indexable local repository JARs",
@@ -1569,26 +1605,16 @@ fn reactor_poms(runner: &MavenRunner) -> Vec<PathBuf> {
         .collect()
 }
 
-fn repository_root_for(paths: &[PathBuf], project_root: &Path, config: &Config) -> Option<PathBuf> {
-    if let Some(repository) = config.execution.execution_repository.as_ref()
-        && paths.iter().any(|path| path.starts_with(repository))
-    {
-        return Some(repository.clone());
-    }
-    paths.iter().find_map(|path| {
-        // Directory names above the project root say nothing about the repository layout.
-        let (mut root, relative) = match path.strip_prefix(project_root) {
-            Ok(relative) => (project_root.to_owned(), relative),
-            Err(_) => (PathBuf::new(), path.as_path()),
-        };
-        for component in relative.components() {
-            root.push(component.as_os_str());
-            if component.as_os_str() == "repository" {
-                return Some(root);
-            }
-        }
-        None
-    })
+fn repository_root_for(
+    paths: &[PathBuf],
+    project_root: &Path,
+    config: &Config,
+) -> Result<Option<PathBuf>, MixedRepositories> {
+    derive_repository_root(
+        paths,
+        project_root,
+        config.execution.execution_repository.as_deref(),
+    )
 }
 
 /// A classpath is indexable when it names repository artifacts below a recognized repository

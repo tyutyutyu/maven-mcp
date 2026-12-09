@@ -675,7 +675,9 @@ fn repository_poms(classpath: &[PathBuf], repository_root: Option<&Path>) -> Vec
     };
     classpath
         .iter()
-        .filter(|path| path.starts_with(repository_root))
+        .filter(|path| {
+            crate::index::repository_root::canonicalize_lenient(path).starts_with(repository_root)
+        })
         .filter_map(|path| sibling_pom(path))
         .collect()
 }

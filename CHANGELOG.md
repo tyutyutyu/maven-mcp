@@ -80,6 +80,18 @@ becomes the GitHub Release notes.
 
 ### Fixed
 
+- The project index builds for symlinked, renamed and nested local repository
+  locations. The root was the first path component named `repository`, so a symlinked
+  `~/.m2/repository`, a repository with another name (`-Dmaven.repo.local=/x/m2`) or
+  a parent directory also named `repository` made every entry unindexable or gave
+  wrong group IDs. The root is now `MAVEN_EXECUTION_REPO_PATH` when an entry lies below
+  it, otherwise the innermost directory named `repository` shared by all entries
+  (a group segment called `repository` does not move it), otherwise the common ancestor
+  of the entries' group directories, and is canonicalized. A classpath that names two
+  different `repository` directories fails with an error that names both. A repository
+  that is not named `repository` below a directory that is, a classpath spanning two
+  unnamed repositories, and a classpath whose entries all share a group prefix are
+  ambiguous: set `MAVEN_EXECUTION_REPO_PATH` there.
 - `get_maven_classpath` with `kind: "build"` now returns only the compile-scope
   classpath. It passed `-Dmdep.includeScope`, which `maven-dependency-plugin`
   ignores, so the build classpath also listed test-scope dependencies; it now

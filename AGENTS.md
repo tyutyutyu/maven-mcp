@@ -34,6 +34,10 @@ agent-specific development rules.
 - `src/config.rs`: environment configuration and request-independent limits.
 - `src/index.rs`: Maven layout recognition, JAR/ZIP processing, the in-memory
   index, and all search operations.
+- `src/index/repository_root.rs`: derives the canonical local repository root from the
+  classpath entries (configured root, innermost `repository` directory shared by all entries,
+  else the common ancestor of the group directories) and rejects a classpath that mixes
+  repositories.
 - `src/index/persisted.rs`: the persistable, stamp-validated form of one indexed JAR or
   class directory.
 - `src/index_cache.rs`: the versioned, user-private on-disk index cache (SQLite): records,
