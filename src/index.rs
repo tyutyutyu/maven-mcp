@@ -21,6 +21,7 @@ use zip::ZipArchive;
 
 mod declaration_source;
 mod persisted;
+pub(crate) mod repository_root;
 
 use declaration_source::{SliceOutcome, SourceLanguage, SourceOutline};
 pub use persisted::{PersistableRecord, PersistedRecords, SETTLED_AGE, is_settled, was_settled_at};
@@ -644,6 +645,9 @@ impl MavenIndex {
         max_source_bytes: usize,
         persisted: Option<&dyn PersistedRecords>,
     ) -> Result<ScopedIndex> {
+        // Entries are canonical below, so the root must be too.
+        let repository_root = repository_root.map(repository_root::canonicalize_lenient);
+        let repository_root = repository_root.as_deref();
         let mut jars = BTreeMap::new();
         let mut unindexed = Vec::new();
         for path in classpath {

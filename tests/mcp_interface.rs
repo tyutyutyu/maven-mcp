@@ -806,6 +806,142 @@ printf '%s\n' 'Dependencies classpath:' "$PWD/execution-repository/org/libs/help
     Ok(())
 }
 
+/// Two copies of the fixture `helper` JAR below `root`, under different top-level groups so
+/// that no group prefix is shared; returns the classpath entries Maven would print.
+fn write_alternate_repository(project: &Path, root: &Path) -> Result<Vec<PathBuf>> {
+    let helper = project.join("execution-repository/org/libs/helper/2.0/helper-2.0.jar");
+    let entries = [
+        root.join("org/libs/helper/2.0/helper-2.0.jar"),
+        root.join("net/other/copy/1.0/copy-1.0.jar"),
+    ];
+    for entry in &entries {
+        std::fs::create_dir_all(entry.parent().unwrap())?;
+        std::fs::copy(&helper, entry)?;
+    }
+    Ok(entries.to_vec())
+}
+
+fn write_classpath_wrapper(project: &Path, entries: &[PathBuf]) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let classpath = entries
+        .iter()
+        .map(|entry| entry.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
+    let wrapper = project.join("mvnw");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nprintf '%s\\n' 'Dependencies classpath:' '{classpath}'\n"),
+    )?;
+    let mut permissions = wrapper.metadata()?.permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&wrapper, permissions)?;
+    Ok(())
+}
+
+async fn indexed_jar_coordinates(client: &Client, project: &Path) -> Result<BTreeSet<String>> {
+    let classes = call(
+        client,
+        "search_classes",
+        json!({ "project_path": project.display().to_string(), "query": "Foo" }),
+    )
+    .await?;
+    Ok(classes["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["jar"]["coordinate"].as_str().unwrap().to_owned())
+        .collect())
+}
+
+async fn assert_alternate_repository_indexes(
+    root_below: &Path,
+    link_to: Option<&str>,
+) -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap();
+    let base = project.join(root_below);
+    let entries = match link_to {
+        Some(target) => {
+            let real = project.join(target);
+            let entries = write_alternate_repository(project, &real)?;
+            std::fs::create_dir_all(base.parent().unwrap())?;
+            std::os::unix::fs::symlink(&real, &base)?;
+            entries
+                .iter()
+                .map(|entry| base.join(entry.strip_prefix(&real).unwrap()))
+                .collect()
+        }
+        None => write_alternate_repository(project, &base)?,
+    };
+    write_classpath_wrapper(project, &entries)?;
+
+    let client = server.connect().await?;
+    let coordinates = indexed_jar_coordinates(&client, project).await?;
+    assert_eq!(
+        coordinates,
+        BTreeSet::from([
+            "net.other:copy:1.0".to_owned(),
+            "org.libs:helper:2.0".to_owned()
+        ])
+    );
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_index_follows_a_symlinked_local_repository() -> Result<()> {
+    assert_alternate_repository_indexes(Path::new("links/m2"), Some("store")).await
+}
+
+#[tokio::test]
+async fn scoped_index_accepts_a_local_repository_not_named_repository() -> Result<()> {
+    assert_alternate_repository_indexes(Path::new("m2repo"), None).await
+}
+
+#[tokio::test]
+async fn scoped_index_ignores_a_repository_directory_above_the_local_repository() -> Result<()> {
+    assert_alternate_repository_indexes(Path::new("repository/m2/repository"), None).await
+}
+
+#[tokio::test]
+async fn scoped_index_fails_explicitly_when_the_classpath_mixes_two_local_repositories()
+-> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap();
+    let first = project.join("one/repository");
+    let second = project.join("two/repository");
+    let mut entries = write_alternate_repository(project, &first)?;
+    entries.truncate(1);
+    entries.extend(
+        write_alternate_repository(project, &second)?
+            .into_iter()
+            .take(1),
+    );
+    write_classpath_wrapper(project, &entries)?;
+
+    let client = server.connect().await?;
+    let message = call_error(
+        &client,
+        "search_classes",
+        json!({ "project_path": project.display().to_string(), "query": "Foo" }),
+    )
+    .await;
+    assert!(
+        message.contains("more than one local repository"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&second.canonicalize()?.display().to_string()),
+        "{message}"
+    );
+
+    client.cancel().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn exact_artifact_lookups_work_when_reactor_classpath_fails() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;

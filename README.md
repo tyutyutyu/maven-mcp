@@ -443,7 +443,15 @@ They are listed under the module's coordinate, resolved from its POM, its parent
 POMs inside the project and `.mvn/maven.config` `-D` properties, so CI-friendly
 versions such as `${revision}` work; `test-classes` and `*-tests.jar` use the
 `tests` classifier, and a class directory is addressed by its project-relative
-path (for example `core/target/classes`). Artifacts present elsewhere in the same
+path (for example `core/target/classes`). The local repository is located from the
+classpath itself, wherever Maven keeps it (a symlinked or renamed directory is fine):
+`MAVEN_EXECUTION_REPO_PATH` when an entry lies below it, otherwise the innermost
+directory named `repository` shared by all entries, otherwise the common ancestor of
+their group directories. Set `MAVEN_EXECUTION_REPO_PATH` when the layout is ambiguous:
+a repository not named `repository` below a directory that is, a classpath spanning two
+unnamed repositories, or a repository not named `repository` whose entries all share a
+group prefix. A classpath that names two different `repository` directories fails with
+an error naming both. Artifacts present elsewhere in the same
 local Maven repository are never searched. If Maven selects a classpath entry that
 cannot be indexed — a missing file, a JAR outside both the local repository and the
 reactor build directories (such as a `system`-scope JAR), or a reactor output
