@@ -33,10 +33,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # The toolchain, profile and components come from rust-toolchain.toml. The cache is off:
+      # restoring and saving it costs more runner time than it saves.
       - name: Install pinned Rust toolchain
-        run: |
-          rustup toolchain install
-          rustc --version
+        uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        with:
+          inherit-toolchain: true
+          cache: false
 
       - name: Install cargo-deny
         run: cargo install cargo-deny --version 0.22.0 --locked
@@ -85,10 +88,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # The toolchain, profile and components come from rust-toolchain.toml. The cache is off:
+      # restoring and saving it costs more runner time than it saves.
       - name: Install pinned Rust toolchain
-        run: |
-          rustup toolchain install
-          rustc --version
+        uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        with:
+          inherit-toolchain: true
+          cache: false
 
       - name: Require a native build for the target
         env:
@@ -156,10 +162,13 @@ jobs:
           npm install -g "npm@${pinned_npm}"
           test "$(npm --version)" = "${pinned_npm}"
 
+      # The toolchain, profile and components come from rust-toolchain.toml. The cache is off:
+      # restoring and saving it costs more runner time than it saves.
       - name: Install pinned Rust toolchain
-        run: |
-          rustup toolchain install
-          rustc --version
+        uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        with:
+          inherit-toolchain: true
+          cache: false
 
       # npm ci installs the locked, integrity-checked Inspector and Promptfoo; the
       # Inspector CLI then lists the tools of the real binary. No provider is called.
