@@ -52,6 +52,26 @@ fn step_commands(job: &Yaml) -> String {
         .join("\n")
 }
 
+/// True when the job installs the toolchain with moonrepo/setup-rust, pinned to a commit SHA,
+/// inheriting the channel, profile and components from rust-toolchain.toml, with its cache off.
+fn installs_the_pinned_toolchain(job: &Yaml) -> bool {
+    job["steps"]
+        .as_sequence()
+        .into_iter()
+        .flatten()
+        .any(|step| {
+            let sha_pinned = step["uses"]
+                .as_str()
+                .and_then(|uses| uses.strip_prefix("moonrepo/setup-rust@"))
+                .is_some_and(|sha| sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()));
+            let with = &step["with"];
+            sha_pinned
+                && with["inherit-toolchain"].as_bool() == Some(true)
+                && with["cache"].as_bool() == Some(false)
+                && with["toolchain"].is_null()
+        })
+}
+
 #[test]
 fn developer_and_ci_rust_toolchain_is_an_exact_pin_newer_than_the_msrv() -> Result<()> {
     let toolchain = read("rust-toolchain.toml")?;
@@ -87,10 +107,8 @@ fn ci_installs_the_pinned_toolchain_and_checks_the_msrv_separately() -> Result<(
         let uses_cargo = commands.contains("cargo ") || commands.contains("scripts/");
         if uses_cargo && name.as_str() != Some("msrv") {
             assert!(
-                commands
-                    .lines()
-                    .any(|line| line.trim() == "rustup toolchain install"),
-                "job {name:?} must install the rust-toolchain.toml pin"
+                installs_the_pinned_toolchain(job),
+                "job {name:?} must install the rust-toolchain.toml pin with moonrepo/setup-rust"
             );
         }
     }
