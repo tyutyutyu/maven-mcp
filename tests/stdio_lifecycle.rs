@@ -1620,3 +1620,147 @@ async fn skipped_archive_warnings_carry_a_reason_but_no_archive_or_path() -> Res
     );
     Ok(())
 }
+
+/// Starts the server with `configure` applied, checks `initialize` and `tools/list`, runs
+/// `maven-mcp stats --json` with the same `configure` while the server is still serving and
+/// asserts that it succeeds without listing the server, then closes stdin and returns the
+/// complete stderr text.
+async fn serve_and_collect_stderr(configure: impl Fn(&mut Command)) -> Result<String> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_maven-mcp"));
+    command
+        .env("MAVEN_MCP_INDEX_CACHE", "false")
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure(&mut command);
+    let mut child = command.spawn()?;
+    let pid = u64::from(child.id().context("missing child pid")?);
+    let mut stdin = child.stdin.take().context("missing child stdin")?;
+    let stdout = child.stdout.take().context("missing child stdout")?;
+    let mut lines = BufReader::new(stdout).lines();
+    let requests = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "degraded-runtime-test", "version": "1.0" }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    ];
+    for request in requests {
+        stdin.write_all(format!("{request}\n").as_bytes()).await?;
+    }
+    for id in [1, 2] {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .context("response timed out")??
+            .context("server closed stdout early")?;
+        let response: Value = serde_json::from_str(&line)?;
+        assert_eq!(response["id"], id);
+        assert!(response.get("result").is_some(), "request {id}: {line}");
+        if id == 2 {
+            assert!(!response["result"]["tools"].as_array().unwrap().is_empty());
+        }
+    }
+    // The server is still serving: its statistics were never published.
+    let mut stats = Command::new(env!("CARGO_BIN_EXE_maven-mcp"));
+    stats
+        .env("MAVEN_MCP_INDEX_CACHE", "false")
+        .env_remove("RUST_LOG")
+        .args(["stats", "--json"]);
+    configure(&mut stats);
+    let stats_output = stats.output().await?;
+    let stats_stderr = String::from_utf8(stats_output.stderr)?;
+    assert!(
+        stats_output.status.success(),
+        "stats CLI failed: {stats_stderr}"
+    );
+    assert_eq!(
+        stats_stderr, "",
+        "a successful report writes nothing to stderr"
+    );
+    let report: Value = serde_json::from_slice(&stats_output.stdout)?;
+    assert!(
+        !reported_pids(&report).contains(&pid),
+        "the degraded instance must not be listed: {report}"
+    );
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .context("server did not stop after stdin EOF")??;
+    assert!(
+        output.status.success(),
+        "server exited with {}",
+        output.status
+    );
+    Ok(String::from_utf8(output.stderr)?)
+}
+
+fn assert_one_degradation_warning(stderr: &str, variable: &str) {
+    assert!(!stderr.contains("panic"), "unexpected panic:\n{stderr}");
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("runtime status unavailable"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "expected one warning:\n{stderr}");
+    assert!(warnings[0].contains("WARN"), "{}", warnings[0]);
+    assert!(warnings[0].contains(variable), "{}", warnings[0]);
+    assert!(warnings[0].contains("error_kind="), "{}", warnings[0]);
+}
+
+#[tokio::test]
+async fn unusable_runtime_dir_degrades_to_a_warning_and_no_statistics() -> Result<()> {
+    // A directory below a regular file cannot be created, whoever runs the test.
+    let parent = tempfile::tempdir()?;
+    let blocker = parent.path().join("not-a-directory");
+    std::fs::write(&blocker, b"")?;
+    let unusable = blocker.join("runtime");
+    let stderr = serve_and_collect_stderr(|command| {
+        command.env("MAVEN_MCP_RUNTIME_DIR", &unusable);
+    })
+    .await?;
+    assert_one_degradation_warning(&stderr, "MAVEN_MCP_RUNTIME_DIR");
+    assert!(
+        !stderr.contains(parent.path().to_str().unwrap()),
+        "the warning must not quote the path:\n{stderr}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_runtime_parent_degrades_to_a_warning() -> Result<()> {
+    let parent = tempfile::tempdir()?;
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o500))?;
+    let runtime = parent.path().join("runtime");
+    let result = serve_and_collect_stderr(|command| {
+        command.env("MAVEN_MCP_RUNTIME_DIR", &runtime);
+    })
+    .await;
+    // Restore the mode first so the temporary directory can be removed.
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700))?;
+    let stderr = result?;
+    // A privileged user can still write below a 0500 directory and registers normally.
+    if !runtime.exists() {
+        assert_one_degradation_warning(&stderr, "MAVEN_MCP_RUNTIME_DIR");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_home_degrades_to_a_warning_and_no_statistics() -> Result<()> {
+    let stderr = serve_and_collect_stderr(|command| {
+        command
+            .env_remove("HOME")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("MAVEN_MCP_RUNTIME_DIR");
+    })
+    .await?;
+    assert_one_degradation_warning(&stderr, "HOME");
+    Ok(())
+}

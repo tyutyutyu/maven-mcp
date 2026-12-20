@@ -1313,6 +1313,15 @@ therefore lags behind cache hits by at most one second, and a burst of hits
 costs one write instead of one per hit. An instance removes its file on EOF,
 SIGINT and SIGTERM.
 
+Runtime statistics are diagnostic only. When the status file cannot be created,
+because the directory is not writable or not owned by you, or because none of
+`MAVEN_MCP_RUNTIME_DIR`, `XDG_RUNTIME_DIR` and `HOME` is set, the server does not
+fail. It logs one `warn` event on stderr, `runtime status unavailable`, with an
+`error_kind` (never the path), and serves every request without publishing a
+status file. `maven-mcp stats` then does not list that instance, exactly as for an
+instance that has stopped. Set `MAVEN_MCP_RUNTIME_DIR` to a directory you own and
+restart the session to restore the statistics.
+
 Liveness is decided from Linux procfs. `maven-mcp stats` deletes a status file
 only when its process is proven gone: `/proc/<pid>` does not exist, or the PID
 now belongs to a process with a different start time (a reused PID). The file is
@@ -1871,9 +1880,11 @@ permissions; nothing needs root. The project directory must be writable, because
 Maven writes `target/`. `MAVEN_EXECUTION_REPO_PATH`, when set, must be an existing,
 writable directory. The server creates the persistent index cache
 (`MAVEN_MCP_CACHE_DIR`) and the runtime status directory (`MAVEN_MCP_RUNTIME_DIR`)
-as user-private directories. When it cannot write the cache, it logs `index cache
-is unavailable; building without it` on stderr and keeps working, but every new
-session then builds its first index cold.
+as user-private directories. When it cannot create the runtime status directory, it logs
+`runtime status unavailable` on stderr and keeps serving, but `maven-mcp stats` does
+not list that instance (see [Runtime statistics](#runtime-statistics)). When it cannot
+write the cache, it logs `index cache is unavailable; building without it` on stderr
+and keeps working, but every new session then builds its first index cold.
 
 **Source artifacts.** `get_class_source`, `search_source` and
 `get_declaration_source` read `-sources.jar` files from the local repository. An

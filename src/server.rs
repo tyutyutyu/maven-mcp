@@ -520,7 +520,8 @@ pub struct MavenMcpServer {
     projects: Arc<Mutex<ProjectCache>>,
     /// The on-disk index cache shared with other processes, unless disabled.
     index_cache: Option<Arc<PersistentIndexCache>>,
-    runtime_status: Arc<RuntimeStatusPublisher>,
+    /// `None` when registration failed at startup; statistics are diagnostic only.
+    runtime_status: Option<Arc<RuntimeStatusPublisher>>,
     /// Oversized tool results awaiting `read_tool_result_page`; process memory only.
     results: Arc<Mutex<ResultStore>>,
     tool_router: ToolRouter<Self>,
@@ -584,8 +585,7 @@ fn artifact_lookup_error(error: anyhow::Error) -> ErrorData {
 
 impl MavenMcpServer {
     pub fn new(config: Config) -> Self {
-        let runtime_status = RuntimeStatusPublisher::register(&config)
-            .expect("runtime status registration must be writable");
+        let runtime_status = register_runtime_status(&config);
         let projects = ProjectCache::new(CacheLimits {
             max_indexes: config.max_project_indexes,
             max_runners: config.max_project_indexes.saturating_mul(RUNNERS_PER_INDEX),
@@ -609,7 +609,7 @@ impl MavenMcpServer {
             heavy_work,
             projects: Arc::new(Mutex::new(projects)),
             index_cache,
-            runtime_status: Arc::new(runtime_status),
+            runtime_status,
             results: Arc::new(Mutex::new(results)),
             tool_router: deferrable_tool_router(Self::tool_router()),
         }
@@ -686,7 +686,9 @@ impl MavenMcpServer {
     /// the server stops.
     pub fn shutdown(&self) {
         self.heavy_work.shutdown();
-        self.runtime_status.close();
+        if let Some(status) = &self.runtime_status {
+            status.close();
+        }
     }
 
     /// Runs blocking index, archive or file work outside the async runtime within the bounded
@@ -841,7 +843,7 @@ impl MavenMcpServer {
                     self.publish_runtime_status();
                     let mut build = BuildStatusGuard {
                         projects: Arc::downgrade(&self.projects),
-                        status: Arc::downgrade(&self.runtime_status),
+                        status: self.runtime_status.as_ref().map(Arc::downgrade),
                         cell,
                         owner,
                         awaiting: true,
@@ -1390,22 +1392,27 @@ impl MavenMcpServer {
     }
 
     fn publish_runtime_status(&self) {
-        publish_runtime_status(&self.projects, &self.runtime_status);
+        if let Some(status) = &self.runtime_status {
+            publish_runtime_status(&self.projects, status);
+        }
     }
 
     /// A cache hit does not write the status file: hits are coalesced into one write at most
     /// [`crate::runtime_stats::HIT_PUBLICATION_DELAY`] after the previous write.
     fn publish_runtime_status_after_hit(&self) {
-        let Some(delay) = self.runtime_status.record_hit() else {
+        let Some(status) = &self.runtime_status else {
+            return;
+        };
+        let Some(delay) = status.record_hit() else {
             return;
         };
         let runtime = match tokio::runtime::Handle::try_current() {
             Ok(runtime) if !delay.is_zero() => runtime,
-            _ => return flush_runtime_hits(&self.projects, &self.runtime_status),
+            _ => return flush_runtime_hits(&self.projects, status),
         };
         // Weak handles: a pending write must not keep a stopped server's state alive.
         let projects = Arc::downgrade(&self.projects);
-        let status = Arc::downgrade(&self.runtime_status);
+        let status = Arc::downgrade(status);
         runtime.spawn(async move {
             tokio::time::sleep(delay).await;
             if let (Some(projects), Some(status)) = (projects.upgrade(), status.upgrade()) {
@@ -1421,7 +1428,7 @@ impl MavenMcpServer {
 /// released the build owner, so the status shows the real state without a further request.
 struct BuildStatusGuard {
     projects: Weak<Mutex<ProjectCache>>,
-    status: Weak<RuntimeStatusPublisher>,
+    status: Option<Weak<RuntimeStatusPublisher>>,
     cell: BuildCell,
     owner: BuildOwner,
     /// The request is still waiting for the build; cleared once the outcome is known.
@@ -1444,10 +1451,28 @@ impl Drop for BuildStatusGuard {
         runtime.spawn(async move {
             drop(owner.lock().await);
             drop(owner);
-            if let (Some(projects), Some(status)) = (projects.upgrade(), status.upgrade()) {
+            let status = status.and_then(|status| status.upgrade());
+            if let (Some(projects), Some(status)) = (projects.upgrade(), status) {
                 publish_runtime_status(&projects, &status);
             }
         });
+    }
+}
+
+/// Registers the runtime status file. Statistics are diagnostic only, so a failure is one
+/// warning and the server continues without them. The event carries a closed `error_kind`,
+/// never the error text, which can quote the directory path.
+fn register_runtime_status(config: &Config) -> Option<Arc<RuntimeStatusPublisher>> {
+    match RuntimeStatusPublisher::register(config) {
+        Ok(publisher) => Some(Arc::new(publisher)),
+        Err(error) => {
+            tracing::warn!(
+                error_kind = %error_category(&error),
+                "runtime status unavailable; serving without `maven-mcp stats` data; \
+                 set MAVEN_MCP_RUNTIME_DIR (or XDG_RUNTIME_DIR, or HOME) to a directory you own"
+            );
+            None
+        }
     }
 }
 

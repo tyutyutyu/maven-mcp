@@ -309,7 +309,25 @@ fn remove_status_file(path: &Path) {
 }
 
 pub fn read_runtime_report() -> Result<RuntimeReport> {
-    read_runtime_report_from(Path::new(PROC_ROOT), &runtime_dir()?)
+    let proc_root = Path::new(PROC_ROOT);
+    match runtime_dir() {
+        Ok(directory) => read_runtime_report_from(proc_root, &directory),
+        // No instance can have published a status without a runtime directory, so the
+        // report is empty rather than an error.
+        Err(error) if error.is::<RuntimeDirUnresolved>() => {
+            ensure_procfs(proc_root)?;
+            Ok(empty_report())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn empty_report() -> RuntimeReport {
+    RuntimeReport {
+        schema_version: RUNTIME_SCHEMA_VERSION,
+        instances: Vec::new(),
+        unknown_instances: 0,
+    }
 }
 
 /// Lists the instances whose status files belong to live processes. Only a process proven
@@ -317,15 +335,15 @@ pub fn read_runtime_report() -> Result<RuntimeReport> {
 /// whose process liveness is unknown is kept and counted.
 fn read_runtime_report_from(proc_root: &Path, directory: &Path) -> Result<RuntimeReport> {
     ensure_procfs(proc_root)?;
-    let mut report = RuntimeReport {
-        schema_version: RUNTIME_SCHEMA_VERSION,
-        instances: Vec::new(),
-        unknown_instances: 0,
-    };
+    let mut report = empty_report();
     if !directory.is_dir() {
         return Ok(report);
     }
-    for entry in fs::read_dir(directory)? {
+    // A directory that exists but cannot be listed holds no status this reader can see.
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Ok(report);
+    };
+    for entry in entries {
         let path = entry?.path();
         if path.extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
@@ -474,6 +492,18 @@ pub fn unix_ms() -> u128 {
         .unwrap_or_default()
 }
 
+/// None of `MAVEN_MCP_RUNTIME_DIR`, `XDG_RUNTIME_DIR` and `HOME` is set.
+#[derive(Debug)]
+pub(crate) struct RuntimeDirUnresolved;
+
+impl std::fmt::Display for RuntimeDirUnresolved {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("HOME is required for maven-mcp runtime stats")
+    }
+}
+
+impl std::error::Error for RuntimeDirUnresolved {}
+
 fn runtime_dir() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("MAVEN_MCP_RUNTIME_DIR") {
         return Ok(PathBuf::from(path));
@@ -481,7 +511,7 @@ fn runtime_dir() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("XDG_RUNTIME_DIR") {
         return Ok(PathBuf::from(path).join("maven-mcp"));
     }
-    let home = std::env::var_os("HOME").context("HOME is required for maven-mcp runtime stats")?;
+    let home = std::env::var_os("HOME").ok_or(RuntimeDirUnresolved)?;
     Ok(PathBuf::from(home).join(".cache/maven-mcp/runtime"))
 }
 
