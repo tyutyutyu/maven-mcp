@@ -18,6 +18,9 @@ fn cause_category(cause: &(dyn std::error::Error + 'static)) -> Option<&'static 
     if cause.is::<crate::blocking::Cancelled>() {
         return Some("cancelled");
     }
+    if cause.is::<crate::runtime_stats::RuntimeDirUnresolved>() {
+        return Some("runtime_dir_unresolved");
+    }
     if cause.is::<zip::result::ZipError>() {
         return Some("archive_format");
     }

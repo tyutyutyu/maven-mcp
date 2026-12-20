@@ -283,6 +283,21 @@ fn stale_cleanup_removes_a_status_that_still_holds_the_dead_instance() {
 }
 
 #[test]
+fn report_of_an_unlistable_runtime_directory_is_empty() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = TempDir::new().unwrap();
+    fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o000)).unwrap();
+
+    let report = read_runtime_report_from(Path::new(PROC_ROOT), runtime.path());
+
+    fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let report = report.unwrap();
+    assert!(report.instances.is_empty());
+    assert_eq!(report.unknown_instances, 0);
+}
+
+#[test]
 fn report_of_a_missing_runtime_directory_is_empty() {
     let parent = TempDir::new().unwrap();
 

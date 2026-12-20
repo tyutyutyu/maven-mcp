@@ -86,6 +86,9 @@ fn library_errors_map_to_closed_categories() {
     let cancelled = anyhow::Error::new(crate::blocking::Cancelled);
     assert_eq!(error_category(&cancelled), "cancelled");
 
+    let unresolved = anyhow::Error::new(crate::runtime_stats::RuntimeDirUnresolved);
+    assert_eq!(error_category(&unresolved), "runtime_dir_unresolved");
+
     let class = cafebabe::parse_class(&[0, 1, 2]).expect_err("invalid class file");
     assert_eq!(error_category(&anyhow::Error::new(class)), "class_format");
 

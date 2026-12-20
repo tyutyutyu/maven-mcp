@@ -80,6 +80,10 @@ becomes the GitHub Release notes.
 
 ### Fixed
 
+- A runtime status directory that cannot be used (`MAVEN_MCP_RUNTIME_DIR` or
+  `XDG_RUNTIME_DIR` not writable or not owned by you, or no `HOME`) no longer panics at
+  startup. The server logs one `warn` event with an `error_kind`, names the variables to
+  set, and serves requests without publishing `maven-mcp stats` data.
 - The project index builds for symlinked, renamed and nested local repository
   locations. The root was the first path component named `repository`, so a symlinked
   `~/.m2/repository`, a repository with another name (`-Dmaven.repo.local=/x/m2`) or
