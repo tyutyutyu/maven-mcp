@@ -5,19 +5,19 @@ expression: execution.response
 {
   "results": [
     {
-      "content_kind": "text",
-      "entry": "META-INF/services/org.example.Service",
       "jar": {
-        "artifact_id": "resource-fixture",
-        "class_count": 0,
         "coordinate": "org.libs:resource-fixture:1.0",
-        "entry_count": 3,
         "group_id": "org.libs",
+        "artifact_id": "resource-fixture",
+        "version": "1.0",
         "path": "org/libs/resource-fixture/1.0/resource-fixture-1.0.jar",
-        "version": "1.0"
+        "class_count": 0,
+        "entry_count": 3
       },
-      "original_size": 21,
+      "entry": "META-INF/services/org.example.Service",
+      "content_kind": "text",
       "text": "org.example.Provider\n",
+      "original_size": 21,
       "truncated": false
     }
   ]

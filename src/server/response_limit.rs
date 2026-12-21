@@ -30,7 +30,7 @@ const MARKER_PROPERTY: &str = "deferred_result";
 /// The widest character a stored JSON text can contain, measured as a page fragment.
 const WIDEST_FRAGMENT_CHARACTER: char = '\u{10FFFF}';
 
-const DEFERRED_INSTRUCTION: &str = "This tool result is larger than one MCP response may be (MAX_MCP_RESPONSE_BYTES), so it was stored in this server process instead of being returned. Call read_tool_result_page with the same project_path and this result_id and no cursor, then call it again with each returned next_cursor until complete is true. Concatenating every fragment in order yields the original structured JSON of this tool exactly. The result_id is valid only in this server process and expires 300 seconds after this response; older results may be evicted earlier.";
+const DEFERRED_INSTRUCTION: &str = "This tool result is larger than one MCP response may be (MAX_MCP_RESPONSE_BYTES), so it was stored in this server process instead of being returned. Call read_tool_result_page with the same project_path and this result_id and no cursor, then call it again with each returned next_cursor until complete is true. Concatenating every fragment in order yields the original structured JSON of this tool exactly. The result_id is valid only in this server process and expires 300 seconds after this response or after the last successful page read, and never later than 1800 seconds after this response; older results may be evicted earlier.";
 
 /// Serialization budget of one tool result; set from the server configuration.
 static RESULT_SERIALIZATION_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -152,14 +152,94 @@ pub struct DeferredResult {
     pub read_with: String,
     #[schemars(description = "Seconds until the stored result expires")]
     pub expires_in_seconds: u64,
+    #[schemars(
+        description = "Small summary of the stored result, so the outcome is visible without paging: top-level booleans, numbers and short strings, small top-level objects such as summary, <field>_count for each top-level array, and build_outcome, run_status and exit_code of a Maven-backed result. Omitted when it would not fit the response limit"
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<JsonObject>,
     #[schemars(description = "How to read the stored result")]
     pub instruction: String,
+}
+
+/// Largest serialized size of a marker preview.
+const PREVIEW_MAX_BYTES: usize = 1024;
+/// Largest serialized size of one top-level preview value.
+const PREVIEW_VALUE_MAX_BYTES: usize = 256;
+
+/// The preview of a structured result: the scalar and small object fields at its top level
+/// in declaration order, array lengths as `<field>_count`, and the classification of a Maven
+/// run under `build`. It never contains more than [`PREVIEW_MAX_BYTES`] serialized bytes.
+pub(super) fn result_preview(structured: &Value) -> JsonObject {
+    let mut preview = JsonObject::new();
+    let Value::Object(fields) = structured else {
+        return preview;
+    };
+    let mut bytes = 2;
+    for (key, value) in fields {
+        let entries = match value {
+            Value::Array(items) => vec![(format!("{key}_count"), Value::from(items.len()))],
+            Value::Object(build) if key == "build" => build_preview(build),
+            Value::Null => Vec::new(),
+            other if serialized_size_within(other, PREVIEW_VALUE_MAX_BYTES).is_some() => {
+                vec![(key.clone(), other.clone())]
+            }
+            _ => Vec::new(),
+        };
+        for (name, value) in entries {
+            let size =
+                serialized_size_within(&value, PREVIEW_VALUE_MAX_BYTES).unwrap_or(usize::MAX);
+            let cost = name.len() + size + 4;
+            if size <= PREVIEW_VALUE_MAX_BYTES && bytes + cost <= PREVIEW_MAX_BYTES {
+                bytes += cost;
+                preview.insert(name, value);
+            }
+        }
+    }
+    preview
+}
+
+/// Serialized size of `value` when it is at most `limit` bytes; serialization stops at the
+/// limit, so a large value is neither cloned nor fully serialized.
+fn serialized_size_within(value: &Value, limit: usize) -> Option<usize> {
+    struct Counter {
+        size: usize,
+        limit: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.size += buffer.len();
+            if self.size > self.limit {
+                return Err(std::io::Error::other("over the limit"));
+            }
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter { size: 0, limit };
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.size)
+}
+
+fn build_preview(build: &JsonObject) -> Vec<(String, Value)> {
+    let run = build.get("run").and_then(Value::as_object);
+    [
+        ("build_outcome", build.get("outcome")),
+        ("run_status", run.and_then(|run| run.get("status"))),
+        ("exit_code", run.and_then(|run| run.get("exit_code"))),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.map(|value| (name.to_owned(), value.clone())))
+    .collect()
 }
 
 pub(super) fn deferred_marker(
     tool: &str,
     result_id: String,
     total_bytes: usize,
+    preview: Option<JsonObject>,
 ) -> DeferredResultMarker {
     DeferredResultMarker {
         deferred_result: DeferredResult {
@@ -168,6 +248,7 @@ pub(super) fn deferred_marker(
             total_bytes,
             read_with: READ_PAGE_TOOL.to_owned(),
             expires_in_seconds: STORED_RESULT_TTL.as_secs(),
+            preview,
             instruction: DEFERRED_INSTRUCTION.to_owned(),
         },
     }
@@ -303,6 +384,7 @@ pub(super) fn validate_response_limit(
         &"t".repeat(longest_tool_name),
         longest_result_id(),
         max_result_bytes,
+        None,
     );
     let marker_bytes = serialized_response_len(&marker)?;
     if marker_bytes > max_response_bytes {

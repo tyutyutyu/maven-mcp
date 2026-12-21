@@ -2,8 +2,10 @@
 //!
 //! A stored result is the exact structured JSON text of one tool call, bound to the canonical
 //! project root of that call. It is readable only through `read_tool_result_page` with the
-//! same project, at most [`STORED_RESULT_TTL`] after it was stored, and only while it has not
-//! been evicted. Eviction is strictly oldest first across every project. Nothing is written to
+//! same project, only while it has not been evicted and has not expired. A result expires
+//! [`STORED_RESULT_TTL`] after it was stored or last read page by page (every successful page
+//! read extends it), and never later than [`MAX_STORED_RESULT_LIFETIME`] after it was stored.
+//! Eviction by count or bytes is strictly oldest stored first across every project. Nothing is written to
 //! disk, logged, or published in the runtime status; a restart forgets every result.
 
 use std::{
@@ -16,8 +18,10 @@ use std::{
 
 /// Results retained at the same time, across every project.
 pub(super) const MAX_STORED_RESULTS: usize = 16;
-/// How long a stored result stays readable after it was stored.
+/// How long a stored result stays readable after it was stored or last read.
 pub(super) const STORED_RESULT_TTL: Duration = Duration::from_secs(300);
+/// The longest a stored result stays readable after it was stored, however often it is read.
+pub(super) const MAX_STORED_RESULT_LIFETIME: Duration = Duration::from_secs(1800);
 
 /// A result whose retained size alone exceeds the store's byte budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +35,15 @@ struct StoredResult {
     project_root: PathBuf,
     json: Arc<str>,
     stored_at: Instant,
+    last_read_at: Instant,
     retained_bytes: usize,
+}
+
+impl StoredResult {
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_read_at) >= STORED_RESULT_TTL
+            || now.saturating_duration_since(self.stored_at) >= MAX_STORED_RESULT_LIFETIME
+    }
 }
 
 pub(super) struct ResultStore {
@@ -100,6 +112,7 @@ impl ResultStore {
             project_root: project_root.to_owned(),
             json: Arc::from(json),
             stored_at: now,
+            last_read_at: now,
             retained_bytes,
         });
         Ok(id)
@@ -115,6 +128,19 @@ impl ResultStore {
             .map(|entry| Arc::clone(&entry.json))
     }
 
+    /// Extends the expiry of `id` after a successful page read; the maximum lifetime since it
+    /// was stored still applies. Does nothing for an unknown, expired or other-project result.
+    pub(super) fn extend(&mut self, id: &str, project_root: &Path, now: Instant) {
+        self.expire(now);
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == id && entry.project_root == project_root)
+        {
+            entry.last_read_at = now;
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -126,11 +152,16 @@ impl ResultStore {
     }
 
     fn expire(&mut self, now: Instant) {
-        while self.entries.front().is_some_and(|entry| {
-            now.saturating_duration_since(entry.stored_at) >= STORED_RESULT_TTL
-        }) {
-            self.evict_oldest();
-        }
+        // Reads extend single results, so expiry is no longer ordered by insertion.
+        let mut retained_bytes = 0;
+        self.entries.retain(|entry| {
+            let keep = !entry.expired(now);
+            if keep {
+                retained_bytes += entry.retained_bytes;
+            }
+            keep
+        });
+        self.retained_bytes = retained_bytes;
     }
 
     fn evict_oldest(&mut self) {

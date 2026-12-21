@@ -86,6 +86,26 @@ becomes the GitHub Release notes.
   documented closed enum (`success`, `failure`, `skipped`) with the same string
   values.
 
+### Changed
+
+- **Behavior change:** Maven-backed tools (`run_maven`, `run_maven_lifecycle`,
+  `run_maven_test`, `get_effective_pom`, `get_dependency_tree`,
+  `get_maven_classpath`, `explain_dependency_resolution`) return only the last
+  4096 bytes of `stdout` and `stderr` of a successful run by default, and
+  `stdout_truncated`/`stderr_truncated` report the shortening. Failures,
+  timeouts and runner errors keep the full bounded output. The new optional
+  `output` request field (`none`, `tail`, `full`) selects the amount; `full`
+  restores the earlier output.
+- Tool results list their fields in declaration order instead of alphabetical
+  order (`serde_json` `preserve_order`), and `build.run` lists `stdout` and
+  `stderr` after its status fields, so a paged Maven-backed result shows
+  `report_status`, `summary` and `failures` before raw output. Parsed JSON is
+  unaffected.
+- A `deferred_result` marker carries an optional `preview` object (outcome,
+  status, summary and array counts), and every successful `read_tool_result_page`
+  call extends the result's expiry by 300 seconds, up to 1800 seconds after it
+  was stored.
+
 ### Fixed
 
 - A runtime status directory that cannot be used (`MAVEN_MCP_RUNTIME_DIR` or

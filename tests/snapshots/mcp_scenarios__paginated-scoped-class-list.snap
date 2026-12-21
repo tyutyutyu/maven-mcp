@@ -5,20 +5,20 @@ expression: execution.response
 {
   "results": [
     {
+      "jar": {
+        "coordinate": "org.libs:helper:2.0",
+        "group_id": "org.libs",
+        "artifact_id": "helper",
+        "version": "2.0",
+        "path": "org/libs/helper/2.0/helper-2.0.jar",
+        "class_count": 2,
+        "entry_count": 2
+      },
+      "total": 2,
+      "offset": 1,
       "classes": [
         "org.libs.ScopedOnly"
-      ],
-      "jar": {
-        "artifact_id": "helper",
-        "class_count": 2,
-        "coordinate": "org.libs:helper:2.0",
-        "entry_count": 2,
-        "group_id": "org.libs",
-        "path": "org/libs/helper/2.0/helper-2.0.jar",
-        "version": "2.0"
-      },
-      "offset": 1,
-      "total": 2
+      ]
     }
   ]
 }

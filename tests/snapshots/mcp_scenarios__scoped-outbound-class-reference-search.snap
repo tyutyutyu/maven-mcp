@@ -5,19 +5,19 @@ expression: execution.response
 {
   "results": [
     {
-      "kind": "class",
       "source_class": "org.example.Foo",
       "source_jar": {
-        "artifact_id": "helper",
-        "class_count": 2,
         "coordinate": "org.libs:helper:2.0",
-        "entry_count": 2,
         "group_id": "org.libs",
+        "artifact_id": "helper",
+        "version": "2.0",
         "path": "org/libs/helper/2.0/helper-2.0.jar",
-        "version": "2.0"
+        "class_count": 2,
+        "entry_count": 2
       },
-      "target_artifacts": [],
-      "target_owner": "java.lang.Object"
+      "target_owner": "java.lang.Object",
+      "kind": "class",
+      "target_artifacts": []
     }
   ]
 }

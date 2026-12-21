@@ -453,6 +453,33 @@ async fn enforces_timeout_and_output_limits() {
 }
 
 #[tokio::test]
+async fn the_default_tail_of_a_successful_run_beyond_the_capture_limit_is_the_end_of_the_stream() {
+    let (_root, mut config) = wrapper_project(
+        "#!/bin/sh\nprintf 'abcdefghijklmnopqrstuvwxyz'\nprintf 'ABCDEFGHIJKLMNOPQRSTUVWXYZ-final-line' >&2\nexit 0\n",
+    );
+    config.max_output_bytes = 8;
+    let runner = MavenRunner::discover(&config).unwrap();
+    let invocation = MavenInvocation {
+        phase: LifecyclePhase::Compile,
+        module: None,
+        also_make: false,
+    };
+
+    let mut full = runner.run(&invocation).await;
+    assert_eq!(full.status, MavenRunStatus::Success);
+    assert_eq!(full.stdout, "abcdefgh", "the captured prefix");
+    assert!(full.stdout_truncated && full.stderr_truncated);
+    let mut tail = full.clone();
+    full.apply_output(MavenOutputMode::Full);
+    assert_eq!(full.stdout, "abcdefgh");
+
+    tail.apply_output(MavenOutputMode::default());
+    assert_eq!(tail.stdout, "stuvwxyz", "the end of the captured stream");
+    assert_eq!(tail.stderr, "nal-line", "the end of the captured stream");
+    assert!(tail.stdout_truncated && tail.stderr_truncated);
+}
+
+#[tokio::test]
 async fn classifies_compile_and_verify_test_failures_from_real_child_processes() {
     let (_root, compile_config) = wrapper_project(
         "#!/bin/sh\nprintf '%s\n' '[ERROR] COMPILATION ERROR' '[ERROR] src/Foo.java:[1,1] missing symbol' >&2\nexit 1\n",
@@ -499,6 +526,7 @@ fn explains_offline_artifact_resolution_without_misclassifying_other_runs() {
             stdout_truncated: false,
             stderr_truncated: false,
             redaction_count: 0,
+            stream_tails: StreamTails::default(),
         });
     let notice = offline_failure
         .policy_notice
@@ -517,6 +545,7 @@ fn explains_offline_artifact_resolution_without_misclassifying_other_runs() {
         stdout_truncated: false,
         stderr_truncated: false,
         redaction_count: 0,
+        stream_tails: StreamTails::default(),
     });
     assert_eq!(unrelated_failure.policy_notice, None);
 
@@ -530,6 +559,7 @@ fn explains_offline_artifact_resolution_without_misclassifying_other_runs() {
         stdout_truncated: false,
         stderr_truncated: false,
         redaction_count: 0,
+        stream_tails: StreamTails::default(),
     });
     assert_eq!(successful_run.policy_notice, None);
 }
@@ -1247,6 +1277,7 @@ fn classifies_compiler_test_and_reactor_results() {
             stdout_truncated: false,
             stderr_truncated: false,
             redaction_count: 1,
+            stream_tails: StreamTails::default(),
         });
     assert_eq!(compilation.outcome, MavenBuildOutcome::CompilationError);
     assert_eq!(compilation.compiler_diagnostics.len(), 2);
@@ -1274,6 +1305,7 @@ fn classifies_compiler_test_and_reactor_results() {
         stdout_truncated: false,
         stderr_truncated: false,
         redaction_count: 0,
+        stream_tails: StreamTails::default(),
     });
     assert_eq!(tests.outcome, MavenBuildOutcome::TestFailure);
 }
@@ -1465,4 +1497,99 @@ fn effective_pom_masks_sensitive_properties_and_keeps_other_values() {
     );
     assert_eq!(properties["java.version"], "21");
     assert_eq!(properties["encoding"], "UTF-8");
+}
+
+fn run_with_output(status: MavenRunStatus, stdout: &str, stderr: &str) -> MavenRunResult {
+    MavenRunResult {
+        status,
+        exit_code: Some(0),
+        duration_ms: 1,
+        timed_out: false,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        redaction_count: 0,
+        stream_tails: StreamTails::default(),
+        stdout: stdout.to_owned(),
+        stderr: stderr.to_owned(),
+    }
+}
+
+#[test]
+fn the_default_output_keeps_a_character_aligned_tail_of_a_successful_run() {
+    let long = format!("start{}end", "ő".repeat(MAVEN_OUTPUT_TAIL_BYTES));
+    let mut run = run_with_output(MavenRunStatus::Success, &long, "short");
+
+    run.apply_output(MavenOutputMode::default());
+
+    assert!(run.stdout.len() <= MAVEN_OUTPUT_TAIL_BYTES);
+    assert!(run.stdout.len() >= MAVEN_OUTPUT_TAIL_BYTES - 1);
+    assert!(run.stdout.ends_with("end"));
+    assert!(long.ends_with(&run.stdout));
+    assert!(run.stdout_truncated, "a shortened stream is reported");
+    assert_eq!(run.stderr, "short");
+    assert!(!run.stderr_truncated);
+}
+
+#[test]
+fn failures_keep_the_full_bounded_output_unless_none_is_requested() {
+    let long = "x".repeat(MAVEN_OUTPUT_TAIL_BYTES * 3);
+    for status in [
+        MavenRunStatus::BuildFailure,
+        MavenRunStatus::Timeout,
+        MavenRunStatus::RunnerError,
+    ] {
+        let mut tail = run_with_output(status.clone(), &long, &long);
+        tail.apply_output(MavenOutputMode::Tail);
+        assert_eq!(tail.stdout, long);
+        assert_eq!(tail.stderr, long);
+        assert!(!tail.stdout_truncated && !tail.stderr_truncated);
+
+        let mut none = run_with_output(status, &long, &long);
+        none.apply_output(MavenOutputMode::Omit);
+        assert!(none.stdout.is_empty() && none.stderr.is_empty());
+        assert!(none.stdout_truncated && none.stderr_truncated);
+    }
+}
+
+#[test]
+fn full_keeps_everything_and_none_leaves_empty_streams_accurate() {
+    let long = "x".repeat(MAVEN_OUTPUT_TAIL_BYTES * 2);
+    let mut full = run_with_output(MavenRunStatus::Success, &long, &long);
+    full.apply_output(MavenOutputMode::Full);
+    assert_eq!(full.stdout, long);
+    assert!(!full.stdout_truncated);
+
+    let mut none = run_with_output(MavenRunStatus::Success, &long, "");
+    none.apply_output(MavenOutputMode::Omit);
+    assert!(none.stdout.is_empty());
+    assert!(none.stdout_truncated);
+    assert!(!none.stderr_truncated, "an empty stream lost nothing");
+}
+
+#[test]
+fn an_already_truncated_stream_stays_truncated_after_the_selector() {
+    let mut run = run_with_output(MavenRunStatus::Success, "short", "");
+    run.stdout_truncated = true;
+
+    run.apply_output(MavenOutputMode::Tail);
+
+    assert!(run.stdout_truncated);
+}
+
+#[test]
+fn the_selector_keeps_the_classification_derived_from_the_full_output() {
+    let stdout = format!(
+        "[ERROR] Foo.java:[1,1] COMPILATION ERROR{}",
+        "x".repeat(10_000)
+    );
+    let mut build =
+        MavenBuildResult::from_run(run_with_output(MavenRunStatus::BuildFailure, &stdout, ""));
+    let outcome = build.outcome.clone();
+    let diagnostics = build.compiler_diagnostics.clone();
+
+    build.apply_output(MavenOutputMode::Omit);
+
+    assert_eq!(build.outcome, outcome);
+    assert_eq!(build.compiler_diagnostics, diagnostics);
+    assert!(build.run.stdout.is_empty());
 }
