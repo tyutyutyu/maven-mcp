@@ -34,7 +34,7 @@ tokio = { version = "=1.54.2", features = ["io-util", "macros", "net", "process"
 tokio-util = "=0.7.20"
 tracing = "=0.1.45"
 tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
-walkdir = "=2.5.1"
+walkdir = "=3.1.1"
 zip = { version = "=9.10.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
