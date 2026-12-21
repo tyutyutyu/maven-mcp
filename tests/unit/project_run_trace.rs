@@ -14,6 +14,7 @@ fn run_result(status: MavenRunStatus, exit_code: Option<i32>) -> MavenRunResult 
         stdout_truncated: true,
         stderr_truncated: false,
         redaction_count: 3,
+        stream_tails: super::super::StreamTails::default(),
     }
 }
 

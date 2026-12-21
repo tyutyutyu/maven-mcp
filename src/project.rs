@@ -122,6 +122,38 @@ pub enum MavenRunStatus {
     RunnerError,
 }
 
+/// Bytes of each Maven output stream that the default `output` selector (`tail`) keeps from a
+/// successful run.
+pub const MAVEN_OUTPUT_TAIL_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "How much raw Maven output to return: none (omit stdout and stderr), tail (default: the last 4096 bytes of each stream of a successful run; a build_failure, timeout or runner_error run keeps its full bounded output) or full (the full bounded output)"
+)]
+pub enum MavenOutputMode {
+    #[serde(rename = "none")]
+    Omit,
+    #[default]
+    Tail,
+    Full,
+}
+
+/// Keeps the last `keep` bytes of `text`, cut at a character boundary; whether text was dropped.
+fn shorten_to_tail(text: &mut String, keep: usize) -> bool {
+    if text.len() <= keep {
+        return false;
+    }
+    let mut start = text.len() - keep;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text.drain(..start);
+    true
+}
+
+/// Field order is the serialized order: the status and flags come before the raw output, so a
+/// paged result shows them first.
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct MavenRunResult {
     #[schemars(description = "How the Maven process ended")]
@@ -131,17 +163,55 @@ pub struct MavenRunResult {
     pub duration_ms: u64,
     #[schemars(description = "The run reached MAVEN_TIMEOUT_SECONDS and was stopped")]
     pub timed_out: bool,
-    pub stdout: String,
-    pub stderr: String,
     #[schemars(
-        description = "stdout reached MAX_MAVEN_OUTPUT_BYTES and was cut; the output is a partial result"
+        description = "The returned stdout is partial: it reached MAX_MAVEN_OUTPUT_BYTES and was cut, or the output selector shortened it"
     )]
     pub stdout_truncated: bool,
     #[schemars(
-        description = "stderr reached MAX_MAVEN_OUTPUT_BYTES and was cut; the output is a partial result"
+        description = "The returned stderr is partial: it reached MAX_MAVEN_OUTPUT_BYTES and was cut, or the output selector shortened it"
     )]
     pub stderr_truncated: bool,
     pub redaction_count: usize,
+    pub stdout: String,
+    pub stderr: String,
+    /// The redacted end of a stream that a successful run wrote beyond the capture limit; the
+    /// `tail` selector prefers it over the end of the captured prefix. Never serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub stream_tails: StreamTails,
+}
+
+/// The true end of each Maven stream whose output exceeded `MAX_MAVEN_OUTPUT_BYTES` in a
+/// successful run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamTails {
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+}
+
+impl MavenRunResult {
+    /// Applies the `output` selector. `tail` shortens only a successful run, so the output of a
+    /// failure, timeout or runner error stays complete; `none` empties both streams. A stream
+    /// that was shortened is reported as truncated.
+    pub fn apply_output(&mut self, mode: MavenOutputMode) {
+        let keep = match (mode, &self.status) {
+            (MavenOutputMode::Full, _)
+            | (MavenOutputMode::Tail, MavenRunStatus::BuildFailure)
+            | (MavenOutputMode::Tail, MavenRunStatus::Timeout)
+            | (MavenOutputMode::Tail, MavenRunStatus::RunnerError) => return,
+            (MavenOutputMode::Omit, _) => 0,
+            (MavenOutputMode::Tail, MavenRunStatus::Success) => MAVEN_OUTPUT_TAIL_BYTES,
+        };
+        let tails = std::mem::take(&mut self.stream_tails);
+        if let Some(tail) = tails.stdout.filter(|_| keep > 0) {
+            self.stdout = tail;
+        }
+        if let Some(tail) = tails.stderr.filter(|_| keep > 0) {
+            self.stderr = tail;
+        }
+        self.stdout_truncated |= shorten_to_tail(&mut self.stdout, keep);
+        self.stderr_truncated |= shorten_to_tail(&mut self.stderr, keep);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
@@ -554,6 +624,12 @@ pub struct CoverageGapResult {
 }
 
 impl MavenBuildResult {
+    /// Applies the `output` selector to the raw Maven output; the classification and the
+    /// diagnostics were derived from the full output and stay unchanged.
+    pub fn apply_output(&mut self, mode: MavenOutputMode) {
+        self.run.apply_output(mode);
+    }
+
     pub fn from_run(run: MavenRunResult) -> Self {
         let combined = format!("{}\n{}", run.stdout, run.stderr);
         let lowercase = combined.to_lowercase();
@@ -1442,6 +1518,10 @@ impl MavenRunner {
         let stdout_truncated = stdout.truncated;
         let stderr_truncated = stderr.truncated;
         let raw_stdout = String::from_utf8_lossy(&stdout.bytes).into_owned();
+        let stream_tails = StreamTails {
+            stdout: self.redacted_tail(&stdout, failed),
+            stderr: self.redacted_tail(&stderr, failed),
+        };
         let stdout = stdout.into_bytes(failed);
         let stderr = stderr.into_bytes(failed);
         let (stdout_text, stdout_redactions) = self.redact(&stdout);
@@ -1457,6 +1537,7 @@ impl MavenRunner {
                 stdout_truncated,
                 stderr_truncated,
                 redaction_count: stdout_redactions + stderr_redactions,
+                stream_tails,
             },
             raw_stdout,
         })
@@ -1603,6 +1684,16 @@ impl MavenRunner {
         self.redact_text(text).0
     }
 
+    /// The redacted rolling tail of a stream that a successful run wrote beyond the capture
+    /// limit; a failed run already returns its tail as the output.
+    fn redacted_tail(&self, output: &BoundedOutput, failed: bool) -> Option<String> {
+        if failed || !output.truncated {
+            return None;
+        }
+        let bytes: Vec<u8> = output.tail.iter().copied().collect();
+        Some(self.redact(&bytes).0)
+    }
+
     fn runner_error(&self, started: Instant, message: String) -> MavenRunResult {
         let (stderr, redaction_count) = self.redact(message.as_bytes());
         MavenRunResult {
@@ -1615,6 +1706,7 @@ impl MavenRunner {
             stdout_truncated: false,
             stderr_truncated: false,
             redaction_count,
+            stream_tails: StreamTails::default(),
         }
     }
 }

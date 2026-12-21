@@ -3,10 +3,9 @@ source: tests/mcp_scenarios.rs
 expression: execution.response
 ---
 {
-  "checksums": [
-    "resource-fixture-1.0.jar.sha1"
-  ],
   "coordinate": "org.libs:resource-fixture:1.0",
+  "found": true,
+  "snapshot": false,
   "files": [
     {
       "file_name": "resource-fixture-1.0.jar",
@@ -18,12 +17,13 @@ expression: execution.response
       "kind": "pom"
     }
   ],
-  "found": true,
+  "checksums": [
+    "resource-fixture-1.0.jar.sha1"
+  ],
   "last_updated_markers": [
     "resource-fixture-1.0.jar.lastUpdated"
   ],
   "repository_ids": [
     "central"
-  ],
-  "snapshot": false
+  ]
 }

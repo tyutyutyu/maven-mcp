@@ -69,6 +69,116 @@ fn results_expire_exactly_after_the_ttl_without_waiting() {
 }
 
 #[test]
+fn a_page_read_extends_the_expiry_by_one_ttl() {
+    let stored_at = Instant::now();
+    let mut results = store(1024);
+    let id = results
+        .insert(&project("a"), "{}".to_owned(), stored_at)
+        .unwrap();
+
+    let first_read = stored_at + STORED_RESULT_TTL - Duration::from_secs(1);
+    assert!(results.get(&id, &project("a"), first_read).is_some());
+    results.extend(&id, &project("a"), first_read);
+
+    let past_original = stored_at + STORED_RESULT_TTL + Duration::from_secs(10);
+    assert!(results.get(&id, &project("a"), past_original).is_some());
+    let after_extension = first_read + STORED_RESULT_TTL;
+    assert!(results.get(&id, &project("a"), after_extension).is_none());
+    assert_eq!(results.len(), 0);
+    assert_eq!(results.retained_bytes(), 0);
+}
+
+#[test]
+fn a_read_valid_at_lookup_renews_at_the_same_instant_just_before_the_idle_deadline() {
+    let stored_at = Instant::now();
+    let mut results = store(1024);
+    let id = results
+        .insert(&project("a"), "{}".to_owned(), stored_at)
+        .unwrap();
+
+    let read_at = stored_at + STORED_RESULT_TTL - Duration::from_millis(1);
+    assert!(results.get(&id, &project("a"), read_at).is_some());
+    results.extend(&id, &project("a"), read_at);
+
+    assert!(
+        results
+            .get(
+                &id,
+                &project("a"),
+                read_at + STORED_RESULT_TTL - Duration::from_millis(1)
+            )
+            .is_some()
+    );
+}
+
+#[test]
+fn reads_never_extend_a_result_beyond_the_maximum_lifetime() {
+    let stored_at = Instant::now();
+    let mut results = store(1024);
+    let id = results
+        .insert(&project("a"), "{}".to_owned(), stored_at)
+        .unwrap();
+
+    let mut now = stored_at;
+    while now + STORED_RESULT_TTL / 2 < stored_at + MAX_STORED_RESULT_LIFETIME {
+        now += STORED_RESULT_TTL / 2;
+        assert!(results.get(&id, &project("a"), now).is_some());
+        results.extend(&id, &project("a"), now);
+    }
+
+    let limit = stored_at + MAX_STORED_RESULT_LIFETIME;
+    assert!(
+        results
+            .get(&id, &project("a"), limit - Duration::from_millis(1))
+            .is_some()
+    );
+    assert!(results.get(&id, &project("a"), limit).is_none());
+}
+
+#[test]
+fn extending_an_unknown_or_foreign_result_changes_nothing() {
+    let stored_at = Instant::now();
+    let mut results = store(1024);
+    let id = results
+        .insert(&project("a"), "{}".to_owned(), stored_at)
+        .unwrap();
+    let late = stored_at + STORED_RESULT_TTL - Duration::from_secs(1);
+
+    results.extend(&id, &project("b"), late);
+    results.extend("r0123456789abcdefff", &project("a"), late);
+
+    assert!(
+        results
+            .get(&id, &project("a"), stored_at + STORED_RESULT_TTL)
+            .is_none()
+    );
+}
+
+#[test]
+fn an_extended_older_result_does_not_hide_an_expired_newer_one() {
+    let stored_at = Instant::now();
+    let mut results = store(usize::MAX);
+    let old = results
+        .insert(&project("a"), "{}".to_owned(), stored_at)
+        .unwrap();
+    let newer = results
+        .insert(
+            &project("a"),
+            "{}".to_owned(),
+            stored_at + Duration::from_secs(100),
+        )
+        .unwrap();
+    let read_at = stored_at + Duration::from_secs(250);
+    results.extend(&old, &project("a"), read_at);
+
+    let later = stored_at + Duration::from_secs(420);
+
+    assert!(results.get(&old, &project("a"), later).is_some());
+    assert!(results.get(&newer, &project("a"), later).is_none());
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
 fn the_seventeenth_result_evicts_the_oldest_across_projects() {
     let now = Instant::now();
     let mut results = store(usize::MAX);

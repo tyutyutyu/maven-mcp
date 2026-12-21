@@ -3,27 +3,27 @@ source: tests/mcp_scenarios.rs
 expression: execution.response
 ---
 {
-  "ambiguous_candidates": [],
   "results": [],
+  "ambiguous_candidates": [],
   "unresolved": [
     {
-      "candidate_lines": [],
       "class_name": "org.example.Foo",
-      "descriptor": "I",
-      "entry": "org/example/Foo.java",
       "kind": "field",
       "name": "value",
-      "reason": "not_found",
+      "descriptor": "I",
       "source_jar": {
-        "artifact_id": "helper",
-        "class_count": 0,
-        "classifier": "sources",
         "coordinate": "org.libs:helper:2.0:sources",
-        "entry_count": 1,
         "group_id": "org.libs",
+        "artifact_id": "helper",
+        "version": "2.0",
+        "classifier": "sources",
         "path": "org/libs/helper/2.0/helper-2.0-sources.jar",
-        "version": "2.0"
+        "class_count": 0,
+        "entry_count": 1
       },
+      "entry": "org/example/Foo.java",
+      "reason": "not_found",
+      "candidate_lines": [],
       "truncated": false
     }
   ]

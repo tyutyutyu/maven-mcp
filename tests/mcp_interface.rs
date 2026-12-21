@@ -6069,3 +6069,277 @@ async fn the_documented_paging_example_matches_the_real_marker_and_pages() -> Re
     client.cancel().await?;
     Ok(())
 }
+
+// Readable Maven-backed results: output selector, declaration order and marker preview.
+
+/// A fake Maven that prints 200 KiB to stdout and writes one Surefire report; a
+/// `.fail-tests` file in the project makes the test fail and Maven exit with 1.
+const LARGE_OUTPUT_MAVEN: &str = r#"
+for arg in "$@"; do case "$arg" in -Dtest=*) test_class=${arg#-Dtest=} ;; esac; done
+mkdir -p target/surefire-reports
+head -c 204800 /dev/zero | tr '\0' 'x'
+echo
+failures=0
+failure=''
+if [ -e .fail-tests ]; then failures=1; failure='<failure message="fixture failure"/>'; fi
+printf '<testsuite tests="1" failures="%s" errors="0" skipped="0"><testcase classname="%s" name="runs">%s</testcase></testsuite>' "$failures" "$test_class" "$failure" > "target/surefire-reports/TEST-$test_class.xml"
+if [ "$failures" = 1 ]; then exit 1; fi
+"#;
+const LARGE_MAVEN_OUTPUT: &[(&str, &str)] = &[
+    ("MAVEN_TIMEOUT_SECONDS", "30"),
+    ("MAX_MAVEN_OUTPUT_BYTES", "1048576"),
+];
+const DEFAULT_RESPONSE_BYTES: usize = 12_288;
+
+fn large_output_project(server: &TestServer, failing: bool) -> Result<PathBuf> {
+    let project = server.project_path().unwrap().to_owned();
+    support::MavenReportGate::new(&project, LARGE_OUTPUT_MAVEN)?.release()?;
+    if failing {
+        std::fs::write(project.join(".fail-tests"), "fail")?;
+    }
+    Ok(project)
+}
+
+fn test_request(project: &Path, output: Option<&str>) -> Value {
+    let mut request = json!({"project_path": project, "test_class": "org.example.BigOutputTest"});
+    if let Some(output) = output {
+        request["output"] = json!(output);
+    }
+    request
+}
+
+fn key_order(value: &Value) -> Vec<&str> {
+    value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_large_successful_test_run_returns_its_outcome_before_raw_output() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = large_output_project(&server, false)?;
+    let client = server
+        .connect_with_response_limit(DEFAULT_RESPONSE_BYTES, LARGE_MAVEN_OUTPUT)
+        .await?;
+
+    let result = call_result(&client, "run_maven_test", test_request(&project, None)).await?;
+
+    // Within one response or on its first page, the outcome precedes the raw output.
+    let text = if result.structured_content.as_ref().unwrap()["deferred_result"].is_object() {
+        let marker = deferred_in(&result, DEFAULT_RESPONSE_BYTES);
+        let first = structured(
+            call_result(
+                &client,
+                "read_tool_result_page",
+                page_request(&project, marker["result_id"].as_str().unwrap(), None),
+            )
+            .await?,
+        );
+        first["fragment"].as_str().unwrap().to_owned()
+    } else {
+        assert!(result_bytes(&result) <= DEFAULT_RESPONSE_BYTES);
+        content_text(&result)
+    };
+    let position = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {text}"))
+    };
+    assert!(position("\"report_status\"") < position("\"summary\""));
+    assert!(position("\"summary\"") < position("\"failures\""));
+    assert!(position("\"failures\"") < position("\"build\""));
+    assert!(position("\"build\"") < position("\"stdout\""));
+
+    let result = structured(result);
+    if let Some(build) = result.get("build") {
+        let run = &build["run"];
+        assert_eq!(run["stdout"].as_str().unwrap().len(), 4096);
+        assert_eq!(run["stdout_truncated"], true);
+        assert_eq!(
+            key_order(&result),
+            ["report_status", "summary", "failures", "build"]
+        );
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failing_large_run_pages_failures_and_summary_before_the_full_output() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = large_output_project(&server, true)?;
+    let client = server
+        .connect_with_response_limit(DEFAULT_RESPONSE_BYTES, LARGE_MAVEN_OUTPUT)
+        .await?;
+
+    let result = call_result(&client, "run_maven_test", test_request(&project, None)).await?;
+
+    let marker = deferred_in(&result, DEFAULT_RESPONSE_BYTES);
+    assert!(marker["total_bytes"].as_u64().unwrap() > 200 * 1024);
+    assert_eq!(
+        marker["preview"],
+        json!({
+            "report_status": "available",
+            "summary": {"passed": 0, "failed": 1, "errors": 0, "skipped": 0},
+            "failures_count": 1,
+            "build_outcome": "test_failure",
+            "run_status": "build_failure",
+            "exit_code": 1
+        })
+    );
+    let (text, pages) = read_pages(&client, &project, &marker, DEFAULT_RESPONSE_BYTES).await?;
+    assert!(pages > 2, "{pages} pages");
+    assert!(
+        text.starts_with(
+            r#"{"report_status":"available","summary":{"passed":0,"failed":1,"errors":0,"skipped":0},"failures":[{"class_name":"org.example.BigOutputTest","#
+        ),
+        "{}",
+        &text[..300]
+    );
+    let first_stdout = text.find("\"stdout\"").unwrap();
+    assert!(text.find("\"failures\"").unwrap() < first_stdout);
+    assert!(text.find("\"summary\"").unwrap() < first_stdout);
+    // The reassembled pages are the result, with the full bounded output of the failure.
+    let rebuilt: Value = serde_json::from_str(&text)?;
+    assert_eq!(
+        key_order(&rebuilt),
+        ["report_status", "summary", "failures", "build"]
+    );
+    assert!(rebuilt["build"]["run"]["stdout"].as_str().unwrap().len() > 200 * 1024);
+    assert_eq!(
+        key_order(&rebuilt["build"]["run"]),
+        [
+            "status",
+            "exit_code",
+            "duration_ms",
+            "timed_out",
+            "stdout_truncated",
+            "stderr_truncated",
+            "redaction_count",
+            "stdout",
+            "stderr"
+        ]
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_output_selector_shapes_raw_maven_output_and_keeps_failures_full() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = large_output_project(&server, false)?;
+    let client = server
+        .connect_with_response_limit(UNPAGED_RESPONSE_BYTES, LARGE_MAVEN_OUTPUT)
+        .await?;
+    let stdout = |result: &Value| result["build"]["run"]["stdout"].as_str().unwrap().len();
+
+    for (output, expected, truncated) in [
+        (None, 4096, true),
+        (Some("tail"), 4096, true),
+        (Some("none"), 0, true),
+        (Some("full"), 204_801, false),
+    ] {
+        let result = call(&client, "run_maven_test", test_request(&project, output)).await?;
+        assert_eq!(stdout(&result), expected, "{output:?}");
+        assert_eq!(
+            result["build"]["run"]["stdout_truncated"], truncated,
+            "{output:?}"
+        );
+        assert_eq!(result["summary"]["passed"], 1, "{output:?}");
+        assert_eq!(result["build"]["outcome"], "success", "{output:?}");
+    }
+
+    std::fs::write(project.join(".fail-tests"), "fail")?;
+    for (output, expected) in [(None, 204_801), (Some("tail"), 204_801), (Some("none"), 0)] {
+        let result = call(&client, "run_maven_test", test_request(&project, output)).await?;
+        assert_eq!(stdout(&result), expected, "{output:?}");
+        assert_eq!(result["build"]["outcome"], "test_failure", "{output:?}");
+        assert_eq!(result["failures"].as_array().unwrap().len(), 1);
+    }
+
+    let invalid = client
+        .call_tool(
+            CallToolRequestParams::new("run_maven_test")
+                .with_arguments(arguments(test_request(&project, Some("everything")))),
+        )
+        .await;
+    if let Ok(result) = invalid {
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_maven_backed_tool_accepts_the_output_selector() -> Result<()> {
+    let tools = listed_tools().await?;
+    for name in [
+        "run_maven",
+        "run_maven_lifecycle",
+        "run_maven_test",
+        "get_effective_pom",
+        "get_dependency_tree",
+        "get_maven_classpath",
+        "explain_dependency_resolution",
+    ] {
+        let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+        let properties = &tool.input_schema["properties"];
+        assert!(properties.get("output").is_some(), "{name}: {properties}");
+        let required = tool.input_schema["required"].as_array().unwrap();
+        assert!(
+            !required.contains(&json!("output")),
+            "{name} requires output"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_maven_applies_the_selector_to_its_own_result() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap().to_owned();
+    support::MavenReportGate::new(
+        &project,
+        "head -c 10000 /dev/zero | tr '\\0' 'y'\nexit \"${FAIL:-0}\"",
+    )?
+    .release()?;
+    let client = server
+        .connect_with_response_limit(UNPAGED_RESPONSE_BYTES, LARGE_MAVEN_OUTPUT)
+        .await?;
+    let run = |output: Option<&str>| {
+        let mut request = json!({"project_path": project, "arguments": ["verify"]});
+        if let Some(output) = output {
+            request["output"] = json!(output);
+        }
+        request
+    };
+
+    let default = call(&client, "run_maven", run(None)).await?;
+    assert_eq!(default["stdout"].as_str().unwrap().len(), 4096);
+    assert_eq!(default["stdout_truncated"], true);
+    assert_eq!(default["stderr_truncated"], false);
+    assert_eq!(
+        key_order(&default)[..4],
+        ["status", "exit_code", "duration_ms", "timed_out"]
+    );
+    for (output, expected) in [("full", 10_000), ("none", 0)] {
+        let result = call(&client, "run_maven", run(Some(output))).await?;
+        assert_eq!(result["stdout"].as_str().unwrap().len(), expected);
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
+/// The `deferred_result` of a marker within `limit` bytes.
+fn deferred_in(result: &rmcp::model::CallToolResult, limit: usize) -> Value {
+    assert!(
+        result_bytes(result) <= limit,
+        "marker of {} bytes",
+        result_bytes(result)
+    );
+    let structured = result.structured_content.clone().unwrap();
+    assert_eq!(structured.as_object().unwrap().len(), 1, "{structured}");
+    structured["deferred_result"].clone()
+}

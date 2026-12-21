@@ -191,7 +191,7 @@ fn only_canonical_cursors_at_character_boundaries_inside_the_text_are_accepted()
 
 #[test]
 fn the_marker_names_the_pager_size_lifetime_and_instruction() {
-    let marker = deferred_marker("search_classes", RESULT_ID.to_owned(), 123_456);
+    let marker = deferred_marker("search_classes", RESULT_ID.to_owned(), 123_456, None);
     let value = serde_json::to_value(&marker).unwrap();
     let deferred = &value["deferred_result"];
 
@@ -269,6 +269,71 @@ fn the_response_limit_must_hold_the_largest_marker_and_a_one_character_page() {
 
     assert!(error.contains("MAX_MCP_RESPONSE_BYTES"), "{error}");
     assert!(error.contains("too small"), "{error}");
-    let longest_marker = deferred_marker(&"t".repeat(40), longest_result_id(), result_budget);
+    let longest_marker = deferred_marker(&"t".repeat(40), longest_result_id(), result_budget, None);
     assert!(response_len(&longest_marker) <= smallest);
+}
+
+#[test]
+fn the_marker_carries_a_preview_only_when_there_is_one() {
+    let bare = serde_json::to_value(deferred_marker("t", RESULT_ID.to_owned(), 1, None)).unwrap();
+    assert!(bare["deferred_result"].get("preview").is_none());
+
+    let preview = result_preview(&json!({"status": "ok"}));
+    let marker =
+        serde_json::to_value(deferred_marker("t", RESULT_ID.to_owned(), 1, Some(preview))).unwrap();
+    assert_eq!(
+        marker["deferred_result"]["preview"],
+        json!({"status": "ok"})
+    );
+}
+
+#[test]
+fn the_preview_lists_the_outcome_before_any_raw_output() {
+    let structured = json!({
+        "report_status": "available",
+        "summary": {"passed": 3, "failed": 1, "errors": 0, "skipped": 0},
+        "failures": [{"class_name": "A", "test_name": "t", "kind": "failure", "message": "m"}],
+        "report_error": null,
+        "build": {
+            "outcome": "test_failure",
+            "compiler_diagnostics": [],
+            "run": {"status": "build_failure", "exit_code": 1, "stdout": "x".repeat(5000)}
+        }
+    });
+
+    let preview = result_preview(&structured);
+
+    assert_eq!(
+        Value::Object(preview.clone()),
+        json!({
+            "report_status": "available",
+            "summary": {"passed": 3, "failed": 1, "errors": 0, "skipped": 0},
+            "failures_count": 1,
+            "build_outcome": "test_failure",
+            "run_status": "build_failure",
+            "exit_code": 1
+        })
+    );
+    let keys = preview.keys().map(String::as_str).collect::<Vec<_>>();
+    assert_eq!(keys[0], "report_status", "declaration order is kept");
+}
+
+#[test]
+fn the_preview_is_bounded_and_skips_long_values_and_non_objects() {
+    assert!(result_preview(&json!([1, 2])).is_empty());
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "long".to_owned(),
+        json!("x".repeat(PREVIEW_VALUE_MAX_BYTES)),
+    );
+    for index in 0..200 {
+        fields.insert(format!("flag_{index:03}"), json!(true));
+    }
+
+    let preview = result_preview(&Value::Object(fields));
+
+    assert!(!preview.contains_key("long"));
+    assert!(preview.contains_key("flag_000"));
+    assert!(!preview.contains_key("flag_199"));
+    assert!(serde_json::to_vec(&preview).unwrap().len() <= PREVIEW_MAX_BYTES);
 }

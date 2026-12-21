@@ -51,7 +51,8 @@ agent-specific development rules.
   the complete-result size check, the `deferred_result` marker, result pages and
   the deferrable output schemas.
 - `src/server/result_store.rs`: the bounded, project-scoped, process-local store
-  of oversized tool results (16 results, byte budget, 300 s TTL, oldest first).
+  of oversized tool results (16 results, byte budget, 300 s sliding TTL up to 1800 s,
+  oldest first).
 - `src/project/run_trace.rs`: debug events of the Maven child lifecycle, keyed by
   a closed operation category.
 - `src/log_safety.rs`: stable `error_kind` categories so log events never quote
@@ -125,8 +126,14 @@ agent-specific development rules.
 - Tool handlers return `server::Json<T>` (not rmcp's wrapper), so serialization is
   bounded by `MAX_MCP_RESULT_CACHE_BYTES` before any buffer is built. A complete
   `tools/call` result above `MAX_MCP_RESPONSE_BYTES` is stored in memory for the
-  call's canonical project root and replaced by a `deferred_result` marker; results
-  within the limit stay byte-identical. `read_tool_result_page` pages must fit the
+  call's canonical project root and replaced by a `deferred_result` marker with a small
+  `preview`; results within the limit keep their shape. `serde_json` is built with
+  `preserve_order`, so every object serializes in struct declaration order: keep
+  summary fields before `build`, and `stdout`/`stderr` last in `MavenRunResult`. Each
+  successful page read extends the result's expiry by the TTL, never beyond the
+  1800 s maximum lifetime. Maven-backed tools take the `output` selector (`none`,
+  `tail` by default, `full`); the selector never changes derived fields.
+  `read_tool_result_page` pages must fit the
   limit, cut only at UTF-8 boundaries, and rebuild the stored JSON exactly. Unknown,
   expired, evicted and other-project result IDs share one invalid-params error.
   Stored results never reach logs, disk or the runtime status file.

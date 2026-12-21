@@ -817,8 +817,12 @@ complete serialized `tools/call` result, including both the `structuredContent`
 and the JSON text that repeats it in `content`, to `MAX_MCP_RESPONSE_BYTES`
 (default `12288`).
 
-- A result within the limit is returned exactly as before: same shape, same
-  field order, no extra field.
+- A result within the limit is returned in the same shape, with no extra
+  field. Every object lists its fields in the order the tool documents them
+  (not alphabetically), and the stored JSON of a deferred result keeps that
+  order, so a Maven-backed result pages as its outcome fields first
+  (`report_status`, `summary`, `failures`, `outcome`) and the raw `stdout` and
+  `stderr` last.
 - A larger result is kept in the server's memory and replaced by an
   object-rooted `deferred_result` marker that fits the limit. Every tool's
   `outputSchema` (except `read_tool_result_page`) allows this alternative: an
@@ -840,10 +844,24 @@ A marker in place of a `search_classes` result looks like this:
     "total_bytes": 48211,
     "read_with": "read_tool_result_page",
     "expires_in_seconds": 300,
-    "instruction": "This tool result is larger than one MCP response may be (MAX_MCP_RESPONSE_BYTES), so it was stored in this server process instead of being returned. Call read_tool_result_page with the same project_path and this result_id and no cursor, then call it again with each returned next_cursor until complete is true. Concatenating every fragment in order yields the original structured JSON of this tool exactly. The result_id is valid only in this server process and expires 300 seconds after this response; older results may be evicted earlier."
+    "preview": {
+      "results_count": 311
+    },
+    "instruction": "This tool result is larger than one MCP response may be (MAX_MCP_RESPONSE_BYTES), so it was stored in this server process instead of being returned. Call read_tool_result_page with the same project_path and this result_id and no cursor, then call it again with each returned next_cursor until complete is true. Concatenating every fragment in order yields the original structured JSON of this tool exactly. The result_id is valid only in this server process and expires 300 seconds after this response or after the last successful page read, and never later than 1800 seconds after this response; older results may be evicted earlier."
   }
 }
 ```
+
+The optional `preview` object shows the outcome of the stored result without
+paging, so an agent can often decide whether to read any page at all. It holds
+the top-level booleans, numbers and short strings of the result (for example
+`status`, `report_status` or `incomplete`), small top-level objects such as a
+test `summary`, `<field>_count` for each top-level array (`failures_count`,
+`dependencies_count`), and, for a Maven-backed result, `build_outcome`,
+`run_status` and `exit_code`. A value over 256 bytes is skipped, the whole
+preview stays within 1 KiB, and it is left out when the marker would otherwise
+exceed `MAX_MCP_RESPONSE_BYTES`. The preview is derived from the stored result
+and adds no field to results within the limit.
 
 Read it with `read_tool_result_page`, passing the same `project_path` and the
 `result_id`, without a `cursor` for the first page:
@@ -887,9 +905,11 @@ The stored results are process-local and bounded:
 - at most 16 results and `MAX_MCP_RESULT_CACHE_BYTES` retained bytes (the JSON
   text, the identifier and the bound project root) across every project; the
   oldest result is evicted first when a new one does not fit;
-- each result expires 300 seconds after it was stored and is lost when the
-  server restarts; nothing is written to disk, logged, or shown by
-  `maven-mcp stats`;
+- each result expires 300 seconds after it was stored or last read; every
+  successful `read_tool_result_page` call extends the expiry by another 300
+  seconds, but never beyond 1800 seconds after the result was stored. A result
+  is lost when the server restarts; nothing is written to disk, logged, or
+  shown by `maven-mcp stats`;
 - a result is bound to the canonical project root of the original call. An
   unknown, expired, evicted, or other-project `result_id` fails with the same
   invalid-params error, which reveals nothing about the result; repeat the
@@ -898,6 +918,9 @@ The stored results are process-local and bounded:
 
 The server refuses to start when `MAX_MCP_RESPONSE_BYTES` is too small to hold
 the largest marker or a page with one character (about 1.6 KB with the default result budget).
+
+See "Raw Maven output" under "Arbitrary Maven goals and arguments" for the
+`output` selector that keeps Maven-backed results small.
 
 ## Supported Platforms
 
@@ -1557,8 +1580,11 @@ environment, settings and `.mvn` configuration still apply. Options such as
 starting project; it does not confine Maven's filesystem or network access.
 
 The response is an object with `status` (`success`, `build_failure`, `timeout`
-or `runner_error`), optional `exit_code`, `duration_ms`, `timed_out`, `stdout`,
-`stderr`, `stdout_truncated`, `stderr_truncated` and `redaction_count`. It does
+or `runner_error`), optional `exit_code`, `duration_ms`, `timed_out`,
+`stdout_truncated`, `stderr_truncated`, `redaction_count`, `stdout` and
+`stderr`. The optional `output` request field (`none`, `tail` by default, or
+`full`) selects how much of `stdout` and `stderr` a successful run returns; see
+"Raw Maven output". It does
 not infer lifecycle-specific diagnostics or `policy_notice`. The existing
 `run_maven_lifecycle` and `run_maven_test` tools retain their structured results
 and automatic flags.
@@ -1569,6 +1595,45 @@ the result may reflect an intentional security policy or missing MCP server conf
 not necessarily a project error. It also names `MAVEN_EXECUTION_NETWORK=true` as
 the opt-in setting for trusted projects. The optional field is omitted from
 successful runs and failures unrelated to offline artifact resolution.
+
+### Raw Maven output
+
+Every Maven-backed tool (`run_maven`, `run_maven_lifecycle`, `run_maven_test`,
+`get_effective_pom`, `get_dependency_tree`, `get_maven_classpath` and
+`explain_dependency_resolution`) accepts the optional `output` selector for the
+raw Maven `stdout` and `stderr`:
+
+| `output` | Result |
+| --- | --- |
+| `tail` (default) | A successful run returns the last 4096 bytes of each stream (cut at a character boundary). A `build_failure`, `timeout` or `runner_error` run keeps its full output, bounded by `MAX_MAVEN_OUTPUT_BYTES`. |
+| `full` | The full bounded output of every run, as before. |
+| `none` | Empty `stdout` and `stderr` for every run, including failures. |
+
+The structured fields (`outcome`, `compiler_diagnostics`, `reactor_summary`,
+the parsed `dependencies`, `artifacts` or `failures`, `report_status` and
+`summary`) are derived from the full output and do not depend on `output`.
+`stdout_truncated` and `stderr_truncated` are `true` whenever the returned
+stream is partial: it reached `MAX_MAVEN_OUTPUT_BYTES` or the selector
+shortened it. Request `output: "full"` to read the complete output of a
+successful run.
+
+This is a **behavior change**: before, every run returned the complete bounded
+output, which made almost every Maven-backed result larger than
+`MAX_MCP_RESPONSE_BYTES`, so it became a `deferred_result` whose first page was
+raw output. Results now list their structured fields before `build`, and
+`build.run` lists `stdout` and `stderr` last, so even a paged result shows the
+outcome first. Set `output: "full"` to keep the earlier output.
+
+```json
+{
+  "tool": "run_maven_test",
+  "arguments": {
+    "project_path": "/work/trusted-projects/team-a/service",
+    "test_class": "org.example.OrderServiceTest",
+    "output": "tail"
+  }
+}
+```
 
 ### Redaction and data minimization
 
@@ -1755,7 +1820,7 @@ Surefire failures follow the existing report-error contract.
 | `MAX_HEAVY_JOBS` | `2` | Maximum number of blocking index, archive and file jobs that run at the same time. |
 | `MAX_QUEUED_HEAVY_JOBS` | `16` | Maximum number of further heavy jobs waiting for a running slot. When running and queued slots are all taken, new jobs fail immediately with an "overloaded" MCP error. |
 | `MAX_MCP_RESPONSE_BYTES` | `12288` | Positive byte limit of one complete serialized `tools/call` result. A larger result is returned as a `deferred_result` marker and read with `read_tool_result_page`; see [Oversized results and paging](#oversized-results-and-paging). Startup fails when the value cannot hold a marker or a one-character page. |
-| `MAX_MCP_RESULT_CACHE_BYTES` | `67108864` | Positive byte budget of the in-memory store of oversized results (at most 16, each expiring after 300 seconds), and the largest serialized result. A result above it fails with an MCP error naming this variable. |
+| `MAX_MCP_RESULT_CACHE_BYTES` | `67108864` | Positive byte budget of the in-memory store of oversized results (at most 16, each expiring 300 seconds after it was stored or last read, at most 1800 seconds after it was stored), and the largest serialized result. A result above it fails with an MCP error naming this variable. |
 | `MAVEN_TRUSTED_PROJECT_DIRECTORIES` | none | Required for Maven-backed project operations. Platform path-list of existing absolute directory trees; a canonical `project_path` must be equal to or nested below one entry. |
 | `MAVEN_EXECUTABLE` | none | Absolute Maven binary path; required only when no valid executable Maven Wrapper is available. |
 | `MAVEN_EXECUTION_REPO_PATH` | none | Optional existing writable Maven local repository for structured Maven execution and exact artifact inspection. Exact artifact inspection otherwise reads `$HOME/.m2/repository`. `run_maven` requires an explicit `-Dmaven.repo.local` argument to select this repository. |

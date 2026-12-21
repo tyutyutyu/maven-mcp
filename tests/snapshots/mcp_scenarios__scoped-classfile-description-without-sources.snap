@@ -5,33 +5,33 @@ expression: execution.response
 {
   "results": [
     {
-      "annotations": [],
-      "class_file_version": 61,
       "class_name": "org.libs.ScopedOnly",
-      "constructors": [],
-      "fields": [
-        {
-          "annotations": [],
-          "descriptor": "I",
-          "modifiers": [],
-          "name": "value",
-          "visibility": "public"
-        }
-      ],
-      "interfaces": [],
       "jar": {
-        "artifact_id": "helper",
-        "class_count": 2,
         "coordinate": "org.libs:helper:2.0",
-        "entry_count": 2,
         "group_id": "org.libs",
+        "artifact_id": "helper",
+        "version": "2.0",
         "path": "org/libs/helper/2.0/helper-2.0.jar",
-        "version": "2.0"
+        "class_count": 2,
+        "entry_count": 2
       },
-      "methods": [],
+      "class_file_version": 61,
+      "visibility": "public",
       "modifiers": [],
       "super_class": "java.lang.Object",
-      "visibility": "public"
+      "interfaces": [],
+      "constructors": [],
+      "methods": [],
+      "fields": [
+        {
+          "name": "value",
+          "descriptor": "I",
+          "visibility": "public",
+          "modifiers": [],
+          "annotations": []
+        }
+      ],
+      "annotations": []
     }
   ]
 }

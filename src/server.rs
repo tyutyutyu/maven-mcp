@@ -37,8 +37,8 @@ use crate::project::{
     ClasspathKind, CoverageGapResult, CoverageSummaryResult, DependencyResolutionResult,
     DependencyResolutionStatus, DependencyScope, DependencyTreeResult, EffectivePomResult,
     FocusedTestInvocation, FocusedTestResult, LastTestFailures, LifecyclePhase, MavenBuildOutcome,
-    MavenBuildResult, MavenClasspathResult, MavenInvocation, MavenProject, MavenRunResult,
-    MavenRunner, canonical_project_root,
+    MavenBuildResult, MavenClasspathResult, MavenInvocation, MavenOutputMode, MavenProject,
+    MavenRunResult, MavenRunner, canonical_project_root,
 };
 use crate::project_cache::{
     BuildCell, BuildOutcome, BuildOwner, CacheLimits, FinishedBuild, IndexLookup, ProjectCache,
@@ -52,8 +52,8 @@ mod tool_call;
 
 use response_limit::{
     Json, READ_PAGE_TOOL, ToolResultPage, decode_cursor, deferrable_output_schema, deferred_marker,
-    fit_page, fits_response, invalid_cursor, result_too_large, set_result_serialization_limit,
-    structured_result, unavailable_result,
+    fit_page, fits_response, invalid_cursor, result_preview, result_too_large,
+    set_result_serialization_limit, structured_result, unavailable_result,
 };
 use result_store::ResultStore;
 use tool_call::{CallOutcome, ToolCallTrace};
@@ -378,6 +378,11 @@ pub struct MavenArgumentsRequest {
         description = "Exact ordered Maven argument list, including any lifecycle phases, plugin goals and options. Each item is one argument; no shell parsing or automatic flags. Use --offline explicitly if needed."
     )]
     arguments: Vec<String>,
+    #[schemars(
+        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+    )]
+    #[serde(default)]
+    output: MavenOutputMode,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -393,6 +398,11 @@ pub struct MavenLifecycleRequest {
     #[schemars(description = "Build required reactor dependencies; valid only with module")]
     #[serde(default)]
     also_make: bool,
+    #[schemars(
+        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+    )]
+    #[serde(default)]
+    output: MavenOutputMode,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -410,6 +420,11 @@ pub struct FocusedTestRequest {
     #[schemars(description = "Build required reactor dependencies; valid only with module")]
     #[serde(default)]
     also_make: bool,
+    #[schemars(
+        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+    )]
+    #[serde(default)]
+    output: MavenOutputMode,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -420,6 +435,11 @@ pub struct ProjectModuleRequest {
     project_path: String,
     #[schemars(description = "Optional exact selector from inspect_maven_project.modules")]
     module: Option<String>,
+    #[schemars(
+        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+    )]
+    #[serde(default)]
+    output: MavenOutputMode,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -436,6 +456,11 @@ pub struct DependencyTreeRequest {
         description = "Optional Maven coordinate pattern using alphanumeric, . _ - : and *"
     )]
     coordinate_filter: Option<String>,
+    #[schemars(
+        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+    )]
+    #[serde(default)]
+    output: MavenOutputMode,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -452,6 +477,11 @@ pub struct DependencyResolutionRequest {
         description = "Optional Maven coordinate pattern using alphanumeric, . _ - : and *"
     )]
     coordinate_filter: Option<String>,
+    #[schemars(
+        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+    )]
+    #[serde(default)]
+    output: MavenOutputMode,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -464,6 +494,11 @@ pub struct MavenClasspathRequest {
     module: Option<String>,
     #[schemars(description = "Build or test classpath")]
     kind: ClasspathKind,
+    #[schemars(
+        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+    )]
+    #[serde(default)]
+    output: MavenOutputMode,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -662,6 +697,7 @@ impl MavenMcpServer {
                 None,
             ));
         };
+        let preview = result_preview(&structured);
         // The same compact text rmcp places in `content`, so pages rebuild it byte for byte.
         let json = structured.to_string();
         drop(structured);
@@ -680,8 +716,19 @@ impl MavenMcpServer {
             retained_bytes,
             "tool result deferred"
         );
-        let marker = deferred_marker(tool, result_id, total_bytes);
-        Ok(structured_result(&marker, usize::MAX)?.into())
+        let marker = structured_result(
+            &deferred_marker(tool, result_id.clone(), total_bytes, Some(preview)),
+            usize::MAX,
+        )?;
+        if fits_response(&marker, limit)? {
+            return Ok(marker.into());
+        }
+        // A limit too small for the preview still has to fit the bare marker.
+        Ok(structured_result(
+            &deferred_marker(tool, result_id, total_bytes, None),
+            usize::MAX,
+        )?
+        .into())
     }
 
     /// Cancels all heavy jobs, rejects new ones and removes the runtime status; called when
@@ -2084,12 +2131,13 @@ impl MavenMcpServer {
         Parameters(request): Parameters<MavenArgumentsRequest>,
     ) -> Result<Json<MavenRunResult>, ErrorData> {
         let runner = self.runner_for(&request.project_path)?;
-        let result = runner
+        let mut result = runner
             .run_arguments(&request.arguments)
             .await
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         // Arbitrary goals may change dependencies, sources or classpath.
         self.invalidate_project(&request.project_path).await?;
+        result.apply_output(request.output);
         Ok(Json(result))
     }
 
@@ -2110,7 +2158,9 @@ impl MavenMcpServer {
             .await;
         // Packaging and verification change the reactor outputs on the classpath.
         self.invalidate_project(&request.project_path).await?;
-        Ok(Json(MavenBuildResult::from_run(run)))
+        let mut result = MavenBuildResult::from_run(run);
+        result.apply_output(request.output);
+        Ok(Json(result))
     }
 
     #[tool(
@@ -2136,16 +2186,16 @@ impl MavenMcpServer {
         Parameters(request): Parameters<FocusedTestRequest>,
     ) -> Result<Json<FocusedTestResult>, ErrorData> {
         let runner = self.runner_for(&request.project_path)?;
-        Ok(Json(
-            runner
-                .run_focused_test(&FocusedTestInvocation {
-                    test_class: request.test_class,
-                    test_method: request.test_method,
-                    module: request.module,
-                    also_make: request.also_make,
-                })
-                .await,
-        ))
+        let mut result = runner
+            .run_focused_test(&FocusedTestInvocation {
+                test_class: request.test_class,
+                test_method: request.test_method,
+                module: request.module,
+                also_make: request.also_make,
+            })
+            .await;
+        result.build.apply_output(request.output);
+        Ok(Json(result))
     }
 
     #[tool(
@@ -2167,7 +2217,9 @@ impl MavenMcpServer {
         Parameters(request): Parameters<ProjectModuleRequest>,
     ) -> Result<Json<EffectivePomResult>, ErrorData> {
         let runner = self.runner_for(&request.project_path)?;
-        Ok(Json(runner.effective_pom(request.module.as_deref()).await))
+        let mut result = runner.effective_pom(request.module.as_deref()).await;
+        result.build.apply_output(request.output);
+        Ok(Json(result))
     }
 
     #[tool(
@@ -2178,15 +2230,15 @@ impl MavenMcpServer {
         Parameters(request): Parameters<DependencyTreeRequest>,
     ) -> Result<Json<DependencyTreeResult>, ErrorData> {
         let runner = self.runner_for(&request.project_path)?;
-        Ok(Json(
-            runner
-                .dependency_tree(
-                    request.module.as_deref(),
-                    request.scope,
-                    request.coordinate_filter.as_deref(),
-                )
-                .await,
-        ))
+        let mut result = runner
+            .dependency_tree(
+                request.module.as_deref(),
+                request.scope,
+                request.coordinate_filter.as_deref(),
+            )
+            .await;
+        result.build.apply_output(request.output);
+        Ok(Json(result))
     }
 
     #[tool(
@@ -2197,7 +2249,7 @@ impl MavenMcpServer {
         Parameters(request): Parameters<DependencyResolutionRequest>,
     ) -> Result<Json<DependencyResolutionResult>, ErrorData> {
         let runner = self.runner_for(&request.project_path)?;
-        let result = runner
+        let mut result = runner
             .explain_dependency_resolution(
                 request.module.as_deref(),
                 request.scope,
@@ -2213,6 +2265,7 @@ impl MavenMcpServer {
                 None,
             ));
         }
+        result.build.apply_output(request.output);
         Ok(Json(result))
     }
 
@@ -2224,11 +2277,11 @@ impl MavenMcpServer {
         Parameters(request): Parameters<MavenClasspathRequest>,
     ) -> Result<Json<MavenClasspathResult>, ErrorData> {
         let runner = self.runner_for(&request.project_path)?;
-        Ok(Json(
-            runner
-                .build_classpath(request.module.as_deref(), request.kind)
-                .await,
-        ))
+        let mut result = runner
+            .build_classpath(request.module.as_deref(), request.kind)
+            .await;
+        result.build.apply_output(request.output);
+        Ok(Json(result))
     }
 
     #[tool(
@@ -2270,16 +2323,18 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "Read the next page of a tool result that was returned as a deferred_result marker because it exceeded MAX_MCP_RESPONSE_BYTES. Pass the project_path of the original call and the marker's result_id; omit cursor for the first page, then pass each returned next_cursor until complete is true. Concatenating the fragment values in order yields the original structured JSON exactly. Results live only in this server process and expire 300 seconds after they were stored."
+        description = "Read the next page of a tool result that was returned as a deferred_result marker because it exceeded MAX_MCP_RESPONSE_BYTES. Pass the project_path of the original call and the marker's result_id; omit cursor for the first page, then pass each returned next_cursor until complete is true. Concatenating the fragment values in order yields the original structured JSON exactly. Results live only in this server process; each successful page read extends the result's expiry to 300 seconds from that read, up to 1800 seconds after it was stored."
     )]
     async fn read_tool_result_page(
         &self,
         Parameters(request): Parameters<ResultPageRequest>,
     ) -> Result<Json<ToolResultPage>, ErrorData> {
         let root = self.trusted_project_root(&request.project_path)?;
+        // One instant for lookup and renewal, so a read that was valid at lookup always renews.
+        let read_at = Instant::now();
         let json = self
             .lock_results()?
-            .get(&request.result_id, &root, Instant::now())
+            .get(&request.result_id, &root, read_at)
             .ok_or_else(unavailable_result)?;
         let offset = match request.cursor.as_deref() {
             None => 0,
@@ -2287,19 +2342,22 @@ impl MavenMcpServer {
                 decode_cursor(&request.result_id, cursor, &json).ok_or_else(invalid_cursor)?
             }
         };
-        fit_page(
+        let page = fit_page(
             &json,
             offset,
             &request.result_id,
             self.config.max_mcp_response_bytes,
         )
-        .map(Json)
         .map_err(|_| {
             ErrorData::internal_error(
                 "MAX_MCP_RESPONSE_BYTES is too small for a result page",
                 None,
             )
-        })
+        })?;
+        // A successful read keeps the result alive for the next page.
+        self.lock_results()?
+            .extend(&request.result_id, &root, read_at);
+        Ok(Json(page))
     }
 }
 
