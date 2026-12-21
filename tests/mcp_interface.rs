@@ -531,6 +531,10 @@ async fn server_instructions_use_the_shared_terminology() -> Result<()> {
         "partial result",
         "deferred_result",
         "read_tool_result_page",
+        "Maven-executing",
+        "offline",
+        "MAVEN_EXECUTION_NETWORK",
+        "third-party data",
     ] {
         assert!(
             instructions.contains(term),
@@ -543,6 +547,134 @@ async fn server_instructions_use_the_shared_terminology() -> Result<()> {
             "server instructions use the retired term {retired:?}"
         );
     }
+    assert!(
+        !instructions.contains("read-only"),
+        "server instructions must not call the server read-only"
+    );
+    Ok(())
+}
+
+/// Whether a schema node, or a definition it references, carries a description.
+fn has_description(node: &Value, definitions: &Map<String, Value>) -> bool {
+    if node
+        .get("description")
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        return true;
+    }
+    if let Some(reference) = node.get("$ref").and_then(Value::as_str) {
+        let target = reference.rsplit('/').next().unwrap_or_default();
+        if definitions
+            .get(target)
+            .is_some_and(|definition| has_description(definition, definitions))
+        {
+            return true;
+        }
+    }
+    ["anyOf", "oneOf", "allOf"].iter().any(|key| {
+        node.get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|alternatives| {
+                alternatives
+                    .iter()
+                    .any(|alternative| has_description(alternative, definitions))
+            })
+    })
+}
+
+/// Collects `path` of every schema node below `node` that violates the description rules:
+/// each enum definition and each listed status or partial-result property needs a description.
+fn missing_descriptions(
+    node: &Value,
+    path: &str,
+    definitions: &Map<String, Value>,
+    missing: &mut Vec<String>,
+) {
+    const DESCRIBED_PROPERTIES: [&str; 9] = [
+        "report_status",
+        "incomplete",
+        "truncated",
+        "outcome",
+        "status",
+        "timed_out",
+        "stdout_truncated",
+        "stderr_truncated",
+        "paths_incomplete",
+    ];
+    let Some(object) = node.as_object() else {
+        return;
+    };
+    if (object.contains_key("enum") || object.contains_key("oneOf"))
+        && !object.contains_key("properties")
+        && !has_description(node, definitions)
+    {
+        missing.push(format!("{path}: enum without a description"));
+    }
+    if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+        for (name, property) in properties {
+            if DESCRIBED_PROPERTIES.contains(&name.as_str())
+                && !has_description(property, definitions)
+            {
+                missing.push(format!("{path}.{name}: property without a description"));
+            }
+            missing_descriptions(property, &format!("{path}.{name}"), definitions, missing);
+        }
+    }
+    for key in ["items", "anyOf", "oneOf", "allOf"] {
+        match object.get(key) {
+            Some(Value::Array(alternatives)) => {
+                for alternative in alternatives {
+                    missing_descriptions(alternative, path, definitions, missing);
+                }
+            }
+            Some(item @ Value::Object(_)) => missing_descriptions(item, path, definitions, missing),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn output_schemas_describe_enums_and_status_fields() -> Result<()> {
+    let tools = listed_tools().await?;
+    let mut missing = Vec::new();
+    for tool in &tools {
+        let Some(schema) = tool.output_schema.as_deref() else {
+            continue;
+        };
+        let schema = Value::Object(schema.clone());
+        let definitions = schema
+            .get("$defs")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        missing_descriptions(&schema, &tool.name, &definitions, &mut missing);
+        for (name, definition) in &definitions {
+            missing_descriptions(
+                definition,
+                &format!("{}#{name}", tool.name),
+                &definitions,
+                &mut missing,
+            );
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    assert!(
+        missing.is_empty(),
+        "output schema nodes without a description:\n{}",
+        missing.join("\n")
+    );
+
+    let lifecycle = Value::Object(output_schema(&tools, "run_maven_lifecycle").clone());
+    let reactor = &lifecycle["$defs"]["ReactorModuleResult"]["properties"]["status"];
+    let definitions = lifecycle["$defs"].as_object().cloned().unwrap_or_default();
+    assert!(has_description(reactor, &definitions));
+    let reactor_status = &lifecycle["$defs"]["ReactorModuleStatus"];
+    assert_eq!(
+        reactor_status["enum"],
+        json!(["success", "failure", "skipped"])
+    );
     Ok(())
 }
 

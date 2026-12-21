@@ -86,6 +86,7 @@ impl MavenExecutable {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(description = "Maven lifecycle phase to run: compile, test_compile or verify")]
 pub enum LifecyclePhase {
     Compile,
     TestCompile,
@@ -111,6 +112,9 @@ pub struct MavenInvocation {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "How the Maven process ended: success, build_failure (non-zero exit), timeout (stopped at MAVEN_TIMEOUT_SECONDS) or runner_error (Maven could not be started or supervised)"
+)]
 pub enum MavenRunStatus {
     Success,
     BuildFailure,
@@ -120,20 +124,31 @@ pub enum MavenRunStatus {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct MavenRunResult {
+    #[schemars(description = "How the Maven process ended")]
     pub status: MavenRunStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     pub duration_ms: u64,
+    #[schemars(description = "The run reached MAVEN_TIMEOUT_SECONDS and was stopped")]
     pub timed_out: bool,
     pub stdout: String,
     pub stderr: String,
+    #[schemars(
+        description = "stdout reached MAX_MAVEN_OUTPUT_BYTES and was cut; the output is a partial result"
+    )]
     pub stdout_truncated: bool,
+    #[schemars(
+        description = "stderr reached MAX_MAVEN_OUTPUT_BYTES and was cut; the output is a partial result"
+    )]
     pub stderr_truncated: bool,
     pub redaction_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Classified build result: success, compilation_error, test_failure, build_failure (another Maven failure), timeout or runner_error"
+)]
 pub enum MavenBuildOutcome {
     Success,
     CompilationError,
@@ -151,11 +166,24 @@ pub struct CompilerDiagnostic {
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct ReactorModuleResult {
     pub module: String,
-    pub status: String,
+    #[schemars(description = "Status of the module in the Maven reactor summary")]
+    pub status: ReactorModuleStatus,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Module status in the Maven reactor summary: success, failure or skipped (not built because an earlier module failed)"
+)]
+pub enum ReactorModuleStatus {
+    Success,
+    Failure,
+    Skipped,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct MavenBuildResult {
+    #[schemars(description = "Classified build result derived from the Maven run and its output")]
     pub outcome: MavenBuildOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(description = "Server-policy guidance when Maven could not complete the build")]
@@ -183,6 +211,7 @@ pub struct TestSummary {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(description = "failure is a failed assertion; error is an unexpected exception")]
 pub enum TestFailureKind {
     Failure,
     Error,
@@ -198,6 +227,9 @@ pub struct TestFailureDetail {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Surefire report state: available (parsed), missing (no report for the run) or invalid (unreadable or malformed)"
+)]
 pub enum TestReportStatus {
     Available,
     Missing,
@@ -206,6 +238,7 @@ pub enum TestReportStatus {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct FocusedTestResult {
+    #[schemars(description = "Whether the Surefire report of the focused run could be read")]
     pub report_status: TestReportStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<TestSummary>,
@@ -225,6 +258,7 @@ pub struct LastTestFailures {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(description = "Maven dependency scope")]
 pub enum DependencyScope {
     Compile,
     Provided,
@@ -247,6 +281,7 @@ impl DependencyScope {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(description = "Which classpath to resolve: build (compile) or test")]
 pub enum ClasspathKind {
     Build,
     Test,
@@ -305,6 +340,9 @@ pub struct EffectiveProject {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Diagnostic result state: available, missing (Maven wrote no effective POM) or invalid (the effective POM or Maven run was unusable)"
+)]
 pub enum DiagnosticStatus {
     Available,
     Missing,
@@ -313,6 +351,7 @@ pub enum DiagnosticStatus {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct EffectivePomResult {
+    #[schemars(description = "Whether the effective POM could be produced and parsed")]
     pub status: DiagnosticStatus,
     pub projects: Vec<EffectiveProject>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -331,12 +370,18 @@ pub struct DependencyNode {
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct DependencyTreeResult {
     pub dependencies: Vec<DependencyNode>,
+    #[schemars(
+        description = "The dependency list may be partial because Maven stdout was truncated (MAX_MAVEN_OUTPUT_BYTES); an empty or short list does not prove absence"
+    )]
     pub incomplete: bool,
     pub build: MavenBuildResult,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Resolution result state: available, empty (no matching dependency), incomplete (partial result), resolution_failed (Maven could not resolve) or invalid (output could not be parsed)"
+)]
 pub enum DependencyResolutionStatus {
     Available,
     Empty,
@@ -347,6 +392,9 @@ pub enum DependencyResolutionStatus {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "How Maven treated one dependency path: selected, conflict_omitted (another version won), duplicate_omitted or excluded"
+)]
 pub enum DependencyPathStatus {
     Selected,
     ConflictOmitted,
@@ -356,6 +404,9 @@ pub enum DependencyPathStatus {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Why Maven selected a version: direct_declaration, nearest_definition, dependency_management or only_candidate"
+)]
 pub enum DependencySelectionReason {
     DirectDeclaration,
     NearestDefinition,
@@ -389,8 +440,12 @@ pub struct DependencyResolutionExplanation {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct DependencyResolutionResult {
+    #[schemars(description = "Resolution state of the explanation request")]
     pub status: DependencyResolutionStatus,
     pub explanations: Vec<DependencyResolutionExplanation>,
+    #[schemars(
+        description = "The explanations may be partial (Maven output was truncated or malformed or the result limit was reached); an empty result does not prove absence"
+    )]
     pub incomplete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -400,6 +455,9 @@ pub struct DependencyResolutionResult {
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct MavenClasspathResult {
     pub artifacts: Vec<String>,
+    #[schemars(
+        description = "The classpath may be partial (Maven output was truncated or missing, or an entry is not a Maven-repository coordinate, such as a reactor output)"
+    )]
     pub incomplete: bool,
     pub build: MavenBuildResult,
 }
@@ -447,6 +505,9 @@ pub struct ModuleCoverage {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "JaCoCo report state: available, missing (no report), stale (older than the module sources or tests) or invalid (unreadable or malformed)"
+)]
 pub enum CoverageStatus {
     Available,
     Missing,
@@ -456,6 +517,7 @@ pub enum CoverageStatus {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq)]
 pub struct CoverageSummaryResult {
+    #[schemars(description = "Whether JaCoCo reports were found, current and readable")]
     pub status: CoverageStatus,
     pub project_metrics: CoverageMetrics,
     pub reports: Vec<ModuleCoverage>,
@@ -479,9 +541,13 @@ pub struct CoverageGap {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq)]
 pub struct CoverageGapResult {
+    #[schemars(description = "Whether JaCoCo reports were found, current and readable")]
     pub status: CoverageStatus,
     pub gaps: Vec<CoverageGap>,
     pub missing_modules: Vec<String>,
+    #[schemars(
+        description = "The gap list was cut at the result limit; further gaps exist beyond the listed ones"
+    )]
     pub incomplete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -1631,7 +1697,11 @@ fn focused_test_result_bytes(result: &FocusedTestResult) -> u64 {
         + build
             .reactor_summary
             .iter()
-            .map(|module| module.module.len() + module.status.len() + 2 * STRING_OVERHEAD)
+            .map(|module| {
+                module.module.len()
+                    + std::mem::size_of::<ReactorModuleStatus>()
+                    + 2 * STRING_OVERHEAD
+            })
             .sum::<usize>()
         + build.run.stdout.len()
         + build.run.stderr.len()
@@ -1960,17 +2030,20 @@ fn parse_reactor_summary(output: &str) -> Vec<ReactorModuleResult> {
         if line.starts_with("BUILD ") {
             break;
         }
-        let Some((status_index, status)) = ["SUCCESS", "FAILURE", "SKIPPED"]
-            .iter()
-            .find_map(|status| line.find(status).map(|index| (index, *status)))
-        else {
+        let Some((status_index, status)) = [
+            ("SUCCESS", ReactorModuleStatus::Success),
+            ("FAILURE", ReactorModuleStatus::Failure),
+            ("SKIPPED", ReactorModuleStatus::Skipped),
+        ]
+        .iter()
+        .find_map(|(label, status)| line.find(label).map(|index| (index, *status))) else {
             continue;
         };
         let module = line[..status_index].trim().trim_end_matches('.').trim();
         if !module.is_empty() {
             results.push(ReactorModuleResult {
                 module: module.to_owned(),
-                status: status.to_lowercase(),
+                status,
             });
         }
     }

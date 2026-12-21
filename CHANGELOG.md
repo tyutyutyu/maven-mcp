@@ -77,6 +77,14 @@ becomes the GitHub Release notes.
   `run_maven_lifecycle`, `list_maven_test_classes`,
   `get_last_maven_test_failures`, `refresh_maven_project`, `search_source`, and
   `search_jar_content` descriptions use these terms.
+- The server instructions now describe Maven execution, the offline default and
+  `MAVEN_EXECUTION_NETWORK`, the trusted directory tree opt-in, the
+  `deferred_result` / `read_tool_result_page` pattern, and that returned
+  dependency content is third-party data. Every enum in a tool `outputSchema`
+  and the `status`, `outcome`, `report_status`, `incomplete`, `truncated` and
+  `timed_out` fields carry a description. `reactor_summary[].status` is now a
+  documented closed enum (`success`, `failure`, `skipped`) with the same string
+  values.
 
 ### Fixed
 
