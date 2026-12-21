@@ -142,6 +142,31 @@ Java-selection flag are:
   retained at four times this count.
 - `MAX_PROJECT_INDEX_BYTES`, default: `1073741824`; must be a positive integer.
   Budget for estimated retained memory of runners, indexes, and running builds.
+- `MAX_HEAVY_JOBS`, default: `2`; must be a positive integer. Maximum number of
+  blocking index, archive and file jobs that run at the same time.
+- `MAX_QUEUED_HEAVY_JOBS`, default: `16`; must be a positive integer. Further heavy
+  jobs that wait for a running slot; beyond it new jobs fail with an "overloaded"
+  MCP error.
+- `MAX_XML_BYTES`, default: `16777216`; range 1-67108864. Largest POM, effective
+  POM, JaCoCo or Surefire XML file; larger files fail the request.
+- `MAX_JAR_ENTRIES`, default: `200000`; range 1-1000000. Maximum entries in one
+  archive.
+- `MAX_INDEX_ENTRIES`, default: `20000000`; range 1-20000000. Central-directory
+  entries, including directories, counted during project-index construction.
+- `MAX_INDEX_NAME_BYTES`, default: `2147483648`; range 1-2147483648. Bytes of
+  file and directory names counted during project-index construction.
+- `MAX_MAVEN_OUTPUT_BYTES`, default: `1048576`; must be a positive integer.
+  Separate limit for Maven stdout and stderr.
+- `MAVEN_TIMEOUT_SECONDS`, default: `300`; must be a positive integer. Maximum
+  runtime of one Maven child process.
+- `MAVEN_EXECUTABLE`, optional absolute path of the Maven binary; required only when
+  the project has no valid executable Maven Wrapper.
+- `MAVEN_EXECUTION_REPO_PATH`, optional existing writable Maven local repository
+  for structured Maven execution and exact artifact inspection (artifact
+  inspection otherwise reads `$HOME/.m2/repository`). `run_maven` requires an
+  explicit `-Dmaven.repo.local` argument to select it.
+- `MAVEN_EXECUTION_NETWORK`, default `false`; when `true`, structured lifecycle,
+  test and diagnostic tools omit `--offline`. `run_maven` never injects the flag.
 - `MAX_MCP_RESPONSE_BYTES`, default: `12288`; must be a positive integer large
   enough for a `deferred_result` marker and a one-character page (startup check).
 - `MAX_MCP_RESULT_CACHE_BYTES`, default: `67108864`; must be a positive integer.

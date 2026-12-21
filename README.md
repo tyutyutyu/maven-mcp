@@ -397,7 +397,8 @@ Project inspection and execution use the same request `project_path`:
 - `run_maven` – runs any Maven phases, plugin goals and options from an exact
   argument list, returning execution status and bounded, redacted output.
 - `run_maven_lifecycle` – runs the allowlisted `compile`, `test-compile`, or
-  `verify` lifecycle.
+  `verify` lifecycle. Each `reactor_summary[].status` is one of `success`,
+  `failure` or `skipped`.
 - `list_maven_test_classes`, `run_maven_test`,
   `get_last_maven_test_failures` – focused Surefire test execution and
   structured failures.

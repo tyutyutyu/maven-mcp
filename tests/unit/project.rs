@@ -1255,11 +1255,11 @@ fn classifies_compiler_test_and_reactor_results() {
         vec![
             ReactorModuleResult {
                 module: "core".to_owned(),
-                status: "success".to_owned(),
+                status: ReactorModuleStatus::Success,
             },
             ReactorModuleResult {
                 module: "web".to_owned(),
-                status: "failure".to_owned(),
+                status: ReactorModuleStatus::Failure,
             },
         ]
     );

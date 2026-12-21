@@ -166,11 +166,17 @@ pub struct SourceResult {
     pub source_jar: JarSummary,
     pub entry: String,
     pub source: String,
+    #[schemars(
+        description = "The source was cut at MAX_SOURCE_BYTES; the content is a partial result"
+    )]
     pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "How a JAR entry is returned: text (UTF-8 in text) or binary (byte values in bytes)"
+)]
 pub enum JarEntryContentKind {
     Text,
     Binary,
@@ -186,6 +192,9 @@ pub struct JarEntryContent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<Vec<u8>>,
     pub original_size: u64,
+    #[schemars(
+        description = "The content was cut at MAX_SOURCE_BYTES; original_size holds the full size"
+    )]
     pub truncated: bool,
 }
 
@@ -297,6 +306,7 @@ pub struct ArtifactHealth {
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
+#[schemars(description = "Kind of a matching class member: method, field or annotation")]
 pub enum ClassMemberMatchKind {
     Method,
     Field,
@@ -347,6 +357,9 @@ pub struct JarContentMatch {
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct JarContentSearch {
     pub results: Vec<JarContentMatch>,
+    #[schemars(
+        description = "The search skipped an entry above MAX_SOURCE_BYTES or stopped at the result limit or the aggregate size budget; the results are a partial result and an empty list does not prove absence"
+    )]
     pub incomplete: bool,
     pub scanned_bytes: usize,
 }
@@ -355,6 +368,9 @@ pub struct JarContentSearch {
     Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Ord, PartialOrd,
 )]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Relation of a type to the queried one: extends (superclass) or implements (interface)"
+)]
 pub enum TypeRelation {
     Extends,
     Implements,
@@ -375,18 +391,25 @@ pub struct SourceMatch {
     pub entry: String,
     pub line: usize,
     pub context: String,
+    #[schemars(
+        description = "The matched source was only partly read because of MAX_SOURCE_BYTES; the match is a partial result"
+    )]
     pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct SourceSearch {
     pub results: Vec<SourceMatch>,
+    #[schemars(
+        description = "The search stopped early (result limit or size budget) or a source was only partly read; the results are a partial result and an empty list does not prove absence"
+    )]
     pub incomplete: bool,
     pub scanned_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
+#[schemars(description = "Kind of a declaration: class, field or method")]
 pub enum DeclarationKind {
     Class,
     Field,
@@ -413,12 +436,16 @@ pub struct DeclarationSource {
     pub start_line: usize,
     pub end_line: usize,
     pub source: String,
+    #[schemars(
+        description = "The source was cut at MAX_SOURCE_BYTES; the content is a partial result"
+    )]
     pub truncated: bool,
 }
 
 /// Why a classfile declaration has no source slice although its artifact has a sources JAR.
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
+#[schemars(description = "Why the exact source fragment of a declaration could not be proven")]
 pub enum UnresolvedDeclarationReason {
     /// The source has no declaration of this kind and name in the expected type.
     NotFound,
@@ -444,6 +471,9 @@ pub struct UnresolvedDeclaration {
     pub reason: UnresolvedDeclarationReason,
     /// One-based start lines of the source declarations that could not be told apart.
     pub candidate_lines: Vec<usize>,
+    #[schemars(
+        description = "The source was only partly read because of MAX_SOURCE_BYTES; the candidates are a partial result"
+    )]
     pub truncated: bool,
 }
 
@@ -456,6 +486,9 @@ pub struct DeclarationSourceLookup {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "inbound lists classes that reference the queried class; outbound lists classes it references"
+)]
 pub enum ReferenceDirection {
     Inbound,
     Outbound,
@@ -465,6 +498,9 @@ pub enum ReferenceDirection {
     Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Ord, PartialOrd,
 )]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Kind of a class reference: class (type reference), field, method or interface_method"
+)]
 pub enum ClassReferenceKind {
     Class,
     Field,
@@ -489,6 +525,9 @@ pub struct ClassReference {
     Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Ord, PartialOrd,
 )]
 #[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "Descriptor that declares a provider: service_loader, module_uses, module_provides, spring_factories or spring_imports"
+)]
 pub enum ProviderDescriptorKind {
     ServiceLoader,
     ModuleUses,
