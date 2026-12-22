@@ -45,6 +45,8 @@ agent-specific development rules.
 - `src/project_cache.rs`: per-project runner and index cache: file fingerprints,
   generations, single-flight index builds, and the shared memory budget.
 - `src/server.rs`: MCP request/output types, tool definitions, and handlers.
+- `src/server/classpath_failure.rs`: cause categories of classpath resolution failures,
+  their next steps and the internal-error mapping.
 - `src/server/tool_call.rs`: the central `tools/call` debug trace (`call_id`,
   known tool name, outcome, duration).
 - `src/server/response_limit.rs`: the bounded structured `Json` output wrapper,

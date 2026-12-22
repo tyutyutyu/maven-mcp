@@ -1061,14 +1061,17 @@ async fn scoped_index_fails_explicitly_when_the_classpath_mixes_two_local_reposi
         json!({ "project_path": project.display().to_string(), "query": "Foo" }),
     )
     .await;
-    assert!(
-        message.contains("more than one local repository"),
-        "{message}"
+    assert_contains_all(
+        &message,
+        &[
+            "-32603",
+            "more than one local repository",
+            "Category: mixed_repositories.",
+            "Set MAVEN_EXECUTION_REPO_PATH",
+        ],
     );
-    assert!(
-        message.contains(&second.canonicalize()?.display().to_string()),
-        "{message}"
-    );
+    assert_no_secret_or_host_path(&Value::String(message.clone()), project);
+    assert_no_secret_or_host_path(&Value::String(message), &project.canonicalize()?);
 
     client.cancel().await?;
     Ok(())
@@ -1384,8 +1387,8 @@ exit 1
         message.contains("Could not resolve sibling reactor artifact"),
         "{message}"
     );
-    assert!(message.ends_with('…'), "{message}");
-    assert!(message.chars().count() <= 2_200, "{message}");
+    assert!(message.contains("…\nCategory: maven_error. "), "{message}");
+    assert!(message.chars().count() <= 2_500, "{message}");
 
     client.cancel().await?;
     Ok(())
@@ -2240,6 +2243,245 @@ async fn offline_resolution_failure_returns_a_policy_notice() -> Result<()> {
             .is_some_and(|notice| notice.contains("MAVEN_EXECUTION_NETWORK=true"))
     );
 
+    client.cancel().await?;
+    Ok(())
+}
+
+/// Fails one index build with `script` as the Maven Wrapper and returns the MCP error text,
+/// which must be a server-side error without host paths.
+async fn classpath_failure(
+    server: &TestServer,
+    script: &str,
+    limits: &[(&str, &str)],
+) -> Result<String> {
+    let project = server.project_path().unwrap();
+    std::fs::write(project.join("mvnw"), script)?;
+    let (client, _) = server.connect_with_limits(limits).await?;
+    let message = call_error(
+        &client,
+        "search_classes",
+        json!({ "project_path": project.display().to_string(), "query": "Foo" }),
+    )
+    .await;
+    client.cancel().await?;
+    assert!(message.contains("-32603"), "{message}");
+    assert_no_secret_or_host_path(&Value::String(message.clone()), project);
+    Ok(message)
+}
+
+fn assert_contains_all(message: &str, expected: &[&str]) {
+    for text in expected {
+        assert!(message.contains(text), "missing {text:?}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn offline_classpath_failure_names_the_network_setting_and_go_offline() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    for script in [
+        "#!/bin/sh\nprintf '%s\\n' \"[ERROR] Cannot access central in offline mode and the artifact org.example:demo:jar:1.0 has not been downloaded from it before. $PWD\"\nexit 1\n",
+        "#!/bin/sh\nprintf '%s\\n' \"[ERROR] No plugin found for prefix 'dependency' in the current project $PWD\"\nexit 1\n",
+    ] {
+        let message = classpath_failure(&server, script, &[]).await?;
+        assert_contains_all(
+            &message,
+            &[
+                "Category: offline_artifact_missing.",
+                "MAVEN_EXECUTION_NETWORK=true",
+                "dependency:go-offline",
+            ],
+        );
+    }
+    Ok(())
+}
+
+/// A reactor whose module `app` depends on its sibling `core`.
+fn write_sibling_reactor(project: &Path, version: &str) -> Result<()> {
+    std::fs::write(
+        project.join("pom.xml"),
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId><artifactId>fixture-project</artifactId><version>{version}</version><packaging>pom</packaging><modules><module>app</module><module>core</module></modules></project>"
+        ),
+    )?;
+    for module in ["app", "core"] {
+        std::fs::create_dir_all(project.join(module))?;
+        std::fs::write(
+            project.join(module).join("pom.xml"),
+            format!(
+                "<project><parent><groupId>org.example</groupId><artifactId>fixture-project</artifactId><version>{version}</version></parent><artifactId>{module}</artifactId></project>"
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unbuilt_sibling_classpath_failure_suggests_installing_it() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    write_sibling_reactor(server.project_path().unwrap(), "1.0-SNAPSHOT")?;
+    let message = classpath_failure(
+        &server,
+        "#!/bin/sh\nprintf '%s\\n' '[ERROR] Failed to execute goal on project app: Could not resolve dependencies for project org.example:app:jar:1.0-SNAPSHOT: The following artifacts could not be resolved: org.example:core:jar:1.0-SNAPSHOT (absent): Could not find artifact org.example:core:jar:1.0-SNAPSHOT'\nexit 1\n",
+        &[],
+    )
+    .await?;
+    assert_contains_all(
+        &message,
+        &[
+            "Category: unresolved_reactor_sibling.",
+            "run_maven with arguments [\"install\",\"-DskipTests\"]",
+        ],
+    );
+
+    let other_version = "#!/bin/sh\nprintf '%s\\n' '[ERROR] Could not find artifact org.example:core:jar:2.0'\nexit 1\n";
+    let message = classpath_failure(&server, other_version, &[]).await?;
+    assert_contains_all(&message, &["Category: maven_error."]);
+
+    // A version only Maven can evaluate does not rule the sibling out.
+    write_sibling_reactor(server.project_path().unwrap(), "${revision}")?;
+    let message = classpath_failure(&server, other_version, &[]).await?;
+    assert_contains_all(&message, &["Category: unresolved_reactor_sibling."]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_or_unusable_maven_executable_is_a_runner_error() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap();
+    std::fs::remove_file(project.join("mvnw"))?;
+    let missing = project.join("absent-mvn").display().to_string();
+    for (limits, reason) in [
+        (&[][..], "no Maven Wrapper is available"),
+        (
+            &[("MAVEN_EXECUTABLE", missing.as_str())][..],
+            "MAVEN_EXECUTABLE must exist",
+        ),
+    ] {
+        let (client, _) = server.connect_with_limits(limits).await?;
+        let message = call_error(
+            &client,
+            "search_classes",
+            json!({ "project_path": project.display().to_string(), "query": "Foo" }),
+        )
+        .await;
+        client.cancel().await?;
+        assert_contains_all(
+            &message,
+            &[
+                "-32603",
+                reason,
+                "Category: runner_error.",
+                "MAVEN_EXECUTABLE",
+            ],
+        );
+        assert_no_secret_or_host_path(&Value::String(message), project);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn truncated_classpath_output_names_the_output_limit() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let message = classpath_failure(
+        &server,
+        "#!/bin/sh\nprintf '%s\\n' 'Dependencies classpath:' \"$PWD/execution-repository/org/libs/helper/2.0/helper-2.0.jar\"\n",
+        &[("MAX_MAVEN_OUTPUT_BYTES", "32")],
+    )
+    .await?;
+    assert_contains_all(
+        &message,
+        &["Category: output_truncated.", "MAX_MAVEN_OUTPUT_BYTES"],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_classpath_failures_state_a_category_and_a_next_step() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    for (script, limits, expected) in [
+        (
+            "#!/bin/sh\nexec sleep 30\n",
+            &[("MAVEN_TIMEOUT_SECONDS", "1")][..],
+            ["Category: timeout.", "MAVEN_TIMEOUT_SECONDS"],
+        ),
+        (
+            "#!/bin/sh\necho '[ERROR] invalid configuration' >&2\nexit 1\n",
+            &[][..],
+            [
+                "Category: maven_error.",
+                "[\"--offline\",\"dependency:build-classpath\"]",
+            ],
+        ),
+        (
+            "#!/bin/sh\nprintf '%s\\n' 'Dependencies classpath:' /nonexistent/absent.jar\n",
+            &[][..],
+            ["Category: no_indexable_entries.", "Next step: "],
+        ),
+        (
+            "#!/bin/sh\nprintf '%s\\n' 'Dependencies classpath:' \"$PWD/execution-repository/org/libs/absent/1.0/absent-1.0.jar\"\n",
+            &[][..],
+            [
+                "Category: unindexable_entries.",
+                "[\"install\",\"-DskipTests\"]",
+            ],
+        ),
+    ] {
+        let message = classpath_failure(&server, script, limits).await?;
+        assert_contains_all(&message, &expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rejected_project_path_stays_an_invalid_params_error() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let other = TestServer::start_with_project().await?;
+    let client = server.connect().await?;
+    for path in [Path::new("relative"), other.project_path().unwrap()] {
+        let message = call_error(
+            &client,
+            "search_classes",
+            json!({ "project_path": path, "query": "Foo" }),
+        )
+        .await;
+        assert!(message.contains("-32602"), "{message}");
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_reactor_module_lists_the_available_selectors() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap();
+    let project_path = project.display().to_string();
+    let unknown = json!({
+        "project_path": project_path,
+        "phase": "compile",
+        "module": "missing"
+    });
+    let client = server.connect().await?;
+    let result = call(&client, "run_maven_lifecycle", unknown.clone()).await?;
+    assert_contains_all(
+        result["run"]["stderr"].as_str().unwrap(),
+        &["unknown reactor module: missing", "no reactor modules"],
+    );
+
+    write_sibling_reactor(project, "1.0-SNAPSHOT")?;
+    let result = call(&client, "run_maven_lifecycle", unknown.clone()).await?;
+    assert_eq!(result["outcome"], "runner_error");
+    assert_contains_all(
+        result["run"]["stderr"].as_str().unwrap(),
+        &["available module selectors: app, core"],
+    );
+    client.cancel().await?;
+
+    let (client, _) = server.connect_with_limits(&[("MAX_RESULTS", "1")]).await?;
+    let result = call(&client, "run_maven_lifecycle", unknown).await?;
+    assert_contains_all(
+        result["run"]["stderr"].as_str().unwrap(),
+        &["available module selectors: app and 1 more"],
+    );
     client.cancel().await?;
     Ok(())
 }
@@ -3454,14 +3696,14 @@ async fn incomplete_classpath_output_is_an_error_and_never_cached_as_complete() 
         json!({ "project_path": project_path, "query": "One" }),
     )
     .await;
-    assert!(message.contains("truncated or malformed"), "{message}");
+    assert!(message.contains("Category: malformed_output."), "{message}");
     let message = call_error(
         &client,
         "index_stats",
         json!({ "project_path": project_path }),
     )
     .await;
-    assert!(message.contains("truncated or malformed"), "{message}");
+    assert!(message.contains("Category: malformed_output."), "{message}");
     assert_eq!(
         support::controlled_classpath_runs(&project),
         2,

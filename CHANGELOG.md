@@ -88,6 +88,18 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- **Breaking:** a classpath resolution failure of an index-backed tool (a missing
+  or unusable Maven executable, a failed, timed-out or unstartable Maven run,
+  truncated or malformed classpath output,
+  mixed repositories, or unindexable entries) is now a JSON-RPC internal error
+  (`-32603`) instead of invalid params (`-32602`). Clients that matched the code
+  must accept `-32603`; a rejected `project_path` stays `-32602`. The message now
+  ends with `Category: <category>. Next step: <sentence>`, which names, for
+  example, `MAVEN_EXECUTION_NETWORK`, `dependency:go-offline`,
+  `MAX_MAVEN_OUTPUT_BYTES` or the `run_maven` call that builds an unbuilt sibling
+  module. See "Classpath resolution failures" in `README.md`.
+- The `unknown reactor module` message of the Maven tools lists the available
+  module selectors.
 - **Behavior change:** Maven-backed tools (`run_maven`, `run_maven_lifecycle`,
   `run_maven_test`, `get_effective_pom`, `get_dependency_tree`,
   `get_maven_classpath`, `explain_dependency_resolution`) return only the last
@@ -120,7 +132,7 @@ becomes the GitHub Release notes.
   it, otherwise the innermost directory named `repository` shared by all entries
   (a group segment called `repository` does not move it), otherwise the common ancestor
   of the entries' group directories, and is canonicalized. A classpath that names two
-  different `repository` directories fails with an error that names both. A repository
+  different `repository` directories fails with an explicit error. A repository
   that is not named `repository` below a directory that is, a classpath spanning two
   unnamed repositories, and a classpath whose entries all share a group prefix are
   ambiguous: set `MAVEN_EXECUTION_REPO_PATH` there.

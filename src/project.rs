@@ -693,6 +693,7 @@ pub struct MavenRunner {
     root: PathBuf,
     executable: MavenExecutable,
     project: MavenProject,
+    reactor_coordinates: ReactorCoordinates,
     timeout: Duration,
     max_output_bytes: usize,
     max_results: usize,
@@ -740,8 +741,10 @@ impl MavenRunner {
         if !root.is_dir() || !root.join("pom.xml").is_file() {
             bail!("project_path must contain a root pom.xml");
         }
-        let executable = select_executable(&root, config.maven_executable.as_deref())?;
-        let project = discover_project(&root, matches!(executable, MavenExecutable::Wrapper(_)))?;
+        let executable = select_executable(&root, config.maven_executable.as_deref())
+            .map_err(UnusableExecutable)?;
+        let (project, reactor_coordinates) =
+            discover_project(&root, matches!(executable, MavenExecutable::Wrapper(_)))?;
         let execution_repository = config
             .execution_repository
             .as_ref()
@@ -751,6 +754,7 @@ impl MavenRunner {
             root,
             executable,
             project,
+            reactor_coordinates,
             timeout: config.timeout,
             max_output_bytes: config.max_output_bytes,
             max_results: config.max_results,
@@ -765,6 +769,10 @@ impl MavenRunner {
 
     pub fn project(&self) -> &MavenProject {
         &self.project
+    }
+
+    pub fn reactor_coordinates(&self) -> &ReactorCoordinates {
+        &self.reactor_coordinates
     }
 
     /// Re-reads the reactor model and executable selection from disk. The result shares this
@@ -1588,7 +1596,10 @@ impl MavenRunner {
                 .iter()
                 .any(|candidate| candidate.selector == module)
             {
-                bail!("unknown reactor module: {module}");
+                bail!(
+                    "unknown reactor module: {module}; {}",
+                    self.available_modules()
+                );
             }
             arguments.push(OsString::from("--projects"));
             arguments.push(OsString::from(module));
@@ -1599,6 +1610,27 @@ impl MavenRunner {
             bail!("also_make requires a selected module");
         }
         Ok(arguments)
+    }
+
+    /// The module selectors a request may name, capped at `MAX_RESULTS`.
+    fn available_modules(&self) -> String {
+        let modules = &self.project.modules;
+        if modules.is_empty() {
+            return "the project has no reactor modules, so omit module".to_owned();
+        }
+        let listed = modules
+            .iter()
+            .take(self.max_results)
+            .map(|module| module.selector.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let omitted = modules.len().saturating_sub(self.max_results);
+        let more = if omitted > 0 {
+            format!(" and {omitted} more (see inspect_maven_project)")
+        } else {
+            String::new()
+        };
+        format!("available module selectors: {listed}{more}")
     }
 
     fn report_snapshot(&self) -> BTreeMap<PathBuf, SystemTime> {
@@ -1820,11 +1852,21 @@ pub fn canonical_project_root(project_path: &Path) -> Result<PathBuf> {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct RawProject {
+    group_id: Option<String>,
     #[serde(default)]
     artifact_id: String,
+    version: Option<String>,
+    parent: Option<RawParent>,
     packaging: Option<String>,
     #[serde(default)]
     modules: RawModules,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RawParent {
+    group_id: Option<String>,
+    version: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1833,7 +1875,14 @@ struct RawModules {
     modules: Vec<String>,
 }
 
-fn discover_project(root: &Path, wrapper: bool) -> Result<MavenProject> {
+/// `groupId:artifactId` of the root and every reactor module that declares or inherits a
+/// `groupId`, with the version it declares or inherits, or `None` when that is not a literal.
+pub type ReactorCoordinates = BTreeMap<String, Option<String>>;
+
+/// A reactor project and its entry in [`ReactorCoordinates`], if it has one.
+type DiscoveredModule = (MavenModule, Option<(String, Option<String>)>);
+
+fn discover_project(root: &Path, wrapper: bool) -> Result<(MavenProject, ReactorCoordinates)> {
     let mut discovered = BTreeMap::new();
     discover_module(
         root,
@@ -1844,22 +1893,27 @@ fn discover_project(root: &Path, wrapper: bool) -> Result<MavenProject> {
         &mut crate::config::XmlBudget::default(),
         0,
     )?;
-    let root_module = discovered
+    let coordinates = discovered
+        .values()
+        .filter_map(|(_, coordinate)| coordinate.clone())
+        .collect();
+    let (root_module, _) = discovered
         .remove(".")
         .context("root project was not discovered")?;
-    Ok(MavenProject {
+    let project = MavenProject {
         artifact_id: root_module.artifact_id,
         packaging: root_module.packaging,
         wrapper,
-        modules: discovered.into_values().collect(),
-    })
+        modules: discovered.into_values().map(|(module, _)| module).collect(),
+    };
+    Ok((project, coordinates))
 }
 
 fn discover_module(
     root: &Path,
     directory: &Path,
     selector: &str,
-    discovered: &mut BTreeMap<String, MavenModule>,
+    discovered: &mut BTreeMap<String, DiscoveredModule>,
     visited: &mut BTreeSet<PathBuf>,
     xml_budget: &mut crate::config::XmlBudget,
     depth: usize,
@@ -1885,15 +1939,25 @@ fn discover_module(
         .iter()
         .map(|module| normalize_module_selector(selector, module))
         .collect::<Result<Vec<_>>>()?;
-    discovered.insert(
-        selector.to_owned(),
-        MavenModule {
-            selector: selector.to_owned(),
-            artifact_id: raw.artifact_id,
-            packaging: raw.packaging.unwrap_or_else(|| "jar".to_owned()),
-            modules: child_selectors.clone(),
-        },
-    );
+    let (parent_group_id, parent_version) = raw
+        .parent
+        .map_or((None, None), |parent| (parent.group_id, parent.version));
+    let version = raw
+        .version
+        .or(parent_version)
+        .map(|version| version.trim().to_owned())
+        .filter(|version| !version.is_empty() && !version.contains("${"));
+    let coordinate = raw.group_id.or(parent_group_id).map(|group_id| {
+        let coordinate = format!("{}:{}", group_id.trim(), raw.artifact_id.trim());
+        (coordinate, version)
+    });
+    let discovered_module = MavenModule {
+        selector: selector.to_owned(),
+        artifact_id: raw.artifact_id,
+        packaging: raw.packaging.unwrap_or_else(|| "jar".to_owned()),
+        modules: child_selectors.clone(),
+    };
+    discovered.insert(selector.to_owned(), (discovered_module, coordinate));
     for (module, child_selector) in raw.modules.modules.iter().zip(child_selectors) {
         let child = directory
             .join(module)
@@ -1930,6 +1994,23 @@ fn normalize_module_selector(parent: &str, module: &str) -> Result<String> {
         format!("{parent}/{module}")
     };
     Ok(normalized.replace('\\', "/"))
+}
+
+/// Neither the project's Maven Wrapper nor `MAVEN_EXECUTABLE` yields a Maven to run. Unlike
+/// a rejected project path or POM, the request did not cause this.
+#[derive(Debug)]
+pub struct UnusableExecutable(anyhow::Error);
+
+impl std::fmt::Display for UnusableExecutable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for UnusableExecutable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
 }
 
 fn select_executable(root: &Path, configured: Option<&Path>) -> Result<MavenExecutable> {
