@@ -396,12 +396,15 @@ Project inspection and execution use the same request `project_path`:
   Maven configuration, and rebuilds the index (see [Explicit refresh](#explicit-refresh)).
 - `run_maven` – runs any Maven phases, plugin goals and options from an exact
   argument list, returning execution status and bounded, redacted output.
-- `run_maven_lifecycle` – runs the allowlisted `compile`, `test-compile`, or
-  `verify` lifecycle. Each `reactor_summary[].status` is one of `success`,
-  `failure` or `skipped`.
+- `run_maven_lifecycle` – runs the allowlisted `compile`, `test-compile`,
+  `test`, or `verify` lifecycle (the `phase` values are `compile`,
+  `test_compile`, `test` and `verify`). Each `reactor_summary[].status` is one of
+  `success`, `failure` or `skipped`; `test` and `verify` also return
+  [structured test results](#test-reports).
 - `list_maven_test_classes`, `run_maven_test`,
-  `get_last_maven_test_failures` – focused Surefire test execution and
-  structured failures.
+  `get_last_maven_test_failures` – focused unit (Surefire) and integration
+  (Failsafe) test execution and structured failures; see
+  [Test reports](#test-reports).
 - `get_effective_pom`, `get_dependency_tree`, `get_maven_classpath` – structured
   project and dependency diagnostics resolved by Maven.
 - `explain_dependency_resolution` – ties selected and omitted dependency
@@ -511,7 +514,7 @@ How a change reaches the index:
 | Maven Wrapper (`mvnw`, `.mvn/wrapper/maven-wrapper.properties`), Maven executable, `.mvn/maven.config`, `.mvn/jvm.config`, `.mvn/extensions.xml` | automatically, on the next request | Same as a POM change. The runner, including the wrapper or `mvn` selection, is rediscovered. |
 | A classpath JAR or its `-sources.jar` modified, or a `.class` file below a classpath class directory edited, added or removed | automatically, on the next request | The index is dropped and rebuilt. With the persistent cache, a still-valid stored classpath is reused, so Maven does not run, and only the changed entry is read again. Without the persistent cache, Maven resolves the classpath again. |
 | A classpath JAR deleted | automatically, on the next request | The index is dropped, and the stored classpath is not reused, so Maven resolves the classpath again. |
-| `run_maven` or `run_maven_lifecycle` finished | always | The model is read again, the index is dropped, and the project's stored classpath is forgotten. |
+| `run_maven`, `run_maven_lifecycle` or `run_maven_test` finished | always | The model is read again, the index is dropped, and the project's stored classpath is forgotten. |
 | A parent POM outside the project, `settings.xml`, `toolchains.xml`, a Maven installation's `conf`, an imported BOM, or a dependency re-resolved outside this server (for example a new SNAPSHOT) | not by the in-memory cache | Call `refresh_maven_project` (see [Explicit refresh](#explicit-refresh)). After a restart, the persistent cache checks most of these inputs before it reuses a classpath. Only the explicit refresh covers every case. |
 | Environment variables, `--jenv`, or the binary itself (an upgrade) | at process start only | Restart the host session or its MCP server. Configuration is read once, at startup. |
 
@@ -536,8 +539,8 @@ Maven executable and Maven Wrapper files (`mvnw`,
 size and modification time; a classpath class directory is checked file by file,
 so editing, adding or removing a nested `.class` file also counts. Any difference re-reads the reactor model — for
 example a module added to the POM shows up in `inspect_maven_project` — and drops
-the index, which is rebuilt on demand. `run_maven` and `run_maven_lifecycle`
-always re-read the model and drop the index afterwards, because Maven may have
+the index, which is rebuilt on demand. `run_maven`, `run_maven_lifecycle` and
+`run_maven_test` always re-read the model and drop the index afterwards, because Maven may have
 changed POMs, dependencies or reactor outputs. Parent POMs outside the project and
 the contents of the local repository beyond the classpath JARs are not watched by
 the in-process cache; use `refresh_maven_project` after changing them. The
@@ -627,8 +630,8 @@ digest of their values, and it is reused only while every recorded variable is
 unchanged; a changed, added or removed one resolves the classpath through Maven
 again. A variable that only a plugin or another script reads is not detected:
 after changing it, call `refresh_maven_project`. Because the key depends on the
-environment, `run_maven`, `run_maven_lifecycle` and `refresh_maven_project` forget
-every stored classpath of the project, whatever environment it was resolved with.
+environment, `run_maven`, `run_maven_lifecycle`, `run_maven_test` and
+`refresh_maven_project` forget every stored classpath of the project, whatever environment it was resolved with.
 
 So a new or edited POM, parent or imported BOM, a deleted classpath artifact, a
 changed setting or Maven-relevant environment variable resolves the classpath
@@ -640,8 +643,8 @@ classpath is used but not stored, because Maven may have read an older version o
 a file that changed during the run or the index build. Likewise, files modified
 less than two seconds before a build are indexed but not persisted, because a
 coarse filesystem clock could hide a second change with the same stamp.
-`run_maven` and `run_maven_lifecycle` also forget the project's stored classpaths
-(records stay valid by their stamps), and `refresh_maven_project` additionally
+`run_maven`, `run_maven_lifecycle` and `run_maven_test` also forget the project's
+stored classpaths (records stay valid by their stamps), and `refresh_maven_project` additionally
 re-reads every archive of the project and replaces its stored records.
 
 Location and lifecycle:
@@ -859,7 +862,8 @@ paging, so an agent can often decide whether to read any page at all. It holds
 the top-level booleans, numbers and short strings of the result (for example
 `status`, `report_status` or `incomplete`), small top-level objects such as a
 test `summary`, `<field>_count` for each top-level array (`failures_count`,
-`dependencies_count`), and, for a Maven-backed result, `build_outcome`,
+`dependencies_count`; the short `report_sources` list is kept as it is), and,
+for a Maven-backed result, `build_outcome`,
 `run_status` and `exit_code`. A value over 256 bytes is skipped, the whole
 preview stays within 1 KiB, and it is left out when the marker would otherwise
 exceed `MAX_MCP_RESPONSE_BYTES`. The preview is derived from the stored result
@@ -1542,6 +1546,60 @@ is removed on success, failure, timeout or request cancellation.
 Native execution is not a sandbox: Maven plugins and tests run with the local
 user's permissions.
 
+### Test reports
+
+`run_maven_test` takes an optional `kind`:
+
+| `kind` | Maven run | Reports |
+| --- | --- | --- |
+| `unit` (default) | `test` phase with `-Dtest=<selector>` | `target/surefire-reports` |
+| `integration` | `verify` phase with `-Dit.test=<selector>` | `target/failsafe-reports` |
+
+The selector is `test_class`, or `test_class#test_method`. An integration run
+skips the Surefire unit tests: it passes `-Dsurefire.skip=true` for projects
+that map that property, and `-Dtest=MavenMcpNoUnitTest`, a class that does not
+exist, for all others. It runs `verify`, so the lifecycle phases before
+`integration-test` (such as `pre-integration-test`, where a project starts its
+test services) and after it (such as `post-integration-test`) run too. The
+project must bind the Failsafe plugin's `integration-test` and `verify` goals;
+otherwise no Failsafe report is written and `report_status` is `missing`.
+
+```json
+{
+  "tool": "run_maven_test",
+  "arguments": {
+    "project_path": "/work/trusted-projects/team-a/service",
+    "test_class": "org.example.OrderServiceIT",
+    "kind": "integration"
+  }
+}
+```
+
+`run_maven_test`, and `run_maven_lifecycle` with `test` or `verify`, read the
+`TEST-*.xml` files and `failsafe-summary.xml` that the run wrote or updated, and
+return:
+
+- `report_status` – `available`, `missing` (the run wrote no report) or
+  `invalid` (unreadable or malformed);
+- `report_sources` – the report sets that were read: `surefire`, `failsafe` or
+  both;
+- `summary` – the `passed`, `failed`, `errors` and `skipped` counts of all read
+  reports;
+- `failures` – each with `class_name`, `test_name`, `kind` (`failure` or
+  `error`), `source` (`surefire` or `failsafe`) and `message`;
+- `report_error` – why the reports are invalid, or the failure message that
+  `failsafe-summary.xml` records, for example for a crashed test JVM. The counts
+  of a module without `TEST-*.xml` files come from that summary.
+
+A failed or erroneous test in the reports makes the outcome `test_failure`, even
+when Maven succeeded (`testFailureIgnore`). A `timeout`, `runner_error` or
+`compilation_error` outcome is kept, and the result still carries what the reports
+say. `run_maven_lifecycle` returns these fields next to `outcome` and `run`, and
+omits `report_status` and `summary` for `compile` and `test_compile`.
+`get_last_maven_test_failures` covers focused `run_maven_test` runs only.
+
+Both tools drop the cached project index afterwards, like `run_maven`.
+
 ### Arbitrary Maven goals and arguments
 
 Use `run_maven` for any lifecycle phase, plugin goal, profile, property or Maven
@@ -1566,9 +1624,9 @@ accepted. NUL characters and non-string items are invalid MCP parameters. Maven
 itself validates its options; unsupported options or failed goals return a
 structured execution result rather than an MCP argument error.
 
-A `run_maven` call (like `run_maven_lifecycle`) drops the cached project index and
-re-reads the reactor model, so index-backed tools such as `get_class_source`
-rebuild it on the next request. Those tools read
+A `run_maven` call (like `run_maven_lifecycle` and `run_maven_test`) drops the
+cached project index and re-reads the reactor model, so index-backed tools such
+as `get_class_source` rebuild it on the next request. Those tools read
 `MAVEN_EXECUTION_REPO_PATH` when it is set (otherwise `$HOME/.m2/repository`), so
 when it is configured, pass the same directory as `-Dmaven.repo.local=...` in
 goals such as `dependency:sources`.
@@ -1645,7 +1703,8 @@ returned or retained. It protects these fields:
 - `stdout` and `stderr` of every Maven run, including the build diagnostics,
   compiler diagnostics and MCP error text derived from them;
 - `failures[].class_name`, `failures[].test_name`, `failures[].message` and
-  `report_error` of `run_maven_test`, and the `failures` returned by
+  `report_error` of `run_maven_test` and `run_maven_lifecycle`, and the
+  `failures` returned by
   `get_last_maven_test_failures`;
 - `projects[].properties` and `error` of `get_effective_pom`;
 - `descriptor.properties` of `get_artifact_pom`.
@@ -1803,20 +1862,21 @@ index is cached or returned. Malformed JARs may still be skipped with a diagnost
 Indexes are built on demand for explicit project requests, never at server startup.
 XML limit violations are errors, never truncated data: project/POM reads fail,
 effective-POM and coverage diagnostics report invalid status with an error, and
-Surefire failures follow the existing report-error contract.
+Surefire and Failsafe reports follow the report-error contract in
+[Test reports](#test-reports).
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `MAX_RESULTS` | `100` | Maximum number of items in one tool response. |
 | `MAX_SOURCE_BYTES` | `1048576` | Maximum size of one source, exact JAR entry, or processed class/resource; returned content is truncated, while oversized inspection input is skipped or reported as an error. |
-| `MAX_XML_BYTES` | `16777216` | Range 1–67108864. Maximum size of one POM, effective POM, JaCoCo or Surefire XML file. Larger files fail the request with an explicit error; they are never truncated or partially parsed. |
+| `MAX_XML_BYTES` | `16777216` | Range 1–67108864. Maximum size of one POM, effective POM, JaCoCo, Surefire or Failsafe XML file. Larger files fail the request with an explicit error; they are never truncated or partially parsed. |
 | `MAX_JAR_ENTRIES` | `200000` | Maximum entries in one archive. Range 1–1000000. Checked before ZIP metadata allocation; exceeding it fails the requesting tool call with an MCP error. |
 | `MAX_INDEX_ENTRIES` | `20000000` | Range 1–20000000. Counts every central-directory entry, including directories. Reserved before loading records; exceeding it fails the requesting tool call with an MCP error during project-index construction. |
 | `MAX_INDEX_NAME_BYTES` | `2147483648` | Range 1–2147483648. Counts names of files and directories before ZIP metadata allocation; exceeding it fails project-index construction with an MCP error. |
 | Entry name bytes | `4096` (fixed) | Maximum bytes in each archive entry name, including directories; checked before ZIP metadata allocation. |
 | Central directory bytes | `67108864` (fixed) | Maximum central-directory size per JAR, including extra fields and comments; checked before ZIP metadata allocation. |
 | XML nesting / elements | `128` / `200000` (fixed) | Structural preflight before XML deserialization. |
-| XML aggregate bytes / files | `67108864` / `4096` (fixed) | One shared budget per module-discovery, JaCoCo-report-set or Surefire-report-set operation. Module traversal also has a depth limit of 128. |
+| XML aggregate bytes / files | `67108864` / `4096` (fixed) | One shared budget per module-discovery, JaCoCo-report-set or test-report-set (Surefire and Failsafe) operation. Module traversal also has a depth limit of 128. |
 | `MAX_PROJECT_INDEXES` | `4` | Maximum number of canonical project roots whose index is retained in the in-process project-index cache; the number of retained project runners is four times this value. |
 | `MAX_PROJECT_INDEX_BYTES` | `1073741824` | Budget for the estimated retained memory of cached runners, indexes and running index builds together. Exceeding it evicts least recently used idle entries; a build that cannot fit fails with an error naming this variable. |
 | `MAX_HEAVY_JOBS` | `2` | Maximum number of blocking index, archive and file jobs that run at the same time. |

@@ -98,14 +98,16 @@ agent-specific development rules.
 - Multiple project contexts may be interleaved in one STDIO process. Cache,
   runner, and last-test state must be keyed by canonical project root.
 - Runner and index validity is shared per project: POM/wrapper/`.mvn` stamps and
-  classpath artifact stamps are checked on every request, `run_maven` and
-  `run_maven_lifecycle` invalidate, only one index build runs per project
-  generation, and a build from an older generation must never publish. An
-  incomplete classpath, including a selected entry that cannot be indexed, must
-  never produce a cached index; it is an explicit error. Reactor outputs (JARs
-  and class directories below a module `target`) are indexed under the module
-  coordinate, and evicted runners or indexes still held by requests stay counted
-  in the memory budget.
+  classpath artifact stamps are checked on every request, the tools that run
+  caller-selected goals or a lifecycle phase (`run_maven`, `run_maven_lifecycle`
+  and `run_maven_test`) invalidate after every run, whatever its outcome, while
+  the fixed diagnostic goals (effective POM, dependency tree, classpath) do not,
+  only one index build runs per project generation, and a build from an older
+  generation must never publish. An incomplete classpath, including a selected
+  entry that cannot be indexed, must never produce a cached index; it is an
+  explicit error. Reactor outputs (JARs and class directories below a module
+  `target`) are indexed under the module coordinate, and evicted runners or
+  indexes still held by requests stay counted in the memory budget.
 - Maven coordinates use the format
   `groupId:artifactId:version[:classifier]`.
 - Treat `-sources.jar` artifacts as source archives, not binary class JARs.
@@ -359,13 +361,17 @@ scripts/run-inspector.sh --cli --method tools/list
   both sides, so symlinks cannot escape the directory tree.
 - One Maven process may run at a time across the whole STDIO server, including
   interleaved trusted project contexts.
+- The structured test tools read only the Surefire and Failsafe reports that
+  their own run wrote or updated, while holding the Maven permit, and name the
+  report set (`surefire` or `failsafe`) of every failure. The lifecycle phases
+  stay a closed allowlist (`compile`, `test-compile`, `test`, `verify`).
 - Native Maven execution is not a sandbox; plugins and tests run with the local
   user's permissions.
 - `run_maven` accepts an exact ordered `arguments` array without a goal or option
   allowlist. Pass each string directly to the shared runner without shell parsing
   or injected flags; only NUL bytes are invalid OS arguments. Empty arrays and
   empty strings are valid. Its response is `MavenRunResult`, not the
-  lifecycle-specific `MavenBuildResult`.
+  lifecycle-specific `MavenLifecycleResult`.
 - The general tool must retain trust authorization, shared serialization, Java
   selection, timeout, output limits/redaction and process-group cleanup. Maven
   options may select alternate POM/settings paths outside the trusted root;

@@ -3118,6 +3118,20 @@ async fn scoped_index_is_reused_until_a_relevant_file_or_maven_run_changes_it() 
     );
     assert_eq!(support::controlled_classpath_runs(&project), 5, "run_maven");
 
+    // The structured test run compiles into target, so it invalidates like run_maven.
+    call(
+        &client,
+        "run_maven_test",
+        json!({ "project_path": project.display().to_string(), "test_class": "org.t.AlphaTest" }),
+    )
+    .await?;
+    class_names(&client, &project, "One").await?;
+    assert_eq!(
+        support::controlled_classpath_runs(&project),
+        6,
+        "run_maven_test"
+    );
+
     client.cancel().await?;
     Ok(())
 }
@@ -6401,7 +6415,13 @@ async fn a_large_successful_test_run_returns_its_outcome_before_raw_output() -> 
         assert_eq!(run["stdout_truncated"], true);
         assert_eq!(
             key_order(&result),
-            ["report_status", "summary", "failures", "build"]
+            [
+                "report_status",
+                "report_sources",
+                "summary",
+                "failures",
+                "build"
+            ]
         );
     }
     client.cancel().await?;
@@ -6424,6 +6444,7 @@ async fn a_failing_large_run_pages_failures_and_summary_before_the_full_output()
         marker["preview"],
         json!({
             "report_status": "available",
+            "report_sources": ["surefire"],
             "summary": {"passed": 0, "failed": 1, "errors": 0, "skipped": 0},
             "failures_count": 1,
             "build_outcome": "test_failure",
@@ -6435,7 +6456,7 @@ async fn a_failing_large_run_pages_failures_and_summary_before_the_full_output()
     assert!(pages > 2, "{pages} pages");
     assert!(
         text.starts_with(
-            r#"{"report_status":"available","summary":{"passed":0,"failed":1,"errors":0,"skipped":0},"failures":[{"class_name":"org.example.BigOutputTest","#
+            r#"{"report_status":"available","report_sources":["surefire"],"summary":{"passed":0,"failed":1,"errors":0,"skipped":0},"failures":[{"class_name":"org.example.BigOutputTest","#
         ),
         "{}",
         &text[..300]
@@ -6447,7 +6468,13 @@ async fn a_failing_large_run_pages_failures_and_summary_before_the_full_output()
     let rebuilt: Value = serde_json::from_str(&text)?;
     assert_eq!(
         key_order(&rebuilt),
-        ["report_status", "summary", "failures", "build"]
+        [
+            "report_status",
+            "report_sources",
+            "summary",
+            "failures",
+            "build"
+        ]
     );
     assert!(rebuilt["build"]["run"]["stdout"].as_str().unwrap().len() > 200 * 1024);
     assert_eq!(
@@ -6584,4 +6611,167 @@ fn deferred_in(result: &rmcp::model::CallToolResult, limit: usize) -> Value {
     let structured = result.structured_content.clone().unwrap();
     assert_eq!(structured.as_object().unwrap().len(), 1, "{structured}");
     structured["deferred_result"].clone()
+}
+
+// Failsafe reports and the test phase.
+
+/// A fake Maven that writes a failing unit test report for `test` and `verify` unless the
+/// unit tests are skipped, and a failing integration test report for `verify`.
+const FAILSAFE_MAVEN: &str = r#"#!/bin/sh
+unit=true
+integration=FooIT
+for arg in "$@"; do
+  case "$arg" in
+    -Dtest=FooTest|-Dtest=FooTest#*) ;;
+    -Dtest=*) unit=false ;;
+    -Dit.test=*) integration=${arg#-Dit.test=} ;;
+  esac
+done
+case " $* " in
+  *" test "*|*" verify "*)
+    if [ "$unit" = true ]; then
+      mkdir -p target/surefire-reports
+      printf '%s' '<testsuite tests="1" failures="1" errors="0" skipped="0"><testcase classname="FooTest" name="runs"><failure message="unit failure"/></testcase></testsuite>' > target/surefire-reports/TEST-FooTest.xml
+    fi
+    ;;
+esac
+case " $* " in
+  *" verify "*)
+    mkdir -p target/failsafe-reports
+    printf '<testsuite tests="1" failures="1" errors="0" skipped="0"><testcase classname="%s" name="runs"><failure message="integration failure"/></testcase></testsuite>' "$integration" > "target/failsafe-reports/TEST-$integration.xml"
+    printf '%s' '<failsafe-summary><completed>1</completed><errors>0</errors><failures>1</failures><skipped>0</skipped></failsafe-summary>' > target/failsafe-reports/failsafe-summary.xml
+    exit 1
+    ;;
+esac
+"#;
+
+#[tokio::test]
+async fn failsafe_failures_are_structured_for_integration_tests_and_verify() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap().to_owned();
+    std::fs::write(project.join("mvnw"), FAILSAFE_MAVEN)?;
+    let client = server.connect().await?;
+    let project_path = project.display().to_string();
+
+    let focused = call(
+        &client,
+        "run_maven_test",
+        json!({ "project_path": project_path, "test_class": "OrderIT", "kind": "integration" }),
+    )
+    .await?;
+    assert_eq!(focused["report_status"], "available", "{focused:#}");
+    assert_eq!(focused["report_sources"], json!(["failsafe"]));
+    assert_eq!(focused["build"]["outcome"], "test_failure");
+    assert_eq!(
+        focused["failures"],
+        json!([{
+            "class_name": "OrderIT",
+            "test_name": "runs",
+            "kind": "failure",
+            "source": "failsafe",
+            "message": "integration failure"
+        }])
+    );
+    let last = call(
+        &client,
+        "get_last_maven_test_failures",
+        json!({ "project_path": project_path }),
+    )
+    .await?;
+    assert_eq!(last["failures"], focused["failures"]);
+
+    let verify = call(
+        &client,
+        "run_maven_lifecycle",
+        json!({ "project_path": project_path, "phase": "verify" }),
+    )
+    .await?;
+    assert_eq!(verify["outcome"], "test_failure", "{verify:#}");
+    assert_eq!(verify["report_status"], "available");
+    assert_eq!(verify["report_sources"], json!(["surefire", "failsafe"]));
+    assert_eq!(
+        verify["summary"],
+        json!({"passed": 0, "failed": 2, "errors": 0, "skipped": 0})
+    );
+    assert_eq!(verify["failures"][0]["source"], "failsafe");
+    assert_eq!(verify["failures"][1]["source"], "surefire");
+    assert_eq!(
+        key_order(&verify),
+        [
+            "outcome",
+            "compiler_diagnostics",
+            "reactor_summary",
+            "report_status",
+            "report_sources",
+            "summary",
+            "failures",
+            "run"
+        ]
+    );
+
+    // A new mtime tells the next run's report from the one the verify run wrote.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let test = call(
+        &client,
+        "run_maven_lifecycle",
+        json!({ "project_path": project_path, "phase": "test" }),
+    )
+    .await?;
+    assert_eq!(test["run"]["status"], "success", "{test:#}");
+    assert_eq!(test["report_sources"], json!(["surefire"]));
+    assert_eq!(test["failures"].as_array().unwrap().len(), 1);
+
+    let compile = call(
+        &client,
+        "run_maven_lifecycle",
+        json!({ "project_path": project_path, "phase": "compile" }),
+    )
+    .await?;
+    assert!(compile.get("report_status").is_none(), "{compile:#}");
+    assert_eq!(compile["failures"], json!([]));
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_tool_schemas_cover_the_test_phase_and_the_report_sources() -> Result<()> {
+    let tools = listed_tools().await?;
+    let input = |name: &str| {
+        let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+        Value::Object((*tool.input_schema).clone())
+    };
+
+    assert_eq!(
+        input("run_maven_lifecycle")["$defs"]["LifecyclePhase"]["enum"],
+        json!(["compile", "test_compile", "test", "verify"])
+    );
+    let focused = input("run_maven_test");
+    assert!(focused["properties"]["kind"].is_object(), "{focused}");
+    assert!(
+        !focused["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("kind"))
+    );
+    let kind = focused["$defs"]["TestKind"].to_string();
+    for value in ["\"unit\"", "\"integration\""] {
+        assert!(kind.contains(value), "{value}: {kind}");
+    }
+
+    for name in ["run_maven_test", "run_maven_lifecycle"] {
+        let schema = output_schema(&tools, name);
+        assert_schema_properties(
+            schema,
+            name,
+            &["report_status", "report_sources", "summary", "failures"],
+        );
+        let source = &schema["$defs"]["ReportSource"];
+        assert_eq!(source["enum"], json!(["surefire", "failsafe"]), "{name}");
+        assert!(
+            schema["$defs"]["TestFailureDetail"]["properties"]["source"].is_object(),
+            "{name}"
+        );
+    }
+    Ok(())
 }

@@ -37,8 +37,9 @@ use crate::project::{
     ClasspathKind, CoverageGapResult, CoverageSummaryResult, DependencyResolutionResult,
     DependencyResolutionStatus, DependencyScope, DependencyTreeResult, EffectivePomResult,
     FocusedTestInvocation, FocusedTestResult, LastTestFailures, LifecyclePhase, MavenBuildOutcome,
-    MavenBuildResult, MavenClasspathResult, MavenInvocation, MavenOutputMode, MavenProject,
-    MavenRunResult, MavenRunner, UnusableExecutable, canonical_project_root,
+    MavenBuildResult, MavenClasspathResult, MavenInvocation, MavenLifecycleResult, MavenOutputMode,
+    MavenProject, MavenRunResult, MavenRunner, TestKind, UnusableExecutable,
+    canonical_project_root,
 };
 use crate::project_cache::{
     BuildCell, BuildOutcome, BuildOwner, CacheLimits, FinishedBuild, IndexLookup, ProjectCache,
@@ -393,7 +394,7 @@ pub struct MavenLifecycleRequest {
         description = "Absolute Maven project root containing pom.xml; its canonical path must be inside a trusted directory tree"
     )]
     project_path: String,
-    #[schemars(description = "Allowed lifecycle phase: compile, test_compile, or verify")]
+    #[schemars(description = "Allowed lifecycle phase: compile, test_compile, test, or verify")]
     phase: LifecyclePhase,
     #[schemars(description = "Optional exact selector from inspect_maven_project.modules")]
     module: Option<String>,
@@ -417,6 +418,11 @@ pub struct FocusedTestRequest {
     test_class: String,
     #[schemars(description = "Optional exact test method name")]
     test_method: Option<String>,
+    #[schemars(
+        description = "unit (default): Surefire in the test phase with -Dtest; integration: Failsafe in the verify phase with -Dit.test, skipping the Surefire unit tests"
+    )]
+    #[serde(default)]
+    kind: TestKind,
     #[schemars(description = "Optional exact selector from inspect_maven_project.modules")]
     module: Option<String>,
     #[schemars(description = "Build required reactor dependencies; valid only with module")]
@@ -2201,15 +2207,15 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "Run an allowlisted Maven compile, test-compile, or verify phase in the requested trusted project with optional validated reactor selection; use run_maven for arbitrary goals and arguments"
+        description = "Run an allowlisted Maven compile, test-compile, test, or verify phase in the requested trusted project with optional validated reactor selection; test and verify also return structured counts and bounded failure details from the Surefire and Failsafe reports of the run; use run_maven for arbitrary goals and arguments"
     )]
     async fn run_maven_lifecycle(
         &self,
         Parameters(request): Parameters<MavenLifecycleRequest>,
-    ) -> Result<Json<MavenBuildResult>, ErrorData> {
+    ) -> Result<Json<MavenLifecycleResult>, ErrorData> {
         let runner = self.runner_for(&request.project_path)?;
-        let run = runner
-            .run(&MavenInvocation {
+        let mut result = runner
+            .run_lifecycle(&MavenInvocation {
                 phase: request.phase,
                 module: request.module,
                 also_make: request.also_make,
@@ -2217,7 +2223,6 @@ impl MavenMcpServer {
             .await;
         // Packaging and verification change the reactor outputs on the classpath.
         self.invalidate_project(&request.project_path).await?;
-        let mut result = MavenBuildResult::from_run(run);
         result.apply_output(request.output);
         Ok(Json(result))
     }
@@ -2238,7 +2243,7 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "Run one validated Surefire test class or method and return structured counts and bounded failure details"
+        description = "Run one validated test class or method, a unit test through Surefire or an integration test through Failsafe, and return structured counts and bounded failure details"
     )]
     async fn run_maven_test(
         &self,
@@ -2251,8 +2256,11 @@ impl MavenMcpServer {
                 test_method: request.test_method,
                 module: request.module,
                 also_make: request.also_make,
+                kind: request.kind,
             })
             .await;
+        // Compiling and testing change the reactor outputs on the classpath.
+        self.invalidate_project(&request.project_path).await?;
         result.build.apply_output(request.output);
         Ok(Json(result))
     }
