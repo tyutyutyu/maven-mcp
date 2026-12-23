@@ -167,8 +167,8 @@ const PREVIEW_MAX_BYTES: usize = 1024;
 const PREVIEW_VALUE_MAX_BYTES: usize = 256;
 
 /// The preview of a structured result: the scalar and small object fields at its top level
-/// in declaration order, array lengths as `<field>_count`, and the classification of a Maven
-/// run under `build`. It never contains more than [`PREVIEW_MAX_BYTES`] serialized bytes.
+/// in declaration order, array lengths as `<field>_count` (the short `report_sources` list is
+/// kept as it is), and the classification of a Maven run under `build`. It never contains more than [`PREVIEW_MAX_BYTES`] serialized bytes.
 pub(super) fn result_preview(structured: &Value) -> JsonObject {
     let mut preview = JsonObject::new();
     let Value::Object(fields) = structured else {
@@ -177,6 +177,8 @@ pub(super) fn result_preview(structured: &Value) -> JsonObject {
     let mut bytes = 2;
     for (key, value) in fields {
         let entries = match value {
+            // The names of the report sets say more than their number.
+            Value::Array(_) if key == "report_sources" => vec![(key.clone(), value.clone())],
             Value::Array(items) => vec![(format!("{key}_count"), Value::from(items.len()))],
             Value::Object(build) if key == "build" => build_preview(build),
             Value::Null => Vec::new(),

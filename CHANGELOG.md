@@ -57,6 +57,16 @@ becomes the GitHub Release notes.
   result above that budget is an explicit MCP error. Results within the limit
   are unchanged. Every tool's `outputSchema` now allows the optional
   `deferred_result` marker as an `anyOf` alternative to its required fields.
+- Integration tests are first-class in the structured test tools.
+  `run_maven_test` takes an optional `kind` (`unit`, the default, or
+  `integration`); `integration` runs `verify` with `-Dit.test=<selector>`, so
+  Failsafe runs the selected test after `pre-integration-test`, and skips the
+  Surefire unit tests. `run_maven_lifecycle` accepts the new `test` phase, and
+  its `test` and `verify` results carry `report_status`, `report_sources`,
+  `summary`, `failures` and `report_error` from the Surefire and Failsafe
+  reports of the run. Every test failure names its report set in `source`
+  (`surefire` or `failsafe`), and `run_maven_test` results list the read sets in
+  `report_sources`. See "Test reports" in `README.md`.
 - Public contribution, conduct, support, and security governance:
   `CONTRIBUTING.md` (contribution process, required checks, private-data rules,
   and MIT inbound=outbound terms without a CLA or DCO), `CODE_OF_CONDUCT.md`,
@@ -88,6 +98,13 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- **Behavior change:** `run_maven_test` drops the cached project index, re-reads
+  the reactor model and forgets the project's stored classpaths afterwards, like
+  `run_maven` and `run_maven_lifecycle`, because it compiles into `target`. The
+  next index-dependent request rebuilds the index.
+- **Behavior change:** `run_maven_test` keeps the `timeout`, `runner_error` or
+  `compilation_error` outcome when the reports of the run contain failures,
+  instead of replacing it with `test_failure`.
 - **Breaking:** a classpath resolution failure of an index-backed tool (a missing
   or unusable Maven executable, a failed, timed-out or unstartable Maven run,
   truncated or malformed classpath output,
