@@ -4826,6 +4826,170 @@ async fn a_retry_of_cancelled_heavy_work_waits_for_its_build_to_stop() -> Result
 }
 
 #[tokio::test]
+async fn blocked_report_parsing_does_not_stall_other_requests() -> Result<()> {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+
+    let server = TestServer::start_with_project().await?;
+    let projects = extra_projects(&server, 2)?;
+    let (testing, warm) = (&projects[0], &projects[1]);
+    // The run leaves a named pipe as one report: reading it waits for a writer.
+    let wrapper = testing.join("mvnw");
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+mkdir -p target/surefire-reports
+mkfifo target/surefire-reports/TEST-Blocked.xml
+printf '%s' '<testsuite tests="1"><testcase classname="FooTest" name="runs"/></testsuite>' > target/surefire-reports/TEST-FooTest.xml
+"#,
+    )?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
+    // One runtime worker: a blocking read on the async runtime would stall every request.
+    let (client, _) = server
+        .connect_with_limits(&[
+            ("TOKIO_WORKER_THREADS", "1"),
+            ("MAVEN_TIMEOUT_SECONDS", "30"),
+        ])
+        .await?;
+    let warm_arguments = json!({ "project_path": warm.display().to_string() });
+    call(&client, "index_stats", warm_arguments.clone()).await?;
+
+    let testing_client = client.peer().clone();
+    let request = CallToolRequestParams::new("run_maven_test").with_arguments(arguments(
+        json!({ "project_path": testing.display().to_string(), "test_class": "FooTest" }),
+    ));
+    let running = tokio::spawn(async move { testing_client.call_tool(request).await });
+    let pipe = testing.join("target/surefire-reports/TEST-Blocked.xml");
+    let mut writer = support::open_read_pipe(&pipe).await?;
+
+    let stats = within_budget(
+        "index_stats",
+        call(&client, "index_stats", warm_arguments.clone()),
+    )
+    .await??;
+    assert!(stats.is_object());
+    assert!(!running.is_finished());
+
+    writer.write_all(b"<broken>")?;
+    drop(writer);
+    let result = structured(within_budget("run_maven_test", running).await???);
+    assert_eq!(result["report_status"], "available");
+    assert_eq!(result["tests_executed"], 1);
+    assert_eq!(result["report_errors"].as_array().map(Vec::len), Some(1));
+    assert!(result.get("incomplete").is_none(), "{result}");
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_report_pipe_without_a_writer_does_not_hold_maven_or_heavy_work_for_good() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::start_with_project().await?;
+    let projects = extra_projects(&server, 4)?;
+    let (testing, other, covered) = (&projects[0], &projects[1], &projects[2]);
+    // Keeps the controlled wrapper, so its classpath resolves.
+    let searched = &projects[3];
+    for (project, script) in [
+        (
+            testing,
+            "mkdir -p target/surefire-reports\nmkfifo target/surefire-reports/TEST-Blocked.xml\n",
+        ),
+        (other, ""),
+    ] {
+        let wrapper = project.join("mvnw");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n{script}mkdir -p target/surefire-reports\nprintf '%s' '<testsuite tests=\"1\"><testcase classname=\"FooTest\" name=\"runs\"/></testsuite>' > target/surefire-reports/TEST-FooTest.xml\n"
+            ),
+        )?;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let report = covered.join("target/site/jacoco/jacoco.xml");
+    std::fs::create_dir_all(covered.join("target/site/jacoco"))?;
+    if report.exists() {
+        std::fs::remove_file(&report)?;
+    }
+    let status = std::process::Command::new("mkfifo").arg(&report).status()?;
+    anyhow::ensure!(status.success(), "mkfifo failed");
+    let (client, _) = server
+        .connect_with_limits(&[("MAX_HEAVY_JOBS", "1"), ("MAVEN_TIMEOUT_SECONDS", "30")])
+        .await?;
+    let test_arguments = |project: &Path| json!({ "project_path": project.display().to_string(), "test_class": "FooTest" });
+    let deadline = std::time::Duration::from_secs(20);
+
+    let blocked = tokio::time::timeout(
+        deadline,
+        call(&client, "run_maven_test", test_arguments(testing)),
+    )
+    .await??;
+    assert_eq!(blocked["tests_executed"], 1, "{blocked:#}");
+    assert_eq!(
+        blocked["report_errors"].as_array().map(Vec::len),
+        Some(1),
+        "{blocked:#}"
+    );
+
+    let later = within_budget(
+        "the later Maven call",
+        call(&client, "run_maven_test", test_arguments(other)),
+    )
+    .await??;
+    assert_eq!(later["report_status"], "available", "{later:#}");
+
+    // The only heavy-work slot is free again after the coverage call gave up on the pipe.
+    let covered_arguments = json!({ "project_path": covered.display().to_string() });
+    let coverage = tokio::time::timeout(
+        deadline,
+        call(&client, "get_jacoco_coverage", covered_arguments),
+    )
+    .await??;
+    assert_eq!(coverage["status"], "invalid", "{coverage:#}");
+    assert_eq!(
+        within_budget("search_classes", class_names(&client, searched, "One")).await??,
+        names(&["org.t.AlphaOne"])
+    );
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_with_more_reports_than_the_limit_tells_the_client() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::start_with_project().await?;
+    let project = extra_projects(&server, 1)?.remove(0);
+    let count = maven_mcp::config::MAX_XML_FILES + 2;
+    let wrapper = project.join("mvnw");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nmkdir -p target/surefire-reports\nnumber=0\nwhile [ $number -lt {count} ]; do\n  printf '%s' '<testsuite tests=\"1\"><testcase classname=\"FooTest\" name=\"runs\"/></testsuite>' > target/surefire-reports/TEST-$number.xml\n  number=$((number+1))\ndone\n"
+        ),
+    )?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
+    let (client, _) = server
+        .connect_with_limits(&[("MAVEN_TIMEOUT_SECONDS", "60")])
+        .await?;
+
+    let result = call(
+        &client,
+        "run_maven_test",
+        json!({ "project_path": project.display().to_string(), "test_class": "FooTest" }),
+    )
+    .await?;
+
+    assert_eq!(result["report_status"], "available", "{result:#}");
+    assert_eq!(result["incomplete"], true, "{result:#}");
+    assert_eq!(result["skipped_reports"], 2, "{result:#}");
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn warm_index_validation_runs_as_heavy_work() -> Result<()> {
     let server = TestServer::start_with_project().await?;
     let projects = extra_projects(&server, 2)?;
@@ -6897,6 +7061,26 @@ async fn test_tool_schemas_cover_the_test_phase_and_the_report_sources() -> Resu
         );
         let location = &schema["$defs"]["TestFailureLocation"];
         assert_eq!(location["required"], json!(["file", "line"]), "{name}");
+    }
+    for name in [
+        "run_maven_test",
+        "run_maven_lifecycle",
+        "get_jacoco_coverage",
+        "get_jacoco_coverage_gaps",
+    ] {
+        let schema = output_schema(&tools, name);
+        assert_schema_properties(schema, name, &["incomplete", "skipped_reports"]);
+        let required = schema["anyOf"][0]["required"].as_array().unwrap();
+        assert!(
+            !required.contains(&json!("skipped_reports")),
+            "{name}: {required:?}"
+        );
+        // The gap list always says whether it is complete.
+        assert_eq!(
+            required.contains(&json!("incomplete")),
+            name == "get_jacoco_coverage_gaps",
+            "{name}: {required:?}"
+        );
     }
     Ok(())
 }

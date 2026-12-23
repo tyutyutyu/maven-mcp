@@ -1,10 +1,12 @@
 use std::{
     env,
     ffi::OsString,
-    io::Read,
+    fs::File,
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -63,9 +65,13 @@ pub fn read_bounded_xml(path: &Path) -> Result<String> {
 }
 
 fn read_bounded_xml_with_limit(path: &Path, limit: usize) -> Result<String> {
-    let file = std::fs::File::open(path)?;
+    read_xml(File::open(path)?, limit)
+}
+
+fn read_xml(source: impl Read, limit: usize) -> Result<String> {
     let mut bytes = Vec::new();
-    file.take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
+    source
+        .take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         bail!("XML file exceeds configured MAX_XML_BYTES limit of {limit} bytes");
@@ -112,23 +118,93 @@ fn validate_xml_structure(xml: &str) -> Result<()> {
     Ok(())
 }
 
+/// How long the report reads of one [`XmlBudget`] wait for named pipes, all of them together.
+pub const REPORT_PIPE_TIMEOUT: Duration = Duration::from_secs(10);
+const REPORT_PIPE_POLL: Duration = Duration::from_millis(10);
+
+/// A report file that never blocks its reader for good. A Maven run can leave a named pipe at a
+/// report location: it is opened without waiting for a writer and then polled until it is
+/// closed, the job is cancelled or the deadline passes.
+struct ReportReader {
+    file: File,
+    /// Set for anything but a regular file.
+    deadline: Option<Instant>,
+    /// Until a writer opened a pipe, it reads as ended.
+    writer_seen: bool,
+}
+
+impl ReportReader {
+    fn open(path: &Path, pipe_deadline: &mut Option<Instant>) -> io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(path)?;
+        let deadline = (!file.metadata()?.is_file())
+            .then(|| *pipe_deadline.get_or_insert_with(|| Instant::now() + REPORT_PIPE_TIMEOUT));
+        Ok(Self {
+            file,
+            deadline,
+            writer_seen: false,
+        })
+    }
+}
+
+impl Read for ReportReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(deadline) = self.deadline else {
+            return self.file.read(buffer);
+        };
+        loop {
+            crate::blocking::checkpoint().map_err(io::Error::other)?;
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the named pipe was not written and closed in time",
+                ));
+            }
+            match self.file.read(buffer) {
+                Ok(0) if !self.writer_seen => {}
+                Ok(read) => {
+                    self.writer_seen = true;
+                    return Ok(read);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.writer_seen = true,
+                Err(error) => return Err(error),
+            }
+            std::thread::sleep(REPORT_PIPE_POLL);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct XmlBudget {
     bytes: usize,
     files: usize,
+    pipe_deadline: Option<Instant>,
 }
 
 impl XmlBudget {
     pub fn read(&mut self, path: &Path) -> Result<String> {
+        self.charge(|limit| read_bounded_xml_with_limit(path, limit))
+    }
+
+    /// Like [`Self::read`], for a test or coverage report, which may be a named pipe.
+    pub fn read_report(&mut self, path: &Path) -> Result<String> {
+        let report = ReportReader::open(path, &mut self.pipe_deadline);
+        self.charge(|limit| read_xml(report?, limit))
+    }
+
+    fn charge(&mut self, read: impl FnOnce(usize) -> Result<String>) -> Result<String> {
         if self.files >= MAX_XML_FILES {
             bail!("XML set exceeds MAX_XML_FILES limit of {MAX_XML_FILES}");
         }
         let remaining = MAX_XML_TOTAL_BYTES - self.bytes;
-        let xml = read_bounded_xml_with_limit(path, max_xml_bytes().min(remaining))
-            .map_err(|error| {
-                let message = format!("XML read failed within MAX_XML_BYTES and MAX_XML_TOTAL_BYTES budgets: {error:#}");
-                error.context(message)
-            })?;
+        let xml = read(max_xml_bytes().min(remaining)).map_err(|error| {
+            let message = format!(
+                "XML read failed within MAX_XML_BYTES and MAX_XML_TOTAL_BYTES budgets: {error:#}"
+            );
+            error.context(message)
+        })?;
         self.bytes += xml.len();
         self.files += 1;
         Ok(xml)

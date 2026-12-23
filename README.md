@@ -412,7 +412,7 @@ Project inspection and execution use the same request `project_path`:
   `dependency-management`, `conflict`, or `duplicate` mediation.
 - `get_jacoco_coverage`, `get_jacoco_coverage_gaps` – read-only summaries of
   existing JaCoCo XML reports and the least-covered classes; these tools do not
-  start a Maven process.
+  start a Maven process. See [Coverage reports](#coverage-reports).
 
 List-like tools use an MCP-compatible structured root object:
 `{ "results": [...] }`.
@@ -1604,7 +1604,9 @@ as `method[0]` is a JUnit 4 parameterized name and matches no JUnit 5 test.
 
 `run_maven_test`, and `run_maven_lifecycle` with `test` or `verify`, read the
 `TEST-*.xml` files and `failsafe-summary.xml` that the run wrote or updated, and
-return:
+return the fields below. The reports are looked up only in
+`target/surefire-reports` and `target/failsafe-reports` of the root project and
+of every reactor module; see [Report locations](#report-locations).
 
 - `report_status` – `available`, `missing` (the run wrote no report),
   `no_tests_matched` (`run_maven_test` only: the selector matched no test) or
@@ -1624,7 +1626,13 @@ return:
 - `report_errors` – one entry per report file that could not be read. The counts
   and failures of the other files are kept and `report_status` stays
   `available`, so check this list before reading a run as passed. Omitted when
-  every file was read.
+  every file was read;
+- `incomplete` and `skipped_reports` – the run wrote or updated more than 4096
+  report files of one report set. The newest 4096 of that set were read,
+  `skipped_reports` counts the others, and `summary`, `failures` and
+  `tests_executed` cover only the read files. Both are omitted when no file was
+  skipped. Older reports that the run did not touch never count towards the
+  limit.
 
 A successful Maven run does not mean that a test ran. `run_maven_test` reports a
 run without executed tests as follows, with `tests_executed: 0` and a
@@ -1678,6 +1686,62 @@ that file, the module whose report it is wins. `module` and `location` are
 omitted when no frame matches, for example for generated sources, a source
 directory that the POM configures elsewhere, or a Kotlin file whose directory
 does not follow its package.
+
+#### Report locations
+
+Test and coverage reports are read from fixed locations below the root project
+and every reactor module that the `<modules>` elements of the POMs declare.
+Nothing else of the project is searched, and a symbolic link below a module
+directory is not followed. A named pipe at a report location is read until it
+is written and closed, for at most 10 seconds per report set; after that the
+file counts as unreadable.
+
+| Report | Location in a module |
+| --- | --- |
+| Surefire | `target/surefire-reports` |
+| Failsafe | `target/failsafe-reports` |
+| JaCoCo | `target/site/jacoco-aggregate/jacoco.xml`, `target/site/jacoco/jacoco.xml`, `target/site/jacoco-it/jacoco.xml`, `target/jacoco.xml` |
+
+The server does not evaluate `project.build.directory` or plugin output
+directories, so reports that a POM writes elsewhere are not found. The same
+applies to modules that only a profile declares.
+
+### Coverage reports
+
+`get_jacoco_coverage` and `get_jacoco_coverage_gaps` count every class once:
+
+- A report with `<group>` elements, as `jacoco:report-aggregate` writes it, is
+  an aggregate report. Each of its innermost groups is one module, matched by
+  `artifactId`. A module that an aggregate report covers is read from that
+  report only, and its own reports are ignored. When several aggregate reports
+  cover a module, the first one in reactor module selector order counts, the
+  root project first.
+- A group that matches no module is listed under the group name and replaces
+  nothing, also when that name equals the selector of a module.
+- A group whose `artifactId` several reactor modules share cannot be assigned to
+  one of them. When one of these modules has its own reports, the group is
+  ignored and they are read from their own reports; otherwise the groups of that
+  name are added up and listed under it.
+- Every other module is read from its own reports. When it has several, for
+  example `jacoco.xml` of the unit tests and `jacoco-it/jacoco.xml` of the
+  integration tests, they are merged:
+  - Module lines are united per source file: a line counts once and is covered
+    when any report covers it. Without `<line>` data the best line total of the
+    reports is used, which is a lower bound.
+  - Every other counter is merged per class: the report with the most covered
+    items wins, and the module counter is the sum of the merged classes. The
+    class counters of the gap list, lines included, are merged the same way.
+    The XML does not say which of these items each run covered, so they are a
+    lower bound.
+
+  For the exact union of all counters, merge the execution data with
+  `jacoco:merge` and write one report from it.
+
+A module is `stale` when one of the reports that count for it is older than its
+compiled classes. With more than 4096 report files, the newest 4096 are read,
+and the result carries `incomplete` and `skipped_reports`;
+`get_jacoco_coverage_gaps` also sets `incomplete` when its list is cut at the
+result limit.
 
 ### Arbitrary Maven goals and arguments
 
@@ -1956,7 +2020,7 @@ Surefire and Failsafe reports follow the report-error contract in
 | Entry name bytes | `4096` (fixed) | Maximum bytes in each archive entry name, including directories; checked before ZIP metadata allocation. |
 | Central directory bytes | `67108864` (fixed) | Maximum central-directory size per JAR, including extra fields and comments; checked before ZIP metadata allocation. |
 | XML nesting / elements | `128` / `200000` (fixed) | Structural preflight before XML deserialization. |
-| XML aggregate bytes / files | `67108864` / `4096` (fixed) | One shared budget per module-discovery, JaCoCo-report-set or test-report-set (Surefire and Failsafe) operation. Module traversal also has a depth limit of 128. |
+| XML aggregate bytes / files | `67108864` / `4096` (fixed) | One shared budget per module-discovery or JaCoCo operation, and one per test report set (Surefire or Failsafe) of a run. Report files beyond 4096 are skipped, oldest first, and reported as `incomplete`; see [Report fields](#report-fields). Module traversal also has a depth limit of 128. |
 | `MAX_PROJECT_INDEXES` | `4` | Maximum number of canonical project roots whose index is retained in the in-process project-index cache; the number of retained project runners is four times this value. |
 | `MAX_PROJECT_INDEX_BYTES` | `1073741824` | Budget for the estimated retained memory of cached runners, indexes and running index builds together. Exceeding it evicts least recently used idle entries; a build that cannot fit fails with an error naming this variable. |
 | `MAX_HEAVY_JOBS` | `2` | Maximum number of blocking index, archive and file jobs that run at the same time. |
