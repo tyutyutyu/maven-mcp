@@ -159,7 +159,8 @@ Java-selection flag are:
   jobs that wait for a running slot; beyond it new jobs fail with an "overloaded"
   MCP error.
 - `MAX_XML_BYTES`, default: `16777216`; range 1-67108864. Largest POM, effective
-  POM, JaCoCo or Surefire XML file; larger files fail the request.
+  POM, JaCoCo or Surefire XML file; larger files fail the request, except test
+  reports, which are listed in `report_errors`.
 - `MAX_JAR_ENTRIES`, default: `200000`; range 1-1000000. Maximum entries in one
   archive.
 - `MAX_INDEX_ENTRIES`, default: `20000000`; range 1-20000000. Central-directory

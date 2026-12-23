@@ -414,9 +414,13 @@ pub struct FocusedTestRequest {
         description = "Absolute Maven project root containing pom.xml; its canonical path must be inside a trusted directory tree"
     )]
     project_path: String,
-    #[schemars(description = "Fully-qualified test class name")]
+    #[schemars(
+        description = "Test selector: a class name, a Surefire pattern (*IT, com.acme.*Test, Outer$*), Class#method, or a comma-separated list of these; only ASCII letters, digits and _ $ . * ? [ ] # , are accepted"
+    )]
     test_class: String,
-    #[schemars(description = "Optional exact test method name")]
+    #[schemars(
+        description = "Optional test method name or pattern; test_class must then be one class name or pattern without # or ,"
+    )]
     test_method: Option<String>,
     #[schemars(
         description = "unit (default): Surefire in the test phase with -Dtest; integration: Failsafe in the verify phase with -Dit.test, skipping the Surefire unit tests"
@@ -2243,7 +2247,7 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "Run one validated test class or method, a unit test through Surefire or an integration test through Failsafe, and return structured counts and bounded failure details"
+        description = "Run the tests that a validated selector (class, method, pattern or list) picks, unit tests through Surefire or integration tests through Failsafe, and return structured counts and bounded failure details; tests_executed and report_status tell a run that executed no test from a passed one"
     )]
     async fn run_maven_test(
         &self,

@@ -67,6 +67,18 @@ becomes the GitHub Release notes.
   reports of the run. Every test failure names its report set in `source`
   (`surefire` or `failsafe`), and `run_maven_test` results list the read sets in
   `report_sources`. See "Test reports" in `README.md`.
+- `run_maven_test` accepts Surefire selector patterns in `test_class`: wildcards
+  (`*IT`, `com.acme.*Test`, `Outer$*`), `?`, `[`/`]`, `Class#method` and
+  comma-separated lists; `test_method` accepts patterns too. Whitespace, path
+  separators, NUL, `-` and every other character stay rejected. See "Test
+  selectors" in `README.md`.
+- A focused test run that executed no test is no longer a silent success:
+  `run_maven_test` results carry `tests_executed`, `report_status` has the new
+  value `no_tests_matched` for a selector without a match, and `report_error`
+  names the selector or says that `-DskipTests`, `maven.test.skip` or another
+  skip setting is active. A successful run without a report and without a
+  logged test goal, for example a quiet build, says that test execution could
+  not be confirmed.
 - Public contribution, conduct, support, and security governance:
   `CONTRIBUTING.md` (contribution process, required checks, private-data rules,
   and MIT inbound=outbound terms without a CLA or DCO), `CODE_OF_CONDUCT.md`,
@@ -98,6 +110,12 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- **Behavior change:** one unreadable or malformed report file no longer makes
+  the whole run `invalid`. `run_maven_test` and `run_maven_lifecycle` keep the
+  results of the other files and list the failed ones in the new
+  `report_errors` field; `invalid` now means that no report could be read. A
+  `TEST-*.xml` file whose root element is not `testsuite` is one of the failed
+  files.
 - **Behavior change:** `run_maven_test` drops the cached project index, re-reads
   the reactor model and forgets the project's stored classpaths afterwards, like
   `run_maven` and `run_maven_lifecycle`, because it compiles into `target`. The

@@ -353,11 +353,12 @@ pub struct TestFailureDetail {
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[schemars(
-    description = "Surefire and Failsafe report state: available (parsed), missing (no report for the run) or invalid (unreadable or malformed)"
+    description = "Surefire and Failsafe report state: available (parsed; report_errors lists files that could not be read), missing (no report for the run), no_tests_matched (focused test runs only: the test goal ran in a successful build and the selector matched no test) or invalid (every report of the run is unreadable or malformed)"
 )]
 pub enum TestReportStatus {
     Available,
     Missing,
+    NoTestsMatched,
     Invalid,
 }
 
@@ -365,16 +366,26 @@ pub enum TestReportStatus {
 pub struct FocusedTestResult {
     #[schemars(description = "Whether the test reports of the focused run could be read")]
     pub report_status: TestReportStatus,
-    #[schemars(description = "Report sets that were read for this run; empty unless available")]
+    #[schemars(description = "Report sets that were read for this run; empty when none was read")]
     pub report_sources: Vec<ReportSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Tests that the reports of this run count, including skipped ones; 0 when the run executed no test, omitted when that is unknown"
+    )]
+    pub tests_executed: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<TestSummary>,
     pub failures: Vec<TestFailureDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Why the reports are invalid, or the failure message that failsafe-summary.xml records, for example for a crashed test JVM"
+        description = "Why the reports are invalid, why no test ran (skipped tests or a selector without a match), that test execution could not be confirmed, or the failure message that failsafe-summary.xml records, for example for a crashed test JVM"
     )]
     pub report_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "One entry per report file that could not be read; the counts and failures come from the other files"
+    )]
+    pub report_errors: Vec<String>,
     pub build: MavenBuildResult,
 }
 
@@ -404,6 +415,11 @@ pub struct MavenLifecycleResult {
         description = "Why the reports are invalid, or the failure message that failsafe-summary.xml records, for example for a crashed test JVM"
     )]
     pub report_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "One entry per report file that could not be read; the counts and failures come from the other files"
+    )]
+    pub report_errors: Vec<String>,
     pub run: MavenRunResult,
 }
 
@@ -423,6 +439,7 @@ impl MavenLifecycleResult {
             summary: reports.summary,
             failures: reports.failures,
             report_error: reports.error,
+            report_errors: reports.file_errors,
             run: build.run,
         }
     }
@@ -440,6 +457,8 @@ struct TestReportOutcome {
     summary: Option<TestSummary>,
     failures: Vec<TestFailureDetail>,
     error: Option<String>,
+    /// One entry per report file that could not be read.
+    file_errors: Vec<String>,
 }
 
 impl TestReportOutcome {
@@ -450,6 +469,7 @@ impl TestReportOutcome {
             summary: None,
             failures: Vec::new(),
             error: None,
+            file_errors: Vec::new(),
         }
     }
 
@@ -1036,7 +1056,7 @@ impl MavenRunner {
             Err(error) => return refused(error.to_string()),
         };
         let (build, reports) = self
-            .execute_with_test_reports(MavenOperation::Lifecycle, arguments, wait)
+            .execute_with_test_reports(MavenOperation::Lifecycle, arguments, wait, &mut |_| {})
             .await;
         MavenLifecycleResult::new(build, Some(reports))
     }
@@ -1048,16 +1068,16 @@ impl MavenRunner {
         operation: MavenOperation,
         arguments: Vec<OsString>,
         wait: Duration,
+        observe_stdout: &mut (dyn FnMut(&[u8]) + Send),
     ) -> (MavenBuildResult, TestReportOutcome) {
         let before = self.report_snapshot();
-        let run = self
-            .execute_permitted(operation, arguments, Instant::now(), wait)
-            .await
-            .result;
-        let mut build = MavenBuildResult::from_run(run);
+        let executed = self
+            .execute_permitted(operation, arguments, Instant::now(), wait, observe_stdout)
+            .await;
+        let mut build = MavenBuildResult::from_run(executed.result);
         let reports = self
             .updated_reports(&before)
-            .and_then(|paths| parse_test_reports(&paths, |text| self.redacted(text)));
+            .map(|paths| parse_test_reports(&paths, |text| self.redacted(text)));
         let reports = match reports {
             Ok(parsed) => parsed.into_outcome(),
             Err(error) => TestReportOutcome::invalid(self.redacted(&error.to_string())),
@@ -1084,20 +1104,32 @@ impl MavenRunner {
             focused_test_result(
                 MavenBuildResult::from_run(self.runner_error(started, error)),
                 TestReportOutcome::missing(),
+                None,
             )
         };
-        let arguments = match self.focused_test_arguments(invocation) {
-            Ok(arguments) => arguments,
+        let prepared = focused_test_selector(invocation).and_then(|selector| {
+            let arguments = self.focused_test_arguments(invocation, &selector)?;
+            Ok((selector, arguments))
+        });
+        let (selector, arguments) = match prepared {
+            Ok(prepared) => prepared,
             Err(error) => return refused(error.to_string()),
         };
         let (_permit, wait) = match self.acquire_permit(MavenOperation::FocusedTest).await {
             Ok(acquired) => acquired,
             Err(error) => return refused(error.to_string()),
         };
-        let (build, reports) = self
-            .execute_with_test_reports(MavenOperation::FocusedTest, arguments, wait)
+        // The scanner reads all of stdout, also what the bounded output does not keep.
+        let mut scanner = TestGoalScanner::new(invocation.kind);
+        let (build, mut reports) = self
+            .execute_with_test_reports(MavenOperation::FocusedTest, arguments, wait, &mut |chunk| {
+                scanner.feed(chunk)
+            })
             .await;
-        let result = focused_test_result(build, reports);
+        let output = scanner.finish();
+        let succeeded = build.run.status == MavenRunStatus::Success;
+        let tests_executed = reports.account_for_executed_tests(&selector, output, succeeded);
+        let result = focused_test_result(build, reports, tests_executed);
         let mut last_test_result = self.last_test_result.write().await;
         self.last_test_result_bytes
             .store(focused_test_result_bytes(&result), Ordering::Relaxed);
@@ -1228,6 +1260,7 @@ impl MavenRunner {
                 arguments,
                 Instant::now(),
                 wait,
+                &mut |_| {},
             )
             .await
             .result,
@@ -1535,7 +1568,7 @@ impl MavenRunner {
                 };
             }
         };
-        self.execute_permitted(operation, arguments, started, wait)
+        self.execute_permitted(operation, arguments, started, wait, &mut |_| {})
             .await
     }
 
@@ -1561,9 +1594,10 @@ impl MavenRunner {
         arguments: Vec<OsString>,
         started: Instant,
         wait: Duration,
+        observe_stdout: &mut (dyn FnMut(&[u8]) + Send),
     ) -> ExecutedMaven {
         let trace = MavenRunTrace::start(operation, wait, self.timeout);
-        match self.run_child(arguments, started).await {
+        match self.run_child(arguments, started, observe_stdout).await {
             Ok(executed) => {
                 trace.finish(&executed.result, None);
                 executed
@@ -1585,6 +1619,7 @@ impl MavenRunner {
         &self,
         arguments: Vec<OsString>,
         started: Instant,
+        observe_stdout: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<ExecutedMaven, (RunFailure, String)> {
         let executable = self
             .validated_executable()
@@ -1617,8 +1652,8 @@ impl MavenRunner {
         // join! retains a completed reader's result while the other is pending.
         let mut readers = Box::pin(async move {
             tokio::join!(
-                read_bounded(stdout, max_output),
-                read_bounded(stderr, max_output)
+                read_bounded(stdout, max_output, observe_stdout),
+                read_bounded(stderr, max_output, |_| {})
             )
         });
 
@@ -1712,17 +1747,13 @@ impl MavenRunner {
         Ok(arguments)
     }
 
-    fn focused_test_arguments(&self, invocation: &FocusedTestInvocation) -> Result<Vec<OsString>> {
-        validate_java_selector(&invocation.test_class, "test_class")?;
-        if let Some(method) = invocation.test_method.as_deref() {
-            validate_java_selector(method, "test_method")?;
-        }
+    fn focused_test_arguments(
+        &self,
+        invocation: &FocusedTestInvocation,
+        selector: &str,
+    ) -> Result<Vec<OsString>> {
         let mut arguments =
             self.base_arguments(invocation.module.as_deref(), invocation.also_make)?;
-        let selector = invocation.test_method.as_ref().map_or_else(
-            || invocation.test_class.clone(),
-            |method| format!("{}#{method}", invocation.test_class),
-        );
         match invocation.kind {
             TestKind::Unit => {
                 arguments.push(OsString::from("test"));
@@ -1966,14 +1997,139 @@ struct ExecutedMaven {
     raw_stdout: String,
 }
 
-fn focused_test_result(build: MavenBuildResult, reports: TestReportOutcome) -> FocusedTestResult {
+fn focused_test_result(
+    build: MavenBuildResult,
+    reports: TestReportOutcome,
+    tests_executed: Option<usize>,
+) -> FocusedTestResult {
     FocusedTestResult {
         report_status: reports.status,
         report_sources: reports.sources,
+        tests_executed,
         summary: reports.summary,
         failures: reports.failures,
         report_error: reports.error,
+        report_errors: reports.file_errors,
         build,
+    }
+}
+
+/// What the output of a focused run says about the goal that runs the selected tests:
+/// `surefire:test` for unit tests, `failsafe:integration-test` for integration tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TestGoalOutput {
+    /// The goal started.
+    ran: bool,
+    /// The plugin logged that a skip property is active.
+    skipped: bool,
+    /// The plugin counted at least one test, even without writing an XML report.
+    counted_tests: bool,
+}
+
+/// Bytes of an output line that the scanner looks at; the lines it reads are shorter.
+const MAX_SCANNED_LINE_BYTES: usize = 1024;
+
+/// Reads `TestGoalOutput` from a stream as it arrives, holding at most one line.
+struct TestGoalScanner {
+    kind: TestKind,
+    output: TestGoalOutput,
+    inside_plugin: bool,
+    line: Vec<u8>,
+}
+
+impl TestGoalScanner {
+    fn new(kind: TestKind) -> Self {
+        Self {
+            kind,
+            output: TestGoalOutput::default(),
+            inside_plugin: false,
+            line: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+            let room = MAX_SCANNED_LINE_BYTES - self.line.len();
+            self.line.extend_from_slice(&part[..part.len().min(room)]);
+            if part.ends_with(b"\n") {
+                self.read_line();
+            }
+        }
+    }
+
+    fn finish(mut self) -> TestGoalOutput {
+        self.read_line();
+        self.output
+    }
+
+    fn read_line(&mut self) {
+        let (plugin, long_name, goal) = match self.kind {
+            TestKind::Unit => ("surefire", "maven-surefire-plugin", "test"),
+            TestKind::Integration => ("failsafe", "maven-failsafe-plugin", "integration-test"),
+        };
+        let line = String::from_utf8_lossy(&self.line);
+        let line = line.trim_end();
+        if let Some(header) = line.strip_prefix("[INFO] --- ") {
+            let mut mojo = header.split_whitespace().next().unwrap_or("").split(':');
+            let name = mojo.next().unwrap_or("");
+            self.inside_plugin = name == plugin || name == long_name;
+            self.output.ran |= self.inside_plugin && mojo.next_back() == Some(goal);
+        } else if self.inside_plugin {
+            self.output.skipped |= line == "[INFO] Tests are skipped.";
+            self.output.counted_tests |= line
+                .split_once("Tests run: ")
+                .and_then(|(_, counts)| counts.split(',').next())
+                .and_then(|count| count.trim().parse::<usize>().ok())
+                .is_some_and(|count| count > 0);
+        }
+        self.line.clear();
+    }
+}
+
+impl TestReportOutcome {
+    /// Returns the number of tests that the run executed, or `None` when neither the reports
+    /// nor the output tell. A run that executed no test gets the reason as its report error,
+    /// and so does a successful run that nothing confirms, so that a successful build is not
+    /// read as passed tests.
+    fn account_for_executed_tests(
+        &mut self,
+        selector: &str,
+        output: TestGoalOutput,
+        succeeded: bool,
+    ) -> Option<usize> {
+        let counted = self.summary.as_ref().map_or(0, |summary| {
+            [summary.failed, summary.errors, summary.skipped]
+                .iter()
+                .fold(summary.passed, |total, count| total.saturating_add(*count))
+        });
+        if counted > 0 {
+            return Some(counted);
+        }
+        // An unreadable file, a crashed test JVM, or tests that only the output counts leave
+        // open how many tests ran.
+        if self.error.is_some() || !self.file_errors.is_empty() || output.counted_tests {
+            return None;
+        }
+        if output.skipped {
+            self.error = Some(format!(
+                "tests are skipped (-DskipTests, maven.test.skip or another skip setting is active), so the selector `{selector}` ran no test"
+            ));
+            return Some(0);
+        }
+        let reported = self.status == TestReportStatus::Available;
+        if succeeded && (reported || output.ran) {
+            self.status = TestReportStatus::NoTestsMatched;
+            self.error = Some(format!(
+                "no test matched the selector `{selector}`; check the class and method names, the module and the test kind"
+            ));
+            return Some(0);
+        }
+        if succeeded {
+            self.error = Some(format!(
+                "test execution could not be confirmed for the selector `{selector}`: the run wrote no report and the Maven output shows no started test goal; likely causes are quiet output (-q), an active skip setting such as -DskipTests or maven.test.skip, an unbound test goal or disabled XML reports"
+            ));
+        }
+        reported.then_some(0)
     }
 }
 
@@ -1983,6 +2139,11 @@ fn focused_test_result_bytes(result: &FocusedTestResult) -> u64 {
     let build = &result.build;
     let total = std::mem::size_of::<FocusedTestResult>()
         + result.report_error.as_deref().map_or(0, str::len)
+        + result
+            .report_errors
+            .iter()
+            .map(|error| error.len() + STRING_OVERHEAD)
+            .sum::<usize>()
         + result
             .failures
             .iter()
@@ -2273,7 +2434,12 @@ impl BoundedOutput {
     }
 }
 
-async fn read_bounded<R>(reader: Option<R>, limit: usize) -> Result<BoundedOutput>
+/// `observe` sees every byte of the stream, including the bytes beyond `limit`.
+async fn read_bounded<R>(
+    reader: Option<R>,
+    limit: usize,
+    mut observe: impl FnMut(&[u8]),
+) -> Result<BoundedOutput>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
@@ -2291,6 +2457,7 @@ where
         if read == 0 {
             break;
         }
+        observe(&buffer[..read]);
         if read >= limit {
             output.tail.clear();
             output
@@ -2405,16 +2572,59 @@ fn parse_reactor_summary(output: &str) -> Vec<ReactorModuleResult> {
     results
 }
 
-fn validate_java_selector(value: &str, name: &str) -> Result<()> {
-    if value.is_empty()
-        || value.len() > 512
-        || !value.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '_' | '$' | '.')
+const MAX_TEST_SELECTOR_BYTES: usize = 512;
+
+/// One class or method name of a test selector, or a Surefire pattern of it.
+fn is_selector_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || matches!(character, '_' | '$' | '.' | '*' | '?' | '[' | ']')
         })
-    {
-        bail!("{name} must be a Java class or method name without shell syntax");
+}
+
+/// The value of `-Dtest` or `-Dit.test`. It is passed to Maven without a shell, and the
+/// grammar is the subset of the Surefire filter syntax that selects tests:
+///
+/// ```text
+/// selector = item *("," item)      only without test_method
+/// item     = name ["#" name]
+/// name     = 1*(ASCII letter / digit / "_" / "$" / "." / "*" / "?" / "[" / "]")
+/// ```
+///
+/// With `test_method`, `test_class` and `test_method` are one `name` each. Whitespace, path
+/// separators, NUL, `-`, exclusions (`!`) and `%regex[...]` are rejected.
+fn focused_test_selector(invocation: &FocusedTestInvocation) -> Result<String> {
+    let test_class = invocation.test_class.as_str();
+    let method = invocation.test_method.as_deref();
+    for (value, field) in [(Some(test_class), "test_class"), (method, "test_method")] {
+        if value.is_some_and(|value| value.len() > MAX_TEST_SELECTOR_BYTES) {
+            bail!("{field} must be at most {MAX_TEST_SELECTOR_BYTES} bytes");
+        }
     }
-    Ok(())
+    if let Some(method) = method {
+        if !is_selector_name(test_class) {
+            bail!(
+                "test_class must be one class name or pattern without '#' or ',' when test_method is set"
+            );
+        }
+        if !is_selector_name(method) {
+            bail!("test_method must be one method name or pattern without shell syntax");
+        }
+        return Ok(format!("{test_class}#{method}"));
+    }
+    let valid = test_class
+        .split(',')
+        .all(|item| match item.split_once('#') {
+            Some((class, method)) => is_selector_name(class) && is_selector_name(method),
+            None => is_selector_name(item),
+        });
+    if !valid {
+        bail!(
+            "test_class must be a test selector (class, pattern, Class#method or a comma-separated list) without shell syntax"
+        );
+    }
+    Ok(test_class.to_owned())
 }
 
 fn test_source_relative(path: &Path) -> Option<PathBuf> {
@@ -2515,6 +2725,7 @@ struct ParsedTestReports {
     summary: TestSummary,
     failures: Vec<TestFailureDetail>,
     failure_messages: Vec<String>,
+    file_errors: Vec<String>,
 }
 
 impl ParsedTestReports {
@@ -2526,17 +2737,26 @@ impl ParsedTestReports {
         skipped: usize,
     ) -> Result<()> {
         let passed = tests.saturating_sub(checked_test_count(&[failed, errors, skipped])?);
-        let summary = &mut self.summary;
-        summary.passed = checked_test_count(&[summary.passed, passed])?;
-        summary.failed = checked_test_count(&[summary.failed, failed])?;
-        summary.errors = checked_test_count(&[summary.errors, errors])?;
-        summary.skipped = checked_test_count(&[summary.skipped, skipped])?;
+        // The totals change only when every sum fits, so a rejected file leaves no trace.
+        let summary = &self.summary;
+        self.summary = TestSummary {
+            passed: checked_test_count(&[summary.passed, passed])?,
+            failed: checked_test_count(&[summary.failed, failed])?,
+            errors: checked_test_count(&[summary.errors, errors])?,
+            skipped: checked_test_count(&[summary.skipped, skipped])?,
+        };
         Ok(())
     }
 
     fn into_outcome(self) -> TestReportOutcome {
         if self.sources.is_empty() {
-            return TestReportOutcome::missing();
+            return match self.file_errors.first().cloned() {
+                None => TestReportOutcome::missing(),
+                Some(first) => TestReportOutcome {
+                    file_errors: self.file_errors,
+                    ..TestReportOutcome::invalid(first)
+                },
+            };
         }
         let error = (!self.failure_messages.is_empty()).then(|| {
             self.failure_messages
@@ -2551,8 +2771,16 @@ impl ParsedTestReports {
             summary: Some(self.summary),
             failures: self.failures,
             error,
+            file_errors: self.file_errors,
         }
     }
+}
+
+fn out_of_range_report(path: &Path, source: ReportSource) -> String {
+    format!(
+        "test report counts are out of range in {}",
+        report_label(path, source)
+    )
 }
 
 fn checked_test_count(counts: &[usize]) -> Result<usize> {
@@ -2562,16 +2790,16 @@ fn checked_test_count(counts: &[usize]) -> Result<usize> {
         .context("test report counts are out of range")
 }
 
-/// The deserializer ignores the name of the root element, and every field of the summary is
-/// optional, so any other document would otherwise read as an empty summary.
-fn require_failsafe_summary_root(xml: &str) -> Result<()> {
+/// The deserializer ignores the name of the root element, and every field of the reports is
+/// optional, so any other document would otherwise read as an empty report.
+fn require_report_root(xml: &str, expected: &str) -> Result<()> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     loop {
         match reader.read_event()? {
             Event::Start(root) | Event::Empty(root) => {
-                if root.local_name().into_inner() != "failsafe-summary" {
-                    bail!("the root element is not failsafe-summary");
+                if root.local_name().into_inner() != expected {
+                    bail!("the root element is not {expected}");
                 }
                 return Ok(());
             }
@@ -2586,30 +2814,43 @@ fn parse_report_xml<T: serde::de::DeserializeOwned>(
     path: &Path,
     source: ReportSource,
 ) -> Result<T> {
-    let xml = budget.read(path)?;
+    let xml = budget.read(path).map_err(|error| {
+        let message = format!("cannot read {}: {error}", report_label(path, source));
+        error.context(message)
+    })?;
+    let parse = || -> Result<T> {
+        let root = if path
+            .file_name()
+            .is_some_and(|name| name == FAILSAFE_SUMMARY_FILE)
+        {
+            "failsafe-summary"
+        } else {
+            "testsuite"
+        };
+        require_report_root(&xml, root)?;
+        Ok(quick_xml::de::from_str(&xml)?)
+    };
+    parse().with_context(|| format!("invalid {}", report_label(path, source)))
+}
+
+/// Names a report file without its directory, which would be a host path.
+fn report_label(path: &Path, source: ReportSource) -> String {
     let file_name = path
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("<unknown>");
-    let parse = || -> Result<T> {
-        if file_name == FAILSAFE_SUMMARY_FILE {
-            require_failsafe_summary_root(&xml)?;
-        }
-        Ok(quick_xml::de::from_str(&xml)?)
-    };
-    parse().with_context(|| format!("invalid {} XML report {file_name}", source.plugin_name()))
+    format!("{} XML report {file_name}", source.plugin_name())
 }
 
 /// `redact` applies to every reported failure string before it is truncated, so a truncated
 /// message never ends in a partial secret or host path.
 ///
 /// The counts come from the `TEST-*.xml` files. A `failsafe-summary.xml` adds its failure
-/// message, and its counts only when its directory has no `TEST-*.xml` among `paths`, as
-/// after a test JVM that crashed before it wrote one.
-fn parse_test_reports(
-    paths: &[PathBuf],
-    redact: impl Fn(&str) -> String,
-) -> Result<ParsedTestReports> {
+/// message, and its counts only when its directory has no readable `TEST-*.xml` among
+/// `paths`, as after a test JVM that crashed before it wrote one.
+///
+/// A file that cannot be read is listed in the file errors; the other files still count.
+fn parse_test_reports(paths: &[PathBuf], redact: impl Fn(&str) -> String) -> ParsedTestReports {
     let mut reports = ParsedTestReports::default();
     let mut detailed_directories = BTreeSet::new();
     let mut xml_budget = crate::config::XmlBudget::default();
@@ -2618,11 +2859,41 @@ fn parse_test_reports(
             .is_some_and(|name| name == FAILSAFE_SUMMARY_FILE)
     });
     for path in suites {
+        match reports.add_suite(&mut xml_budget, path, &redact) {
+            Ok(()) => {
+                detailed_directories.insert(path.parent());
+            }
+            Err(error) => reports.file_errors.push(redact(&error.to_string())),
+        }
+    }
+    for path in summaries {
+        let detailed = detailed_directories.contains(&path.parent());
+        if let Err(error) = reports.add_failsafe_summary(&mut xml_budget, path, detailed, &redact) {
+            reports.file_errors.push(redact(&error.to_string()));
+        }
+    }
+    reports.failures.sort_by(|left, right| {
+        (&left.class_name, &left.test_name, left.source).cmp(&(
+            &right.class_name,
+            &right.test_name,
+            right.source,
+        ))
+    });
+    reports
+}
+
+impl ParsedTestReports {
+    fn add_suite(
+        &mut self,
+        budget: &mut crate::config::XmlBudget,
+        path: &Path,
+        redact: impl Fn(&str) -> String,
+    ) -> Result<()> {
         let source = ReportSource::of_report(path).unwrap_or(ReportSource::Surefire);
-        let suite: RawTestSuite = parse_report_xml(&mut xml_budget, path, source)?;
-        reports.sources.insert(source);
-        detailed_directories.insert(path.parent());
-        reports.add_counts(suite.tests, suite.failures, suite.errors, suite.skipped)?;
+        let suite: RawTestSuite = parse_report_xml(budget, path, source)?;
+        self.add_counts(suite.tests, suite.failures, suite.errors, suite.skipped)
+            .with_context(|| out_of_range_report(path, source))?;
+        self.sources.insert(source);
         for test_case in suite.test_cases {
             let RawTestCase {
                 class_name,
@@ -2634,7 +2905,7 @@ fn parse_test_reports(
                 .map(|problem| (TestFailureKind::Failure, problem))
                 .or_else(|| error.map(|problem| (TestFailureKind::Error, problem)));
             if let Some((kind, problem)) = problem {
-                reports.failures.push(test_failure_detail(
+                self.failures.push(test_failure_detail(
                     &class_name,
                     &name,
                     kind,
@@ -2644,43 +2915,46 @@ fn parse_test_reports(
                 ));
             }
         }
+        Ok(())
     }
-    for path in summaries {
-        let summary: RawFailsafeSummary =
-            parse_report_xml(&mut xml_budget, path, ReportSource::Failsafe)?;
+
+    /// `detailed` says that `TEST-*.xml` files of the same directory already counted.
+    fn add_failsafe_summary(
+        &mut self,
+        budget: &mut crate::config::XmlBudget,
+        path: &Path,
+        detailed: bool,
+        redact: impl Fn(&str) -> String,
+    ) -> Result<()> {
+        let summary: RawFailsafeSummary = parse_report_xml(budget, path, ReportSource::Failsafe)?;
+        let counted = checked_test_count(&[
+            summary.completed,
+            summary.failures,
+            summary.errors,
+            summary.skipped,
+        ])
+        .with_context(|| out_of_range_report(path, ReportSource::Failsafe))?;
         if let Some(message) = summary
             .failure_message
             .as_deref()
             .map(str::trim)
             .filter(|message| !message.is_empty())
         {
-            reports.sources.insert(ReportSource::Failsafe);
-            reports.failure_messages.push(redact(message));
+            self.sources.insert(ReportSource::Failsafe);
+            self.failure_messages.push(redact(message));
         }
-        let counted = checked_test_count(&[
-            summary.completed,
-            summary.failures,
-            summary.errors,
-            summary.skipped,
-        ])?;
-        if counted > 0 && !detailed_directories.contains(&path.parent()) {
-            reports.sources.insert(ReportSource::Failsafe);
-            reports.add_counts(
+        if counted > 0 && !detailed {
+            self.add_counts(
                 summary.completed,
                 summary.failures,
                 summary.errors,
                 summary.skipped,
-            )?;
+            )
+            .with_context(|| out_of_range_report(path, ReportSource::Failsafe))?;
+            self.sources.insert(ReportSource::Failsafe);
         }
+        Ok(())
     }
-    reports.failures.sort_by(|left, right| {
-        (&left.class_name, &left.test_name, left.source).cmp(&(
-            &right.class_name,
-            &right.test_name,
-            right.source,
-        ))
-    });
-    Ok(reports)
 }
 
 fn test_failure_detail(
