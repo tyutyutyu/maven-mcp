@@ -107,6 +107,9 @@ becomes the GitHub Release notes.
   `timed_out` fields carry a description. `reactor_summary[].status` is now a
   documented closed enum (`success`, `failure`, `skipped`) with the same string
   values.
+- Structured test failures carry `exception_type`, a bounded and redacted
+  `stack_trace`, the `location` and `module` of the first project frame, and
+  `duration_ms`, also when the report has no failure message.
 
 ### Changed
 
