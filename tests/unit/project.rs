@@ -9,47 +9,421 @@ fn no_sources() -> ReactorSources<'static> {
     ReactorSources::new(Path::new("/nonexistent"), [])
 }
 
-#[test]
-fn report_discovery_enforces_aggregate_file_boundaries() {
-    let root = TempDir::new().unwrap();
-    let surefire = root.path().join("target/surefire-reports");
-    fs::create_dir_all(&surefire).unwrap();
-    for i in 0..crate::config::MAX_XML_FILES {
-        let directory = root.path().join(format!("target/report-{i}"));
-        fs::create_dir_all(&directory).unwrap();
-        fs::write(directory.join("jacoco.xml"), "<report/>").unwrap();
-        fs::write(surefire.join(format!("TEST-{i}.xml")), "<testsuite/>").unwrap();
+const PASSED_SUITE: &str =
+    r#"<testsuite tests="1"><testcase classname="FooTest" name="runs"/></testsuite>"#;
+
+fn write_report(root: &Path, relative: &str, xml: &str) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, xml).unwrap();
+}
+
+async fn run_foo_test(config: &ProjectExecutionConfig) -> FocusedTestResult {
+    MavenRunner::discover(config)
+        .unwrap()
+        .run_focused_test(&FocusedTestInvocation {
+            test_class: "FooTest".to_owned(),
+            test_method: None,
+            module: None,
+            also_make: false,
+            kind: TestKind::Unit,
+        })
+        .await
+}
+
+#[tokio::test]
+async fn stale_reports_beyond_the_file_limit_do_not_affect_a_focused_test() {
+    let script = format!(
+        "#!/bin/sh\nprintf '%s' '{PASSED_SUITE}' > core/target/surefire-reports/TEST-FooTest.xml\n"
+    );
+    let (root, config) = wrapper_project(&script);
+    for module in ["core", "apps/web"] {
+        let reports = root.path().join(module).join("target/surefire-reports");
+        fs::create_dir_all(&reports).unwrap();
+        for number in 0..2500 {
+            fs::write(reports.join(format!("TEST-Stale{number}.xml")), "<broken>").unwrap();
+        }
     }
+
+    let result = run_foo_test(&config).await;
+
+    assert_eq!(result.report_status, TestReportStatus::Available);
+    assert_eq!(result.tests_executed, Some(1));
+    assert!(
+        result.report_errors.is_empty(),
+        "{:?}",
+        result.report_errors
+    );
+    assert!(!result.incomplete);
+    assert_eq!(result.skipped_reports, 0);
+}
+
+#[tokio::test]
+async fn a_run_with_more_reports_than_the_limit_reads_the_newest_and_says_so() {
+    let count = crate::config::MAX_XML_FILES + 1;
+    let script = format!(
+        "#!/bin/sh\nmkdir -p target/surefire-reports\nnumber=0\nwhile [ $number -lt {count} ]; do\n  printf '%s' '{PASSED_SUITE}' > target/surefire-reports/TEST-$number.xml\n  number=$((number+1))\ndone\nmkdir -p target/failsafe-reports\nprintf '%s' '{PASSED_SUITE}' > target/failsafe-reports/TEST-BarIT.xml\n"
+    );
+    let (_root, mut config) = wrapper_project(&script);
+    config.timeout = Duration::from_secs(60);
+
+    let result = run_foo_test(&config).await;
+
+    assert_eq!(result.report_status, TestReportStatus::Available);
+    assert!(result.incomplete);
+    assert_eq!(result.skipped_reports, 1);
+    // The limit applies to each report set, so the Failsafe report still counts.
     assert_eq!(
-        discover_jacoco_reports(root.path()).unwrap().len(),
-        crate::config::MAX_XML_FILES
-    );
-    let paths = discover_report_files(root.path()).unwrap();
-    assert_eq!(paths.len(), crate::config::MAX_XML_FILES);
-    assert!(
-        parse_test_reports(&paths, &mut no_sources(), str::to_owned)
-            .file_errors
-            .is_empty()
-    );
-    let mut too_many = paths;
-    too_many.push(too_many[0].clone());
-    let errors = parse_test_reports(&too_many, &mut no_sources(), str::to_owned).file_errors;
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].contains("MAX_XML_FILES"), "{errors:?}");
-    fs::write(root.path().join("target/jacoco.xml"), "<report/>").unwrap();
-    fs::write(surefire.join("TEST-over.xml"), "<testsuite/>").unwrap();
-    assert!(
-        discover_jacoco_reports(root.path())
-            .unwrap_err()
-            .to_string()
-            .contains("MAX_XML_FILES")
+        result.tests_executed,
+        Some(crate::config::MAX_XML_FILES + 1)
     );
     assert!(
-        discover_report_files(root.path())
-            .unwrap_err()
-            .to_string()
-            .contains("MAX_XML_FILES")
+        result.report_errors.is_empty(),
+        "{:?}",
+        result.report_errors
     );
+}
+
+#[test]
+fn the_soft_limit_keeps_the_newest_reports_in_path_order() {
+    let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    let reports = vec![(at(1), "a"), (at(3), "c"), (at(2), "b")];
+    assert_eq!(
+        report_files::newest(reports.clone(), 2),
+        (vec!["b", "c"], 1)
+    );
+    assert_eq!(report_files::newest(reports, 3), (vec!["a", "b", "c"], 0));
+}
+
+#[tokio::test]
+async fn reports_outside_the_module_build_directories_are_never_read() {
+    let outside = [
+        "node_modules/pkg/target/surefire-reports/TEST-Node.xml",
+        "tools/target/surefire-reports/TEST-Tools.xml",
+        "core/target/nested/surefire-reports/TEST-Nested.xml",
+        "core/surefire-reports/TEST-Source.xml",
+    ];
+    let writes = outside
+        .iter()
+        .map(|path| {
+            let directory = Path::new(path).parent().unwrap().display();
+            format!("mkdir -p {directory}\nprintf '%s' '<broken>' > {path}\n")
+        })
+        .collect::<String>();
+    let script = format!(
+        "#!/bin/sh\n{writes}mkdir -p core/target/surefire-reports\nprintf '%s' '{PASSED_SUITE}' > core/target/surefire-reports/TEST-FooTest.xml\n"
+    );
+    let (root, config) = wrapper_project(&script);
+    for path in [
+        "node_modules/pkg/target/site/jacoco/jacoco.xml",
+        "tools/target/site/jacoco/jacoco.xml",
+        "core/target/nested/jacoco.xml",
+    ] {
+        write_report(root.path(), path, "<broken>");
+    }
+    // A symbolic link below a module is not followed, also into the project.
+    std::os::unix::fs::symlink(
+        root.path().join("tools/target"),
+        root.path().join("apps/target"),
+    )
+    .unwrap();
+
+    let result = run_foo_test(&config).await;
+    assert_eq!(result.report_status, TestReportStatus::Available);
+    assert_eq!(result.tests_executed, Some(1));
+    assert!(
+        result.report_errors.is_empty(),
+        "{:?}",
+        result.report_errors
+    );
+
+    let coverage = MavenRunner::discover(&config).unwrap().jacoco_coverage();
+    assert_eq!(coverage.status, CoverageStatus::Missing, "{coverage:?}");
+}
+
+fn jacoco_class(name: &str, missed: u64, covered: u64) -> String {
+    format!(
+        r#"<class name="org/example/{name}"><counter type="LINE" missed="{missed}" covered="{covered}"/></class>"#
+    )
+}
+
+fn jacoco_body(classes: &[(&str, u64, u64)]) -> String {
+    let (missed, covered) = classes.iter().fold((0, 0), |(missed, covered), class| {
+        (missed + class.1, covered + class.2)
+    });
+    let source_files = classes
+        .iter()
+        .map(|(name, missed, covered)| {
+            let lines = (1..=missed + covered)
+                .map(|number| (number, number <= *covered))
+                .collect::<Vec<_>>();
+            jacoco_source_file(name, &lines)
+        })
+        .collect::<String>();
+    let classes = classes
+        .iter()
+        .map(|(name, missed, covered)| jacoco_class(name, *missed, *covered))
+        .collect::<String>();
+    format!(
+        r#"<package name="org/example">{classes}{source_files}</package><counter type="LINE" missed="{missed}" covered="{covered}"/>"#
+    )
+}
+
+/// `lines` are `(number, covered)` pairs.
+fn jacoco_source_file(name: &str, lines: &[(u64, bool)]) -> String {
+    let lines = lines
+        .iter()
+        .map(|(number, covered)| {
+            let (missed, covered) = (u64::from(!covered), u64::from(*covered));
+            format!(r#"<line nr="{number}" mi="{missed}" ci="{covered}" mb="0" cb="0"/>"#)
+        })
+        .collect::<String>();
+    format!(r#"<sourcefile name="{name}.java">{lines}</sourcefile>"#)
+}
+
+fn gap_lines(result: &CoverageGapResult) -> Vec<(&str, &str, u64)> {
+    result
+        .gaps
+        .iter()
+        .map(|gap| {
+            let covered = gap.line.as_ref().unwrap().covered;
+            (gap.module.as_str(), gap.class_name.as_str(), covered)
+        })
+        .collect()
+}
+
+#[test]
+fn unit_and_integration_coverage_of_a_module_counts_each_class_once() {
+    let (root, config) = wrapper_project("#!/bin/sh\nexit 0\n");
+    write_report(
+        root.path(),
+        "core/target/site/jacoco/jacoco.xml",
+        &format!(
+            "<report>{}</report>",
+            jacoco_body(&[("Both", 8, 2), ("UnitOnly", 0, 5)])
+        ),
+    );
+    write_report(
+        root.path(),
+        "core/target/site/jacoco-it/jacoco.xml",
+        &format!(
+            "<report>{}</report>",
+            jacoco_body(&[("Both", 3, 7), ("ItOnly", 1, 1)])
+        ),
+    );
+    let runner = MavenRunner::discover(&config).unwrap();
+
+    let summary = runner.jacoco_coverage();
+    assert_eq!(summary.reports.len(), 1);
+    let lines = summary.project_metrics.lines.as_ref().unwrap();
+    assert_eq!((lines.missed, lines.covered), (4, 13));
+    assert_eq!(
+        gap_lines(&runner.jacoco_coverage_gaps(None)),
+        [
+            ("core", "org.example.ItOnly", 1),
+            ("core", "org.example.Both", 7),
+            ("core", "org.example.UnitOnly", 5),
+        ]
+    );
+}
+
+/// A report whose outer class and anonymous class share line 2.
+fn shared_line_report(covered: [bool; 3]) -> String {
+    let count = |lines: &[bool]| lines.iter().filter(|line| **line).count() as u64;
+    let outer = count(&covered[..2]);
+    let nested = count(&covered[1..]);
+    let all = count(&covered);
+    let lines = [(1, covered[0]), (2, covered[1]), (3, covered[2])];
+    format!(
+        r#"<report><package name="org/example">{}{}{}</package><counter type="LINE" missed="{}" covered="{all}"/></report>"#,
+        jacoco_class("Outer", 2 - outer, outer),
+        jacoco_class("Outer$1", 2 - nested, nested),
+        jacoco_source_file("Outer", &lines),
+        3 - all,
+    )
+}
+
+#[test]
+fn merged_line_totals_count_a_line_that_classes_share_once() {
+    let (root, config) = wrapper_project("#!/bin/sh\nexit 0\n");
+    let unit = "core/target/site/jacoco/jacoco.xml";
+    let integration = "core/target/site/jacoco-it/jacoco.xml";
+    let report = shared_line_report([true, true, false]);
+    write_report(root.path(), unit, &report);
+    write_report(root.path(), integration, &report);
+    let runner = MavenRunner::discover(&config).unwrap();
+    let lines = || {
+        let metrics = runner.jacoco_coverage().project_metrics;
+        let lines = metrics.lines.unwrap();
+        (lines.missed, lines.covered)
+    };
+
+    assert_eq!(lines(), (1, 2));
+
+    write_report(
+        root.path(),
+        integration,
+        &shared_line_report([false, false, true]),
+    );
+    assert_eq!(lines(), (0, 3));
+}
+
+#[test]
+fn reports_without_line_data_keep_the_best_line_total() {
+    let (root, config) = wrapper_project("#!/bin/sh\nexit 0\n");
+    for (path, missed, covered) in [
+        ("core/target/site/jacoco/jacoco.xml", 3, 1),
+        ("core/target/site/jacoco-it/jacoco.xml", 1, 3),
+    ] {
+        let report = format!(
+            r#"<report><package name="org/example">{}</package><counter type="LINE" missed="{missed}" covered="{covered}"/></report>"#,
+            jacoco_class("Foo", missed, covered)
+        );
+        write_report(root.path(), path, &report);
+    }
+
+    let summary = MavenRunner::discover(&config).unwrap().jacoco_coverage();
+
+    let lines = summary.project_metrics.lines.unwrap();
+    assert_eq!((lines.missed, lines.covered), (1, 3));
+}
+
+fn aggregate_of(groups: &[(&str, &str)]) -> String {
+    let groups = groups
+        .iter()
+        .map(|(name, class)| {
+            format!(
+                r#"<group name="{name}">{}</group>"#,
+                jacoco_body(&[(class, 1, 3)])
+            )
+        })
+        .collect::<String>();
+    format!("<report>{groups}</report>")
+}
+
+#[test]
+fn an_aggregate_group_named_like_a_module_selector_replaces_nothing() {
+    let (root, config) = wrapper_project("#!/bin/sh\nexit 0\n");
+    write_pom(&root.path().join("core/pom.xml"), "core-lib", "jar", &[]);
+    write_report(
+        root.path(),
+        "core/target/site/jacoco/jacoco.xml",
+        &format!("<report>{}</report>", jacoco_body(&[("Own", 0, 2)])),
+    );
+    write_report(
+        root.path(),
+        "target/site/jacoco-aggregate/jacoco.xml",
+        &aggregate_of(&[("core", "External")]),
+    );
+    let runner = MavenRunner::discover(&config).unwrap();
+
+    assert_eq!(
+        gap_lines(&runner.jacoco_coverage_gaps(None)),
+        [
+            ("core", "org.example.External", 3),
+            ("core", "org.example.Own", 2),
+        ]
+    );
+    let summary = runner.jacoco_coverage();
+    assert_eq!(summary.reports.len(), 2);
+    assert_eq!(summary.missing_modules, ["apps/web"]);
+}
+
+#[test]
+fn a_group_of_an_artifact_id_that_modules_share_is_never_assigned_to_one() {
+    let (root, config) = wrapper_project("#!/bin/sh\nexit 0\n");
+    write_pom(&root.path().join("apps/web/pom.xml"), "core", "war", &[]);
+    write_report(
+        root.path(),
+        "target/site/jacoco-aggregate/jacoco.xml",
+        &aggregate_of(&[("core", "Same"), ("core", "Same")]),
+    );
+    let runner = MavenRunner::discover(&config).unwrap();
+
+    // Without own reports the two projects are listed together and both count.
+    let summary = runner.jacoco_coverage();
+    assert_eq!(summary.reports.len(), 1);
+    assert_eq!(summary.reports[0].module, "core");
+    assert_eq!(summary.missing_modules, ["apps/web", "core"]);
+    let lines = summary.project_metrics.lines.unwrap();
+    assert_eq!((lines.missed, lines.covered), (2, 6));
+
+    write_report(
+        root.path(),
+        "core/target/site/jacoco/jacoco.xml",
+        &format!("<report>{}</report>", jacoco_body(&[("Own", 0, 2)])),
+    );
+    // With own reports the group cannot be told apart from them and does not count.
+    let summary = runner.jacoco_coverage();
+    assert_eq!(summary.reports.len(), 1);
+    assert_eq!(summary.missing_modules, ["apps/web"]);
+    let lines = summary.project_metrics.lines.unwrap();
+    assert_eq!((lines.missed, lines.covered), (0, 2));
+}
+
+#[test]
+fn an_aggregate_report_replaces_the_reports_of_the_modules_it_covers() {
+    let (root, config) = wrapper_project("#!/bin/sh\nexit 0\n");
+    let own = |name| format!("<report>{}</report>", jacoco_body(&[(name, 9, 1)]));
+    write_report(
+        root.path(),
+        "core/target/site/jacoco/jacoco.xml",
+        &own("Core"),
+    );
+    write_report(root.path(), "apps/web/target/jacoco.xml", &own("Web"));
+    let aggregate = format!(
+        r#"<report><group name="root"><group name="core">{}</group></group></report>"#,
+        jacoco_body(&[("Core", 2, 8)])
+    );
+    write_report(
+        root.path(),
+        "target/site/jacoco-aggregate/jacoco.xml",
+        &aggregate,
+    );
+    // A second aggregate report does not count the module again.
+    write_report(
+        root.path(),
+        "apps/target/site/jacoco-aggregate/jacoco.xml",
+        &aggregate,
+    );
+    let runner = MavenRunner::discover(&config).unwrap();
+
+    let summary = runner.jacoco_coverage();
+    assert_eq!(summary.status, CoverageStatus::Available);
+    assert!(summary.missing_modules.is_empty());
+    let lines = summary.project_metrics.lines.as_ref().unwrap();
+    assert_eq!((lines.missed, lines.covered), (11, 9));
+    assert_eq!(
+        gap_lines(&runner.jacoco_coverage_gaps(None)),
+        [
+            ("apps/web", "org.example.Web", 1),
+            ("core", "org.example.Core", 8),
+        ]
+    );
+}
+
+#[test]
+fn an_aggregate_group_that_names_no_module_is_listed_without_becoming_a_path() {
+    let (root, config) = wrapper_project("#!/bin/sh\nexit 0\n");
+    let outside = TempDir::new().unwrap();
+    let name = outside.path().display().to_string();
+    write_report(
+        root.path(),
+        "target/site/jacoco-aggregate/jacoco.xml",
+        &format!(
+            r#"<report><group name="{name}">{}</group></report>"#,
+            jacoco_body(&[("Other", 1, 1)])
+        ),
+    );
+    // Newer classes below the named directory would make a report that looked there stale.
+    std::thread::sleep(Duration::from_millis(20));
+    write_report(outside.path(), "target/classes/Foo.class", "later");
+
+    let summary = MavenRunner::discover(&config).unwrap().jacoco_coverage();
+
+    assert_eq!(summary.reports.len(), 1);
+    assert_eq!(summary.reports[0].module, name);
+    assert!(!summary.reports[0].stale);
 }
 
 #[test]
@@ -2137,10 +2511,8 @@ fn failsafe_summary_reports_a_crashed_test_jvm_without_test_files() {
         root.path(),
         "<failsafe-summary result=\"254\" timeout=\"false\"><completed>2</completed><errors>1</errors><failures>0</failures><skipped>0</skipped><failureMessage>fork crashed in /home/secret</failureMessage></failsafe-summary>",
     );
-    assert_eq!(
-        discover_report_files(root.path()).unwrap(),
-        std::slice::from_ref(&summary)
-    );
+    let discovered = report_files::test_reports(&[root.path().to_owned()]).unwrap();
+    assert_eq!(discovered.keys().collect::<Vec<_>>(), [&summary]);
     let outcome = parse_test_reports(&[summary], &mut no_sources(), |text| {
         text.replace("/home/secret", "<HOME>")
     })

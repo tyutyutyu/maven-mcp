@@ -21,16 +21,20 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
-    sync::{RwLock, Semaphore},
+    sync::{OwnedSemaphorePermit, RwLock, Semaphore},
 };
+use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 use crate::config::{JavaEnvironment, MavenExecutionConfig, ProjectExecutionConfig};
 use crate::redaction::{redact_properties, redact_sensitive_values};
 
+mod coverage_selection;
+mod report_files;
 mod run_trace;
 mod stack_frames;
 
+use coverage_selection::{CoverageClass, CoverageOwner, LoadedReport};
 use run_trace::{MavenOperation, MavenRunTrace, RunFailure};
 use stack_frames::{ProjectFrame, ReactorSources};
 
@@ -419,6 +423,14 @@ pub struct FocusedTestResult {
         description = "One entry per report file that could not be read; the counts and failures come from the other files"
     )]
     pub report_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(
+        description = "The run wrote more report files than the limit of 4096 per report set; the oldest ones were not read, so the counts and failures are partial"
+    )]
+    pub incomplete: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[schemars(description = "Number of report files that were not read because of that limit")]
+    pub skipped_reports: usize,
     pub build: MavenBuildResult,
 }
 
@@ -453,6 +465,14 @@ pub struct MavenLifecycleResult {
         description = "One entry per report file that could not be read; the counts and failures come from the other files"
     )]
     pub report_errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(
+        description = "The run wrote more report files than the limit of 4096 per report set; the oldest ones were not read, so the counts and failures are partial"
+    )]
+    pub incomplete: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[schemars(description = "Number of report files that were not read because of that limit")]
+    pub skipped_reports: usize,
     pub run: MavenRunResult,
 }
 
@@ -473,6 +493,8 @@ impl MavenLifecycleResult {
             failures: reports.failures,
             report_error: reports.error,
             report_errors: reports.file_errors,
+            incomplete: reports.skipped > 0,
+            skipped_reports: reports.skipped,
             run: build.run,
         }
     }
@@ -492,6 +514,12 @@ struct TestReportOutcome {
     error: Option<String>,
     /// One entry per report file that could not be read.
     file_errors: Vec<String>,
+    /// Report files of this run beyond the limit of their report set, which were not read.
+    skipped: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 impl TestReportOutcome {
@@ -503,6 +531,7 @@ impl TestReportOutcome {
             failures: Vec::new(),
             error: None,
             file_errors: Vec::new(),
+            skipped: 0,
         }
     }
 
@@ -789,6 +818,14 @@ pub struct CoverageSummaryResult {
     pub project_metrics: CoverageMetrics,
     pub reports: Vec<ModuleCoverage>,
     pub missing_modules: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(
+        description = "There are more JaCoCo reports than the limit of 4096; the oldest ones were not read, so the coverage is partial"
+    )]
+    pub incomplete: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[schemars(description = "Number of JaCoCo reports that were not read because of that limit")]
+    pub skipped_reports: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -813,9 +850,14 @@ pub struct CoverageGapResult {
     pub gaps: Vec<CoverageGap>,
     pub missing_modules: Vec<String>,
     #[schemars(
-        description = "The gap list was cut at the result limit; further gaps exist beyond the listed ones"
+        description = "The gap list was cut at the result limit, or JaCoCo reports were skipped (see skipped_reports); further gaps exist beyond the listed ones"
     )]
     pub incomplete: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[schemars(
+        description = "Number of JaCoCo reports that were not read because there are more than 4096"
+    )]
+    pub skipped_reports: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -1084,38 +1126,64 @@ impl MavenRunner {
             Ok(arguments) => arguments,
             Err(error) => return refused(error.to_string()),
         };
-        let (_permit, wait) = match self.acquire_permit(MavenOperation::Lifecycle).await {
+        let (permit, wait) = match self.acquire_permit(MavenOperation::Lifecycle).await {
             Ok(acquired) => acquired,
             Err(error) => return refused(error.to_string()),
         };
-        let (build, reports) = self
-            .execute_with_test_reports(MavenOperation::Lifecycle, arguments, wait, &mut |_| {})
+        let (build, reports, _permit) = self
+            .execute_with_test_reports(
+                MavenOperation::Lifecycle,
+                arguments,
+                (permit, wait),
+                &mut |_| {},
+            )
             .await;
         MavenLifecycleResult::new(build, Some(reports))
     }
 
-    /// Runs Maven and reads the test reports that this run wrote or updated, while the caller
-    /// holds the global permit, so no other run can write reports in between.
+    /// Runs Maven and reads the test reports that this run wrote or updated, while holding the
+    /// global permit, so no other run can write reports in between. The permit is returned
+    /// unless the report work failed unexpectedly.
     async fn execute_with_test_reports(
         &self,
         operation: MavenOperation,
         arguments: Vec<OsString>,
-        wait: Duration,
+        (permit, wait): (OwnedSemaphorePermit, Duration),
         observe_stdout: &mut (dyn FnMut(&[u8]) + Send),
-    ) -> (MavenBuildResult, TestReportOutcome) {
-        let before = self.report_snapshot();
+    ) -> (
+        MavenBuildResult,
+        TestReportOutcome,
+        Option<OwnedSemaphorePermit>,
+    ) {
+        let requested = Instant::now();
+        let runner = self.clone();
+        let snapshot = report_job(permit, move || {
+            report_files::test_reports(&runner.report_directories())
+        });
+        let (permit, before) = match snapshot.await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let result = self.runner_error(requested, error.to_string());
+                return (
+                    MavenBuildResult::from_run(result),
+                    TestReportOutcome::missing(),
+                    None,
+                );
+            }
+        };
         let executed = self
             .execute_permitted(operation, arguments, Instant::now(), wait, observe_stdout)
             .await;
         let mut build = MavenBuildResult::from_run(executed.result);
-        let reports = self.updated_reports(&before).map(|paths| {
-            parse_test_reports(&paths, &mut self.reactor_sources(), |text| {
-                self.redacted(text)
-            })
-        });
-        let reports = match reports {
-            Ok(parsed) => parsed.into_outcome(),
-            Err(error) => TestReportOutcome::invalid(self.redacted(&error.to_string())),
+        let runner = self.clone();
+        let parsed = report_job(permit, move || runner.updated_test_reports(before));
+        let (permit, reports) = match parsed.await {
+            Ok((permit, Ok(reports))) => (Some(permit), reports),
+            Ok((permit, Err(error))) => (
+                Some(permit),
+                TestReportOutcome::invalid(self.redacted(&error.to_string())),
+            ),
+            Err(error) => (None, TestReportOutcome::invalid(error.to_string())),
         };
         // A timeout, runner error or compilation error says more than the reports do.
         let overridable = matches!(
@@ -1130,12 +1198,70 @@ impl MavenRunner {
         {
             build.outcome = MavenBuildOutcome::TestFailure;
         }
-        (build, reports)
+        (build, reports, permit)
+    }
+
+    /// Reads the reports that are new or newer than in `before`, at most `MAX_XML_FILES` per
+    /// report set, newest first. Blocking.
+    fn updated_test_reports(
+        &self,
+        before: Result<BTreeMap<PathBuf, SystemTime>>,
+    ) -> Result<TestReportOutcome> {
+        let before = before?;
+        let mut updated: BTreeMap<Option<ReportSource>, Vec<(SystemTime, PathBuf)>> =
+            BTreeMap::new();
+        for (path, modified) in report_files::test_reports(&self.report_directories())? {
+            if before
+                .get(&path)
+                .is_none_or(|previous| modified > *previous)
+            {
+                let source = ReportSource::of_report(&path);
+                updated.entry(source).or_default().push((modified, path));
+            }
+        }
+        let mut paths = Vec::new();
+        let mut skipped = 0;
+        for reports in updated.into_values() {
+            let (kept, left_out) = report_files::newest(reports, crate::config::MAX_XML_FILES);
+            paths.extend(kept);
+            skipped += left_out;
+        }
+        paths.sort();
+        let mut outcome = parse_test_reports(&paths, &mut self.reactor_sources(), |text| {
+            self.redacted(text)
+        })
+        .into_outcome();
+        outcome.skipped = skipped;
+        Ok(outcome)
     }
 
     fn reactor_sources(&self) -> ReactorSources<'_> {
         let modules = self.project.modules.iter();
         ReactorSources::new(&self.root, modules.map(|module| module.selector.as_str()))
+    }
+
+    /// Selector and directory of the root project and every reactor module whose directory is
+    /// inside the project, for report discovery.
+    fn report_modules(&self) -> Vec<(String, PathBuf)> {
+        let mut seen = BTreeSet::new();
+        let modules = self.project.modules.iter();
+        std::iter::once(".")
+            .chain(modules.map(|module| module.selector.as_str()))
+            .filter_map(|selector| {
+                let directory = if selector == "." {
+                    self.root.clone()
+                } else {
+                    self.root.join(selector).canonicalize().ok()?
+                };
+                (directory.starts_with(&self.root) && seen.insert(directory.clone()))
+                    .then(|| (selector.to_owned(), directory))
+            })
+            .collect()
+    }
+
+    fn report_directories(&self) -> Vec<PathBuf> {
+        let modules = self.report_modules().into_iter();
+        modules.map(|(_, directory)| directory).collect()
     }
 
     pub async fn run_focused_test(&self, invocation: &FocusedTestInvocation) -> FocusedTestResult {
@@ -1155,16 +1281,19 @@ impl MavenRunner {
             Ok(prepared) => prepared,
             Err(error) => return refused(error.to_string()),
         };
-        let (_permit, wait) = match self.acquire_permit(MavenOperation::FocusedTest).await {
+        let (permit, wait) = match self.acquire_permit(MavenOperation::FocusedTest).await {
             Ok(acquired) => acquired,
             Err(error) => return refused(error.to_string()),
         };
         // The scanner reads all of stdout, also what the bounded output does not keep.
         let mut scanner = TestGoalScanner::new(invocation.kind);
-        let (build, mut reports) = self
-            .execute_with_test_reports(MavenOperation::FocusedTest, arguments, wait, &mut |chunk| {
-                scanner.feed(chunk)
-            })
+        let (build, mut reports, _permit) = self
+            .execute_with_test_reports(
+                MavenOperation::FocusedTest,
+                arguments,
+                (permit, wait),
+                &mut |chunk| scanner.feed(chunk),
+            )
             .await;
         let output = scanner.finish();
         let succeeded = build.run.status == MavenRunStatus::Success;
@@ -1513,6 +1642,8 @@ impl MavenRunner {
                 project_metrics: CoverageMetrics::default(),
                 reports: Vec::new(),
                 missing_modules: Vec::new(),
+                incomplete: false,
+                skipped_reports: 0,
                 error: Some(error.to_string()),
             },
         }
@@ -1527,6 +1658,7 @@ impl MavenRunner {
                 gaps: Vec::new(),
                 missing_modules: Vec::new(),
                 incomplete: false,
+                skipped_reports: 0,
                 error: Some(error.to_string()),
             },
         }
@@ -1534,43 +1666,67 @@ impl MavenRunner {
 
     fn read_jacoco_reports(&self) -> Result<ParsedCoverageReports> {
         let expected = self.coverage_module_roots();
-        let paths = discover_jacoco_reports(&self.root)?;
-        let mut reports = Vec::new();
-        let mut found = BTreeSet::new();
+        let (paths, skipped) =
+            report_files::jacoco_reports(&self.report_modules(), crate::config::MAX_XML_FILES)?;
+        let mut loaded = Vec::new();
         let mut xml_budget = crate::config::XmlBudget::default();
-        for path in paths {
-            let (module, module_root) = expected
-                .iter()
-                .filter(|(_, root)| path.starts_with(root))
-                .max_by_key(|(_, root)| root.components().count())
-                .map(|(module, root)| (module.clone(), root.clone()))
-                .unwrap_or_else(|| (".".to_owned(), self.root.clone()));
-            let xml = xml_budget.read(&path).map_err(|error| {
+        for (owner, path) in paths {
+            crate::blocking::checkpoint()?;
+            let xml = xml_budget.read_report(&path).map_err(|error| {
                 if error.is::<quick_xml::Error>() {
                     anyhow::anyhow!("invalid JaCoCo XML report: {error:#}")
                 } else {
                     anyhow::anyhow!("cannot read JaCoCo report: {error:#}")
                 }
             })?;
-            let parsed: RawJacocoReport = quick_xml::de::from_str(&xml)
-                .with_context(|| format!("invalid JaCoCo XML report for module {module}"))?;
-            let stale = report_is_stale(&path, &module_root)?;
-            found.insert(module.clone());
+            let report: RawJacocoReport = quick_xml::de::from_str(&xml)
+                .with_context(|| format!("invalid JaCoCo XML report for module {owner}"))?;
+            loaded.push(LoadedReport {
+                owner,
+                path,
+                report,
+            });
+        }
+        let artifacts = std::iter::once((self.project.artifact_id.clone(), ".".to_owned()))
+            .chain(
+                self.project
+                    .modules
+                    .iter()
+                    .map(|module| (module.artifact_id.clone(), module.selector.clone())),
+            )
+            .collect::<Vec<_>>();
+        let mut reports = Vec::new();
+        for (owner, data) in coverage_selection::select(loaded, &artifacts) {
+            // A group name is report content and never becomes a path.
+            let module_root = if owner.is_group {
+                self.root.clone()
+            } else {
+                self.root.join(&owner.name)
+            };
+            let mut stale = false;
+            for source in &data {
+                stale = stale || report_is_stale(&source.path, &module_root)?;
+            }
+            let (counters, classes) = coverage_selection::merge(data);
             reports.push(ParsedCoverageReport {
-                module,
-                metrics: coverage_metrics(&parsed.counters),
-                packages: parsed.packages,
+                owner,
+                metrics: coverage_metrics(&counters),
+                classes,
                 stale,
             });
         }
-        reports.sort_by(|left, right| left.module.cmp(&right.module));
         let missing_modules = expected
             .into_keys()
-            .filter(|module| !found.contains(module))
+            .filter(|module| {
+                !reports
+                    .iter()
+                    .any(|report| !report.owner.is_group && report.owner.name == *module)
+            })
             .collect();
         Ok(ParsedCoverageReports {
             reports,
             missing_modules,
+            skipped,
         })
     }
 
@@ -1616,9 +1772,9 @@ impl MavenRunner {
     async fn acquire_permit(
         &self,
         operation: MavenOperation,
-    ) -> Result<(tokio::sync::SemaphorePermit<'_>, Duration), tokio::sync::AcquireError> {
+    ) -> Result<(OwnedSemaphorePermit, Duration), tokio::sync::AcquireError> {
         let waiting = Instant::now();
-        let acquired = self.permit.acquire().await;
+        let acquired = Arc::clone(&self.permit).acquire_owned().await;
         let wait = waiting.elapsed();
         if acquired.is_err() {
             run_trace::log_permit_failure(operation, wait);
@@ -1875,35 +2031,6 @@ impl MavenRunner {
         format!("available module selectors: {listed}{more}")
     }
 
-    fn report_snapshot(&self) -> BTreeMap<PathBuf, SystemTime> {
-        discover_report_files(&self.root)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|path| {
-                path.metadata()
-                    .ok()?
-                    .modified()
-                    .ok()
-                    .map(|time| (path, time))
-            })
-            .collect()
-    }
-
-    fn updated_reports(&self, before: &BTreeMap<PathBuf, SystemTime>) -> Result<Vec<PathBuf>> {
-        Ok(discover_report_files(&self.root)?
-            .into_iter()
-            .filter(|path| {
-                let modified = path
-                    .metadata()
-                    .and_then(|metadata| metadata.modified())
-                    .ok();
-                before
-                    .get(path)
-                    .is_none_or(|previous| modified.is_some_and(|current| current > *previous))
-            })
-            .collect())
-    }
-
     fn validated_executable(&self) -> Result<&Path> {
         let executable = self.executable.path().canonicalize()?;
         if matches!(self.executable, MavenExecutable::Wrapper(_))
@@ -2032,6 +2159,26 @@ async fn resolve_jenv_java_home(jenv_root: &Path, project_root: &Path) -> Result
     Ok(java_home)
 }
 
+/// Runs blocking report work outside the async runtime while the caller holds the Maven permit.
+/// The job owns the permit until it returns, also after its request was cancelled, so at most
+/// one such job runs and no Maven run changes the reports under it.
+async fn report_job<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<(OwnedSemaphorePermit, T)> {
+    let token = CancellationToken::new();
+    let cancel_on_drop = token.clone().drop_guard();
+    let span = tracing::Span::current();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _entered = span.entered();
+        let value = crate::blocking::scope(&token, work);
+        (permit, value)
+    })
+    .await;
+    cancel_on_drop.disarm();
+    outcome.context("cannot read test reports: the report work failed unexpectedly")
+}
+
 struct ExecutedMaven {
     result: MavenRunResult,
     raw_stdout: String,
@@ -2050,6 +2197,8 @@ fn focused_test_result(
         failures: reports.failures,
         report_error: reports.error,
         report_errors: reports.file_errors,
+        incomplete: reports.skipped > 0,
+        skipped_reports: reports.skipped,
         build,
     }
 }
@@ -2145,9 +2294,13 @@ impl TestReportOutcome {
         if counted > 0 {
             return Some(counted);
         }
-        // An unreadable file, a crashed test JVM, or tests that only the output counts leave
-        // open how many tests ran.
-        if self.error.is_some() || !self.file_errors.is_empty() || output.counted_tests {
+        // An unreadable or skipped file, a crashed test JVM, or tests that only the output
+        // counts leave open how many tests ran.
+        if self.error.is_some()
+            || !self.file_errors.is_empty()
+            || self.skipped > 0
+            || output.counted_tests
+        {
             return None;
         }
         if output.skipped {
@@ -2684,41 +2837,6 @@ fn test_source_relative(path: &Path) -> Option<PathBuf> {
     Some(components[start..].iter().collect())
 }
 
-/// `TEST-*.xml` of both report sets and the `failsafe-summary.xml` of each Failsafe set.
-fn discover_report_files(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut reports = Vec::new();
-    for entry in WalkDir::new(root).follow_links(false) {
-        let entry = entry.context("cannot read test report directory")?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let file_name = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("");
-        let detailed = file_name.starts_with("TEST-") && file_name.ends_with(".xml");
-        let is_report = match ReportSource::of_report(path) {
-            Some(ReportSource::Surefire) => detailed,
-            Some(ReportSource::Failsafe) => detailed || file_name == FAILSAFE_SUMMARY_FILE,
-            None => false,
-        };
-        if !is_report {
-            continue;
-        }
-        let canonical = path.canonicalize()?;
-        if !canonical.starts_with(root) {
-            bail!("test report escaped project_path");
-        }
-        if reports.len() >= crate::config::MAX_XML_FILES {
-            bail!("XML report discovery exceeds MAX_XML_FILES limit");
-        }
-        reports.push(canonical);
-    }
-    reports.sort();
-    Ok(reports)
-}
-
 #[derive(Debug, Deserialize, Default)]
 struct RawTestSuite {
     #[serde(rename = "@tests", default)]
@@ -2824,6 +2942,7 @@ impl ParsedTestReports {
             failures: self.failures,
             error,
             file_errors: self.file_errors,
+            skipped: 0,
         }
     }
 }
@@ -2866,7 +2985,7 @@ fn parse_report_xml<T: serde::de::DeserializeOwned>(
     path: &Path,
     source: ReportSource,
 ) -> Result<T> {
-    let xml = budget.read(path).map_err(|error| {
+    let xml = budget.read_report(path).map_err(|error| {
         let message = format!("cannot read {}: {error}", report_label(path, source));
         error.context(message)
     })?;
@@ -2909,13 +3028,23 @@ fn parse_test_reports(
 ) -> ParsedTestReports {
     let mut reports = ParsedTestReports::default();
     let mut detailed_directories = BTreeSet::new();
-    let mut xml_budget = crate::config::XmlBudget::default();
+    // One budget per report set, so one set cannot use up the files of the other.
+    let mut xml_budgets = [
+        crate::config::XmlBudget::default(),
+        crate::config::XmlBudget::default(),
+    ];
     let (summaries, suites): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|path| {
         path.file_name()
             .is_some_and(|name| name == FAILSAFE_SUMMARY_FILE)
     });
     for path in suites {
-        match reports.add_suite(&mut xml_budget, path, sources, &redact) {
+        // The result of a cancelled request is discarded.
+        if crate::blocking::is_cancelled() {
+            break;
+        }
+        let failsafe = ReportSource::of_report(path) == Some(ReportSource::Failsafe);
+        let budget = &mut xml_budgets[usize::from(failsafe)];
+        match reports.add_suite(budget, path, sources, &redact) {
             Ok(()) => {
                 detailed_directories.insert(path.parent());
             }
@@ -2924,7 +3053,8 @@ fn parse_test_reports(
     }
     for path in summaries {
         let detailed = detailed_directories.contains(&path.parent());
-        if let Err(error) = reports.add_failsafe_summary(&mut xml_budget, path, detailed, &redact) {
+        let budget = &mut xml_budgets[1];
+        if let Err(error) = reports.add_failsafe_summary(budget, path, detailed, &redact) {
             reports.file_errors.push(redact(&error.to_string()));
         }
     }
@@ -3798,6 +3928,20 @@ fn coordinate_from_repository_path(path: &str) -> Option<String> {
 
 #[derive(Debug, Deserialize, Default)]
 struct RawJacocoReport {
+    #[serde(rename = "group", default)]
+    groups: Vec<RawJacocoGroup>,
+    #[serde(rename = "package", default)]
+    packages: Vec<RawJacocoPackage>,
+    #[serde(rename = "counter", default)]
+    counters: Vec<RawJacocoCounter>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawJacocoGroup {
+    #[serde(rename = "@name", default)]
+    name: String,
+    #[serde(rename = "group", default)]
+    groups: Vec<RawJacocoGroup>,
     #[serde(rename = "package", default)]
     packages: Vec<RawJacocoPackage>,
     #[serde(rename = "counter", default)]
@@ -3820,6 +3964,24 @@ struct RawJacocoPackage {
     name: String,
     #[serde(rename = "class", default)]
     classes: Vec<RawJacocoClass>,
+    #[serde(rename = "sourcefile", default)]
+    source_files: Vec<RawJacocoSourceFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawJacocoSourceFile {
+    #[serde(rename = "@name", default)]
+    name: String,
+    #[serde(rename = "line", default)]
+    lines: Vec<RawJacocoLine>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct RawJacocoLine {
+    #[serde(rename = "@nr")]
+    number: u64,
+    #[serde(rename = "@ci", default)]
+    covered_instructions: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3831,42 +3993,17 @@ struct RawJacocoClass {
 }
 
 struct ParsedCoverageReport {
-    module: String,
+    owner: CoverageOwner,
     metrics: CoverageMetrics,
-    packages: Vec<RawJacocoPackage>,
+    classes: Vec<CoverageClass>,
     stale: bool,
 }
 
 struct ParsedCoverageReports {
     reports: Vec<ParsedCoverageReport>,
     missing_modules: Vec<String>,
-}
-
-fn discover_jacoco_reports(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut reports = Vec::new();
-    for entry in WalkDir::new(root).follow_links(false) {
-        let entry = entry.context("cannot read JaCoCo report directory")?;
-        if !entry.file_type().is_file() || entry.file_name() != "jacoco.xml" {
-            continue;
-        }
-        let path = entry.path();
-        if !path
-            .components()
-            .any(|component| component.as_os_str() == "target")
-        {
-            continue;
-        }
-        let canonical = path.canonicalize()?;
-        if !canonical.starts_with(root) {
-            bail!("JaCoCo report escaped project_path");
-        }
-        if reports.len() >= crate::config::MAX_XML_FILES {
-            bail!("XML report discovery exceeds MAX_XML_FILES limit");
-        }
-        reports.push(canonical);
-    }
-    reports.sort();
-    Ok(reports)
+    /// Reports beyond `MAX_XML_FILES`, which were not read.
+    skipped: usize,
 }
 
 fn report_is_stale(report: &Path, module_root: &Path) -> Result<bool> {
@@ -3877,6 +4014,7 @@ fn report_is_stale(report: &Path, module_root: &Path) -> Result<bool> {
             continue;
         }
         for entry in WalkDir::new(directory).follow_links(false) {
+            crate::blocking::checkpoint()?;
             let entry = entry.context("cannot read compiled class directory")?;
             if entry.file_type().is_file() && entry.metadata()?.modified()? > report_modified {
                 return Ok(true);
@@ -3932,12 +4070,14 @@ fn coverage_summary(parsed: ParsedCoverageReports) -> CoverageSummaryResult {
             .reports
             .into_iter()
             .map(|report| ModuleCoverage {
-                module: report.module,
+                module: report.owner.name,
                 metrics: report.metrics,
                 stale: report.stale,
             })
             .collect(),
         missing_modules: parsed.missing_modules,
+        incomplete: parsed.skipped > 0,
+        skipped_reports: parsed.skipped,
         error: None,
     }
 }
@@ -3977,32 +4117,30 @@ fn coverage_gaps(parsed: ParsedCoverageReports, limit: usize) -> CoverageGapResu
         .reports
         .iter()
         .flat_map(|report| {
-            report.packages.iter().flat_map(move |package| {
-                package.classes.iter().map(move |class| {
-                    let metrics = coverage_metrics(&class.counters);
-                    let score = metrics
-                        .lines
-                        .as_ref()
-                        .or(metrics.instructions.as_ref())
-                        .map_or(u64::MAX, coverage_basis_points);
-                    let missed = metrics
-                        .lines
-                        .as_ref()
-                        .or(metrics.instructions.as_ref())
-                        .map_or(0, |counter| counter.missed);
-                    (
-                        score,
-                        std::cmp::Reverse(missed),
-                        CoverageGap {
-                            module: report.module.clone(),
-                            package_name: package.name.replace('/', "."),
-                            class_name: class.name.replace('/', "."),
-                            line: metrics.lines,
-                            branch: metrics.branches,
-                            instruction: metrics.instructions,
-                        },
-                    )
-                })
+            report.classes.iter().map(move |class| {
+                let metrics = coverage_metrics(&class.counters);
+                let score = metrics
+                    .lines
+                    .as_ref()
+                    .or(metrics.instructions.as_ref())
+                    .map_or(u64::MAX, coverage_basis_points);
+                let missed = metrics
+                    .lines
+                    .as_ref()
+                    .or(metrics.instructions.as_ref())
+                    .map_or(0, |counter| counter.missed);
+                (
+                    score,
+                    std::cmp::Reverse(missed),
+                    CoverageGap {
+                        module: report.owner.name.clone(),
+                        package_name: class.package.replace('/', "."),
+                        class_name: class.name.replace('/', "."),
+                        line: metrics.lines,
+                        branch: metrics.branches,
+                        instruction: metrics.instructions,
+                    },
+                )
             })
         })
         .collect::<Vec<_>>();
@@ -4014,7 +4152,7 @@ fn coverage_gaps(parsed: ParsedCoverageReports, limit: usize) -> CoverageGapResu
             &right.2.class_name,
         ))
     });
-    let incomplete = ranked.len() > limit;
+    let incomplete = ranked.len() > limit || parsed.skipped > 0;
     CoverageGapResult {
         status,
         gaps: ranked
@@ -4024,6 +4162,7 @@ fn coverage_gaps(parsed: ParsedCoverageReports, limit: usize) -> CoverageGapResu
             .collect(),
         missing_modules: parsed.missing_modules,
         incomplete,
+        skipped_reports: parsed.skipped,
         error: None,
     }
 }

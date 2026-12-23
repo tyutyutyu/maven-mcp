@@ -55,6 +55,10 @@ agent-specific development rules.
 - `src/server/result_store.rs`: the bounded, project-scoped, process-local store
   of oversized tool results (16 results, byte budget, 300 s sliding TTL up to 1800 s,
   oldest first).
+- `src/project/report_files.rs`: finds the Surefire, Failsafe and JaCoCo reports in the
+  conventional `target` locations of the reactor modules.
+- `src/project/coverage_selection.rs`: decides which JaCoCo reports count for which module
+  and merges the unit and integration reports of a module per source line and class.
 - `src/project/run_trace.rs`: debug events of the Maven child lifecycle, keyed by
   a closed operation category.
 - `src/project/stack_frames.rs`: matches the stack frames of test failures against the

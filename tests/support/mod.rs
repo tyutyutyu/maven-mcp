@@ -917,6 +917,36 @@ pub async fn wait_for_blocked_fifo_readers(pid: u32, count: usize) -> Result<()>
     }
 }
 
+/// Opens the named pipe `path` for writing as soon as a reader has it open, without ever
+/// blocking when there is none.
+#[allow(dead_code)]
+pub async fn open_read_pipe(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let deadline = tokio::time::Instant::now() + BLOCKED_JAR_DEADLINE;
+    loop {
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(path);
+        match opened {
+            Ok(writer) => return Ok(writer),
+            // Not created yet, or nobody reads it yet.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(nix::libc::ENXIO) =>
+            {
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "no reader opened the pipe"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 /// Makes the project's classpath `alpha` (a normal JAR) plus a [`BlockedJar`]; the project
 /// needs a controlled wrapper afterwards, which this installs.
 #[allow(dead_code)]

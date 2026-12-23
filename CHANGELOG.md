@@ -113,6 +113,23 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- **Behavior change:** test and JaCoCo reports are read only from the `target`
+  report directories of the root project and its reactor modules, no longer from
+  every directory below the project root. Reports in a relocated build or output
+  directory are not found. See "Report locations" in `README.md`.
+- **Behavior change:** more than 4096 report files no longer make the test
+  reports `invalid` or the coverage result fail. The newest 4096 files of a
+  report set are read, and the result carries `incomplete` and
+  `skipped_reports`. Stale test reports of earlier runs do not count towards the
+  limit.
+- **Behavior change:** JaCoCo coverage counts every class once. Unit and
+  integration reports of a module are merged per source line and per class, and
+  an aggregate report replaces the own reports of the modules that it covers.
+  See "Coverage reports" in `README.md`.
+- A named pipe at a report location is waited for at most 10 seconds per report
+  set and then counts as unreadable.
+- Test report discovery and parsing run outside the async runtime, so other
+  requests are answered while large report sets are read.
 - **Behavior change:** one unreadable or malformed report file no longer makes
   the whole run `invalid`. `run_maven_test` and `run_maven_lifecycle` keep the
   results of the other files and list the failed ones in the new
