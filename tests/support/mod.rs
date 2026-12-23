@@ -175,7 +175,8 @@ impl TestServer {
                 .env("MAX_SOURCE_BYTES", "1024")
                 .env("RUST_LOG", "maven_mcp=warn")
                 .env("MAVEN_MCP_CACHE_DIR", self.index_cache.path())
-                .env("MAVEN_MCP_INDEX_CACHE", "false");
+                .env("MAVEN_MCP_INDEX_CACHE", "false")
+                .env_remove("MAVEN_EXECUTABLE");
             if let (Some(trusted_directory), Some(project_path)) =
                 (&self.trusted_project_directory, &self.project_path)
             {

@@ -38,7 +38,7 @@ use crate::project::{
     DependencyResolutionStatus, DependencyScope, DependencyTreeResult, EffectivePomResult,
     FocusedTestInvocation, FocusedTestResult, LastTestFailures, LifecyclePhase, MavenBuildOutcome,
     MavenBuildResult, MavenClasspathResult, MavenInvocation, MavenOutputMode, MavenProject,
-    MavenRunResult, MavenRunner, canonical_project_root,
+    MavenRunResult, MavenRunner, UnusableExecutable, canonical_project_root,
 };
 use crate::project_cache::{
     BuildCell, BuildOutcome, BuildOwner, CacheLimits, FinishedBuild, IndexLookup, ProjectCache,
@@ -46,10 +46,12 @@ use crate::project_cache::{
 };
 use crate::runtime_stats::{RuntimeCacheStatus, RuntimeStatusPublisher};
 
+mod classpath_failure;
 mod response_limit;
 mod result_store;
 mod tool_call;
 
+use classpath_failure::{ClasspathFailure, classify_maven_failure};
 use response_limit::{
     Json, READ_PAGE_TOOL, ToolResultPage, decode_cursor, deferrable_output_schema, deferred_marker,
     fit_page, fits_response, invalid_cursor, result_preview, result_too_large,
@@ -580,6 +582,20 @@ struct ResolvedClasspath {
     repository_root: Result<Option<PathBuf>, MixedRepositories>,
 }
 
+/// Why a project has no runner.
+enum RunnerFailure {
+    /// The error every tool reports as it is.
+    Request(ErrorData),
+    /// An index-backed tool reports this as a classpath resolution failure.
+    UnusableExecutable(String),
+}
+
+impl From<ErrorData> for RunnerFailure {
+    fn from(error: ErrorData) -> Self {
+        Self::Request(error)
+    }
+}
+
 /// The derived repository root and the stamped resolution inputs of a fresh classpath.
 type RootAndInputs = (
     Result<Option<PathBuf>, MixedRepositories>,
@@ -801,13 +817,21 @@ impl MavenMcpServer {
     }
 
     fn runner_for(&self, project_path: &str) -> Result<Arc<MavenRunner>, ErrorData> {
-        self.project_runner(project_path)
-            .map(|(_, snapshot)| snapshot.runner)
+        match self.project_runner(project_path) {
+            Ok((_, snapshot)) => Ok(snapshot.runner),
+            Err(RunnerFailure::Request(error)) => Err(error),
+            Err(RunnerFailure::UnusableExecutable(reason)) => {
+                Err(ErrorData::invalid_params(reason, None))
+            }
+        }
     }
 
     /// Returns the project's runner, re-reading the reactor model when a POM, the wrapper or
     /// the Maven configuration changed or Maven ran in the project since it was discovered.
-    fn project_runner(&self, project_path: &str) -> Result<(PathBuf, RunnerSnapshot), ErrorData> {
+    fn project_runner(
+        &self,
+        project_path: &str,
+    ) -> Result<(PathBuf, RunnerSnapshot), RunnerFailure> {
         let root = self.trusted_project_root(project_path)?;
         let cached = self.lock_projects()?.runner(&root);
         let miss_reason = match cached.as_ref() {
@@ -839,7 +863,11 @@ impl MavenMcpServer {
                 );
                 self.lock_projects()?.discard_project(&root);
                 self.publish_runtime_status();
-                return Err(ErrorData::invalid_params(error.to_string(), None));
+                return Err(if error.is::<UnusableExecutable>() {
+                    RunnerFailure::UnusableExecutable(error.to_string())
+                } else {
+                    ErrorData::invalid_params(error.to_string(), None).into()
+                });
             }
         };
         tracing::debug!(
@@ -856,7 +884,18 @@ impl MavenMcpServer {
 
     async fn index_for(&self, project_path: &str) -> Result<Arc<MavenIndex>, ErrorData> {
         for _ in 0..MAX_INDEX_BUILD_ATTEMPTS {
-            let (root, snapshot) = self.project_runner(project_path)?;
+            let (root, snapshot) =
+                self.project_runner(project_path)
+                    .map_err(|failure| match failure {
+                        RunnerFailure::Request(error) => error,
+                        RunnerFailure::UnusableExecutable(reason) => ClasspathFailure::RunnerError
+                            .into_error(
+                                &format!(
+                                    "cannot build Maven classpath for project index: {reason}"
+                                ),
+                                &self.config.execution,
+                            ),
+                    })?;
             let lookup = self
                 .lock_projects()?
                 .lookup_index(&root, &snapshot.fingerprint);
@@ -1020,18 +1059,33 @@ impl MavenMcpServer {
             .build_classpath_paths(None, ClasspathKind::Test)
             .await;
         if classpath.build.outcome != MavenBuildOutcome::Success {
-            return Err(ErrorData::invalid_params(
-                format!(
+            let failure = classify_maven_failure(
+                &classpath.build,
+                snapshot.runner.reactor_coordinates(),
+                self.config.execution.network_enabled,
+            );
+            return Err(failure.into_error(
+                &format!(
                     "cannot build Maven classpath for project index: {}",
                     maven_failure_detail(&classpath.build)
                 ),
-                None,
+                &self.config.execution,
             ));
         }
         if classpath.paths_incomplete {
-            return Err(ErrorData::invalid_params(
-                "Maven classpath output was truncated or malformed; the project index was not built because it would be incomplete",
-                None,
+            let (failure, problem) = if classpath.build.run.stdout_truncated {
+                (
+                    ClasspathFailure::OutputTruncated,
+                    "truncated at MAX_MAVEN_OUTPUT_BYTES",
+                )
+            } else {
+                (ClasspathFailure::MalformedOutput, "malformed")
+            };
+            return Err(failure.into_error(
+                &format!(
+                    "Maven classpath output was {problem}; the project index was not built because it would be incomplete"
+                ),
+                &self.config.execution,
             ));
         }
         let (repository_root, inputs, ownership) = self
@@ -1117,14 +1171,18 @@ impl MavenMcpServer {
         };
         let repository_root = match classpath.repository_root.clone() {
             Ok(repository_root) => repository_root,
-            Err(error) => {
-                return BuildOutcome::Failed(ErrorData::invalid_params(error.to_string(), None));
+            // The error's own text names both repository roots, which are host paths.
+            Err(_) => {
+                return BuildOutcome::Failed(ClasspathFailure::MixedRepositories.into_error(
+                    "Maven classpath mixes entries from more than one local repository",
+                    &self.config.execution,
+                ));
             }
         };
         if !has_indexable_jars(&classpath.paths, root, repository_root.is_some()) {
-            return BuildOutcome::Failed(ErrorData::invalid_params(
+            return BuildOutcome::Failed(ClasspathFailure::NoIndexableEntries.into_error(
                 "Maven classpath did not contain indexable local repository JARs",
-                None,
+                &self.config.execution,
             ));
         }
         let modules = snapshot.runner.module_directories();
@@ -1226,10 +1284,11 @@ impl MavenMcpServer {
                 return BuildOutcome::Failed(ErrorData::internal_error(error.to_string(), None));
             }
         };
-        if !scoped.unindexed.is_empty() {
-            return BuildOutcome::Failed(ErrorData::invalid_params(
-                unindexed_classpath_message(&scoped.unindexed),
-                None,
+        // The next step follows the first reason in the order the message counts them.
+        if let Some(reason) = scoped.unindexed.iter().map(|entry| entry.reason).min() {
+            return BuildOutcome::Failed(ClasspathFailure::UnindexableEntries(reason).into_error(
+                &unindexed_classpath_message(&scoped.unindexed),
+                &self.config.execution,
             ));
         }
         let index = Arc::new(scoped.index);

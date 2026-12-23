@@ -452,8 +452,8 @@ their group directories. Set `MAVEN_EXECUTION_REPO_PATH` when the layout is ambi
 a repository not named `repository` below a directory that is, a classpath spanning two
 unnamed repositories, or a repository not named `repository` whose entries all share a
 group prefix. A classpath that names two different `repository` directories fails with
-an error naming both. Artifacts present elsewhere in the same
-local Maven repository are never searched. If Maven selects a classpath entry that
+the `mixed_repositories` error, which prints no local path. Artifacts present
+elsewhere in the same local Maven repository are never searched. If Maven selects a classpath entry that
 cannot be indexed — a missing file, a JAR outside both the local repository and the
 reactor build directories (such as a `system`-scope JAR), or a reactor output
 whose module coordinate cannot be resolved — the request fails with an error that
@@ -467,7 +467,9 @@ includes a bounded, redacted summary of Maven's error output, regardless of
 whether Maven wrote it to stdout or stderr. If Maven's classpath output is
 truncated or malformed (for example cut off by `MAX_MAVEN_OUTPUT_BYTES`), the
 request fails with an explicit error instead of caching an index that would be
-incomplete; nothing is cached, so the next request retries.
+incomplete; nothing is cached, so the next request retries. Every such error
+names its cause category and a next step; see
+[Classpath resolution failures](#classpath-resolution-failures).
 
 ### Index lifecycle
 
@@ -1930,9 +1932,9 @@ which come from the host, not from your interactive shell.
 the first index, run Maven with `--offline`. A cold or incomplete local
 repository therefore fails the first index-dependent call with
 `cannot build Maven classpath for project index:` followed by Maven's own
-message, for example `Cannot access central (...) in offline mode and the
-artifact ... has not been downloaded from it before`. Fill the repository once
-online with `./mvnw -B dependency:go-offline` from the project directory (see
+message and `Category: offline_artifact_missing`, for example
+`Cannot access central (...) in offline mode and the artifact ... has not been
+downloaded from it before`. Fill the repository once online with `./mvnw -B dependency:go-offline` from the project directory (see
 [Getting started](#getting-started)), or set `MAVEN_EXECUTION_NETWORK=true`. When
 `MAVEN_EXECUTION_REPO_PATH` is set, pass the same directory as
 `-Dmaven.repo.local=...` when you fill it. `diagnose_artifact` explains the local
@@ -1985,10 +1987,44 @@ redaction. That output can be partial:
 - The project index is never built from a partial classpath. Truncated Maven
   classpath output, or a classpath entry that cannot be indexed, fails with
   `the project index was not built because it would be incomplete`; the message
-  lists the entries and the reason.
+  lists the entries and the reason, or names `MAX_MAVEN_OUTPUT_BYTES` (see
+  [Classpath resolution failures](#classpath-resolution-failures)).
 - The server's own diagnostics are on stderr, which the host keeps in its MCP
   log. Set `RUST_LOG=maven_mcp=debug` in the host's `env` for correlated
   per-call events; see [Debug logging](#debug-logging).
+
+### Classpath resolution failures
+
+When an index-dependent tool cannot resolve or index the classpath, the MCP error
+ends with `Category: <category>. Next step: <sentence>`. These failures are not
+caused by the request arguments, so their JSON-RPC code is `-32603` (internal
+error). A rejected `project_path` (relative, not a Maven project, or outside
+`MAVEN_TRUSTED_PROJECT_DIRECTORIES`) stays `-32602` (invalid params). So does the
+memory budget error of an index build, which is not one of these categories: it
+has no category and names `MAX_PROJECT_INDEX_BYTES`. An index build that fails
+for another reason, such as an archive limit, has no category either.
+
+| Category | Cause | Next step |
+| --- | --- | --- |
+| `offline_artifact_missing` | Maven ran with `--offline` and an artifact or plugin is not in the local repository. | For a trusted project, set `MAVEN_EXECUTION_NETWORK=true` and restart the server, or run `dependency:go-offline` online. |
+| `unresolved_reactor_sibling` | A reactor module depends on a sibling module that is not installed. | Call `run_maven` with `["install","-DskipTests"]`. |
+| `output_truncated` | The classpath output reached `MAX_MAVEN_OUTPUT_BYTES`. | Raise `MAX_MAVEN_OUTPUT_BYTES`. |
+| `malformed_output` | A classpath section is missing or holds a relative path. | Inspect the output of `dependency:build-classpath` through `run_maven`. |
+| `timeout` | Maven reached `MAVEN_TIMEOUT_SECONDS`. | Raise `MAVEN_TIMEOUT_SECONDS`. |
+| `runner_error` | No usable Maven executable, or Maven could not be started or supervised. | Check the Maven Wrapper or `MAVEN_EXECUTABLE` and the Java selection. |
+| `maven_error` | Any other Maven failure. | Fix the reported error; `run_maven` shows the full output. |
+| `mixed_repositories` | The classpath names more than one local repository. | Set `MAVEN_EXECUTION_REPO_PATH`. |
+| `no_indexable_entries` | No entry is a local repository JAR or a reactor output. | Declare dependencies, or set `MAVEN_EXECUTION_REPO_PATH` for an unrecognized repository. |
+| `unindexable_entries` | Some selected entries cannot be indexed; the message counts the reasons. | Depends on the first reason, for example build the missing files. |
+
+`run_maven` injects no flags, so a suggested argument list carries `--offline`
+when the server runs offline, except for the steps that must write or download
+(`install`, `dependency:go-offline`). When `MAVEN_EXECUTION_REPO_PATH` is set,
+the next step also asks for `-Dmaven.repo.local` with that directory.
+
+A Maven tool that gets an unknown `module` is not an MCP error: it reports
+`runner_error`, and the message lists the available module selectors (at most
+`MAX_RESULTS`).
 
 ## Agent Log Analyzer CLI
 
