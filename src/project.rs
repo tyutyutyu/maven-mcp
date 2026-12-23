@@ -29,8 +29,10 @@ use crate::config::{JavaEnvironment, MavenExecutionConfig, ProjectExecutionConfi
 use crate::redaction::{redact_properties, redact_sensitive_values};
 
 mod run_trace;
+mod stack_frames;
 
 use run_trace::{MavenOperation, MavenRunTrace, RunFailure};
+use stack_frames::{ProjectFrame, ReactorSources};
 
 const JENV_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(10);
 /// A `-Dtest` value that matches no class, so an integration-test run executes no unit test.
@@ -38,6 +40,9 @@ const NO_UNIT_TEST_SELECTOR: &str = "MavenMcpNoUnitTest";
 const FAILSAFE_SUMMARY_FILE: &str = "failsafe-summary.xml";
 /// Longest reported test failure message, in characters.
 const MAX_TEST_MESSAGE_CHARS: usize = 2_000;
+/// Longest reported test stack trace, in lines and in characters.
+const MAX_STACK_TRACE_LINES: usize = 64;
+const MAX_STACK_TRACE_CHARS: usize = 8_000;
 
 /// Created and dropped while the global Maven permit is held.
 struct EffectivePomOutput(PathBuf);
@@ -347,7 +352,35 @@ pub struct TestFailureDetail {
     pub kind: TestFailureKind,
     #[schemars(description = "Report set that holds this failure")]
     pub source: ReportSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Class of the thrown exception, as the report names it")]
+    pub exception_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Duration of the test case")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Reactor module of location, `.` for the root project; omitted when no stack frame is in the project"
+    )]
+    pub module: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "First stack frame whose source file is in a reactor module; omitted when none is"
+    )]
+    pub location: Option<TestFailureLocation>,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Start of the redacted stack trace, at most 64 lines and 8000 characters"
+    )]
+    pub stack_trace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct TestFailureLocation {
+    #[schemars(description = "Source file relative to the canonical project root")]
+    pub file: String,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
@@ -1075,9 +1108,11 @@ impl MavenRunner {
             .execute_permitted(operation, arguments, Instant::now(), wait, observe_stdout)
             .await;
         let mut build = MavenBuildResult::from_run(executed.result);
-        let reports = self
-            .updated_reports(&before)
-            .map(|paths| parse_test_reports(&paths, |text| self.redacted(text)));
+        let reports = self.updated_reports(&before).map(|paths| {
+            parse_test_reports(&paths, &mut self.reactor_sources(), |text| {
+                self.redacted(text)
+            })
+        });
         let reports = match reports {
             Ok(parsed) => parsed.into_outcome(),
             Err(error) => TestReportOutcome::invalid(self.redacted(&error.to_string())),
@@ -1096,6 +1131,11 @@ impl MavenRunner {
             build.outcome = MavenBuildOutcome::TestFailure;
         }
         (build, reports)
+    }
+
+    fn reactor_sources(&self) -> ReactorSources<'_> {
+        let modules = self.project.modules.iter();
+        ReactorSources::new(&self.root, modules.map(|module| module.selector.as_str()))
     }
 
     pub async fn run_focused_test(&self, invocation: &FocusedTestInvocation) -> FocusedTestResult {
@@ -2152,7 +2192,14 @@ fn focused_test_result_bytes(result: &FocusedTestResult) -> u64 {
                     + failure.class_name.len()
                     + failure.test_name.len()
                     + failure.message.len()
-                    + 3 * STRING_OVERHEAD
+                    + failure.exception_type.as_deref().map_or(0, str::len)
+                    + failure.module.as_deref().map_or(0, str::len)
+                    + failure
+                        .location
+                        .as_ref()
+                        .map_or(0, |location| location.file.len())
+                    + failure.stack_trace.as_deref().map_or(0, str::len)
+                    + 7 * STRING_OVERHEAD
             })
             .sum::<usize>()
         + build.policy_notice.as_deref().map_or(0, str::len)
@@ -2692,6 +2739,9 @@ struct RawTestCase {
     class_name: String,
     #[serde(rename = "@name", default)]
     name: String,
+    /// Seconds, which old Surefire versions group as in `1,234.5`.
+    #[serde(rename = "@time")]
+    time: Option<String>,
     failure: Option<RawTestProblem>,
     error: Option<RawTestProblem>,
 }
@@ -2700,6 +2750,8 @@ struct RawTestCase {
 struct RawTestProblem {
     #[serde(rename = "@message")]
     message: Option<String>,
+    #[serde(rename = "@type")]
+    exception_type: Option<String>,
     #[serde(rename = "$text")]
     text: Option<String>,
 }
@@ -2850,7 +2902,11 @@ fn report_label(path: &Path, source: ReportSource) -> String {
 /// `paths`, as after a test JVM that crashed before it wrote one.
 ///
 /// A file that cannot be read is listed in the file errors; the other files still count.
-fn parse_test_reports(paths: &[PathBuf], redact: impl Fn(&str) -> String) -> ParsedTestReports {
+fn parse_test_reports(
+    paths: &[PathBuf],
+    sources: &mut ReactorSources<'_>,
+    redact: impl Fn(&str) -> String,
+) -> ParsedTestReports {
     let mut reports = ParsedTestReports::default();
     let mut detailed_directories = BTreeSet::new();
     let mut xml_budget = crate::config::XmlBudget::default();
@@ -2859,7 +2915,7 @@ fn parse_test_reports(paths: &[PathBuf], redact: impl Fn(&str) -> String) -> Par
             .is_some_and(|name| name == FAILSAFE_SUMMARY_FILE)
     });
     for path in suites {
-        match reports.add_suite(&mut xml_budget, path, &redact) {
+        match reports.add_suite(&mut xml_budget, path, sources, &redact) {
             Ok(()) => {
                 detailed_directories.insert(path.parent());
             }
@@ -2887,6 +2943,7 @@ impl ParsedTestReports {
         &mut self,
         budget: &mut crate::config::XmlBudget,
         path: &Path,
+        sources: &mut ReactorSources<'_>,
         redact: impl Fn(&str) -> String,
     ) -> Result<()> {
         let source = ReportSource::of_report(path).unwrap_or(ReportSource::Surefire);
@@ -2894,24 +2951,25 @@ impl ParsedTestReports {
         self.add_counts(suite.tests, suite.failures, suite.errors, suite.skipped)
             .with_context(|| out_of_range_report(path, source))?;
         self.sources.insert(source);
-        for test_case in suite.test_cases {
-            let RawTestCase {
-                class_name,
-                name,
-                failure,
-                error,
-            } = test_case;
-            let problem = failure
+        for mut test_case in suite.test_cases {
+            let problem = test_case
+                .failure
+                .take()
                 .map(|problem| (TestFailureKind::Failure, problem))
-                .or_else(|| error.map(|problem| (TestFailureKind::Error, problem)));
+                .or_else(|| {
+                    test_case
+                        .error
+                        .take()
+                        .map(|problem| (TestFailureKind::Error, problem))
+                });
             if let Some((kind, problem)) = problem {
+                // The frames are matched in the whole trace, before it is redacted and cut.
+                let frame = problem
+                    .text
+                    .as_deref()
+                    .and_then(|trace| sources.first_project_frame(trace, path));
                 self.failures.push(test_failure_detail(
-                    &class_name,
-                    &name,
-                    kind,
-                    source,
-                    problem,
-                    &redact,
+                    &test_case, kind, source, problem, frame, &redact,
                 ));
             }
         }
@@ -2958,27 +3016,66 @@ impl ParsedTestReports {
 }
 
 fn test_failure_detail(
-    class_name: &str,
-    test_name: &str,
+    test_case: &RawTestCase,
     kind: TestFailureKind,
     source: ReportSource,
     problem: RawTestProblem,
+    frame: Option<ProjectFrame>,
     redact: impl Fn(&str) -> String,
 ) -> TestFailureDetail {
+    // Redacting before cutting never leaves a partial secret or host path at the end.
+    let exception_type = problem
+        .exception_type
+        .filter(|exception_type| !exception_type.is_empty())
+        .map(|exception_type| truncated_chars(&redact(&exception_type), MAX_TEST_MESSAGE_CHARS));
+    let stack_trace = problem
+        .text
+        .as_deref()
+        .filter(|trace| !trace.trim().is_empty())
+        .map(|trace| bounded_stack_trace(&redact(trace)));
     let message = problem
         .message
         .or(problem.text)
         .unwrap_or_else(|| "test failed without a message".to_owned());
+    let (module, location) = frame
+        .map(|frame| {
+            let location = TestFailureLocation {
+                file: redact(&frame.file),
+                line: frame.line,
+            };
+            (redact(&frame.module), location)
+        })
+        .unzip();
     TestFailureDetail {
-        class_name: redact(class_name),
-        test_name: redact(test_name),
+        class_name: redact(&test_case.class_name),
+        test_name: redact(&test_case.name),
         kind,
         source,
-        message: redact(&message)
-            .chars()
-            .take(MAX_TEST_MESSAGE_CHARS)
-            .collect(),
+        exception_type,
+        duration_ms: test_case.time.as_deref().and_then(seconds_to_ms),
+        module,
+        location,
+        message: truncated_chars(&redact(&message), MAX_TEST_MESSAGE_CHARS),
+        stack_trace,
     }
+}
+
+fn truncated_chars(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+fn bounded_stack_trace(trace: &str) -> String {
+    let lines = trace
+        .lines()
+        .take(MAX_STACK_TRACE_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    truncated_chars(&lines, MAX_STACK_TRACE_CHARS)
+}
+
+fn seconds_to_ms(seconds: &str) -> Option<u64> {
+    let seconds = seconds.replace(',', "").parse::<f64>().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then(|| (seconds * 1_000.0).round() as u64)
 }
 
 fn validate_coordinate_filter(value: &str) -> Result<()> {

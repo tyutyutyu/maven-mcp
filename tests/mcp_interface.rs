@@ -4967,7 +4967,7 @@ case " $* " in
   *" test "*)
     mkdir -p target/surefire-reports
     cat > target/surefire-reports/TEST-org.example.LoginTest.xml <<XML
-<testsuite tests="2" failures="1" errors="1" skipped="0"><testcase classname="org.example.LoginTest" name="rejects"><failure message="expected token={SECRET_MARKER} to be rejected in $PWD/src/test"/></testcase><testcase classname="org.example.LoginTest" name="errors"><error>Authorization: Bearer {SECRET_MARKER}
+<testsuite tests="2" failures="1" errors="1" skipped="0"><testcase classname="org.example.LoginTest" name="rejects"><failure message="expected token={SECRET_MARKER} to be rejected in $PWD/src/test"/></testcase><testcase classname="org.example.LoginTest" name="errors" time="0.25"><error type="java.lang.IllegalStateException">Authorization: Bearer {SECRET_MARKER}
 at org.example.LoginTest.errors(LoginTest.java:7)</error></testcase></testsuite>
 XML
     exit 1
@@ -4977,6 +4977,11 @@ printf '%s\n' 'İ password=é' 'Authorization: Bearer {SECRET_MARKER}' 'ﬀ toke
 printf 'Proxy-Authorization: Basic {SECRET_MARKER}\n' >&2
 "#
         ),
+    )?;
+    std::fs::create_dir_all(project.join("src/test/java/org/example"))?;
+    std::fs::write(
+        project.join("src/test/java/org/example/LoginTest.java"),
+        "package org.example; class LoginTest {}",
     )?;
     let run = call("run_maven", json!({"arguments": ["custom:goal"]})).await;
     assert_eq!(run["status"], "success", "{run:#}");
@@ -5001,11 +5006,25 @@ printf 'Proxy-Authorization: Basic {SECRET_MARKER}\n' >&2
         failures[0]["message"],
         "Authorization: <redacted>\nat org.example.LoginTest.errors(LoginTest.java:7)"
     );
+    assert_eq!(
+        failures[0]["exception_type"],
+        "java.lang.IllegalStateException"
+    );
+    assert_eq!(failures[0]["duration_ms"], 250);
+    assert_eq!(failures[0]["module"], ".");
+    assert_eq!(
+        failures[0]["location"],
+        json!({"file": "src/test/java/org/example/LoginTest.java", "line": 7})
+    );
+    assert_eq!(failures[0]["stack_trace"], failures[0]["message"]);
     assert_eq!(failures[1]["test_name"], "rejects");
     assert_eq!(
         failures[1]["message"],
         "expected token=<redacted> to be rejected in <PROJECT_ROOT>/src/test"
     );
+    for absent in ["exception_type", "stack_trace", "location", "module"] {
+        assert!(failures[1].get(absent).is_none(), "{absent}");
+    }
     assert_no_secret_or_host_path(&tested, project);
     let last = call("get_last_maven_test_failures", json!({})).await;
     assert_eq!(last["failures"], tested["failures"]);
@@ -6859,10 +6878,25 @@ async fn test_tool_schemas_cover_the_test_phase_and_the_report_sources() -> Resu
         );
         let source = &schema["$defs"]["ReportSource"];
         assert_eq!(source["enum"], json!(["surefire", "failsafe"]), "{name}");
-        assert!(
-            schema["$defs"]["TestFailureDetail"]["properties"]["source"].is_object(),
+        let failure = &schema["$defs"]["TestFailureDetail"];
+        for field in [
+            "source",
+            "exception_type",
+            "duration_ms",
+            "module",
+            "location",
+            "message",
+            "stack_trace",
+        ] {
+            assert!(failure["properties"][field].is_object(), "{name}: {field}");
+        }
+        assert_eq!(
+            failure["required"],
+            json!(["class_name", "test_name", "kind", "source", "message"]),
             "{name}"
         );
+        let location = &schema["$defs"]["TestFailureLocation"];
+        assert_eq!(location["required"], json!(["file", "line"]), "{name}");
     }
     Ok(())
 }

@@ -57,6 +57,8 @@ agent-specific development rules.
   oldest first).
 - `src/project/run_trace.rs`: debug events of the Maven child lifecycle, keyed by
   a closed operation category.
+- `src/project/stack_frames.rs`: matches the stack frames of test failures against the
+  source roots of the reactor modules.
 - `src/log_safety.rs`: stable `error_kind` categories so log events never quote
   error messages or paths.
 - `src/main.rs`: STDIO transport, EOF, SIGINT, and SIGTERM

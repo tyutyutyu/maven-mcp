@@ -2211,7 +2211,7 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "Run an allowlisted Maven compile, test-compile, test, or verify phase in the requested trusted project with optional validated reactor selection; test and verify also return structured counts and bounded failure details from the Surefire and Failsafe reports of the run; use run_maven for arbitrary goals and arguments"
+        description = "Run an allowlisted Maven compile, test-compile, test, or verify phase in the requested trusted project with optional validated reactor selection; test and verify also return structured counts and bounded failure details (exception type, stack trace and the first project source location) from the Surefire and Failsafe reports of the run; use run_maven for arbitrary goals and arguments"
     )]
     async fn run_maven_lifecycle(
         &self,
@@ -2247,7 +2247,7 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "Run the tests that a validated selector (class, method, pattern or list) picks, unit tests through Surefire or integration tests through Failsafe, and return structured counts and bounded failure details; tests_executed and report_status tell a run that executed no test from a passed one"
+        description = "Run the tests that a validated selector (class, method, pattern or list) picks, unit tests through Surefire or integration tests through Failsafe, and return structured counts and bounded failure details (exception type, stack trace and the first project source location); tests_executed and report_status tell a run that executed no test from a passed one"
     )]
     async fn run_maven_test(
         &self,

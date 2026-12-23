@@ -1616,8 +1616,8 @@ return:
 - `tests_executed` (`run_maven_test` only) – the sum of the `tests` counts of
   the reports, which includes skipped tests; `0` when the run executed no test,
   omitted when that is unknown (for example after a compilation error);
-- `failures` – each with `class_name`, `test_name`, `kind` (`failure` or
-  `error`), `source` (`surefire` or `failsafe`) and `message`;
+- `failures` – one entry per failed or erroneous test case; see
+  [Failure details](#failure-details);
 - `report_error` – why the reports are invalid, why no test ran, that test
   execution could not be confirmed, or the failure message that
   `failsafe-summary.xml` records, for example for a crashed test JVM. The counts of a module without `TEST-*.xml` files come from that summary;
@@ -1652,6 +1652,32 @@ omits `report_status` and `summary` for `compile` and `test_compile`.
 `get_last_maven_test_failures` covers focused `run_maven_test` runs only.
 
 Both tools drop the cached project index afterwards, like `run_maven`.
+
+##### Failure details
+
+Each entry of `failures` has these fields. A field marked optional is omitted
+when the report does not give it.
+
+| Field | Meaning |
+| --- | --- |
+| `class_name`, `test_name` | The failed test case. |
+| `kind` | `failure` (failed assertion) or `error` (unexpected exception). |
+| `source` | The report set, `surefire` or `failsafe`. |
+| `exception_type` | Optional. The `type` that the report gives the thrown exception. |
+| `duration_ms` | Optional. The duration of the test case. |
+| `module` | Optional. The reactor module of `location`, `.` for the root project. |
+| `location` | Optional. `file` (relative to the canonical project root) and `line` of the first project frame of the stack trace. |
+| `message` | The failure message of the report, or its stack trace when it has no message; at most 2000 characters. |
+| `stack_trace` | Optional. The start of the stack trace, at most 64 lines and 8000 characters. |
+
+A project frame is a stack frame whose `.java` or `.kt` source file is in
+`src/main/java`, `src/main/kotlin`, `src/test/java` or `src/test/kotlin` of a
+reactor module, in the directory of the frame's package. The whole trace is
+searched, also the part that `stack_trace` leaves out. When several modules hold
+that file, the module whose report it is wins. `module` and `location` are
+omitted when no frame matches, for example for generated sources, a source
+directory that the POM configures elsewhere, or a Kotlin file whose directory
+does not follow its package.
 
 ### Arbitrary Maven goals and arguments
 
@@ -1755,9 +1781,10 @@ returned or retained. It protects these fields:
 
 - `stdout` and `stderr` of every Maven run, including the build diagnostics,
   compiler diagnostics and MCP error text derived from them;
-- `failures[].class_name`, `failures[].test_name`, `failures[].message` and
-  `report_error` and `report_errors` of `run_maven_test` and
-  `run_maven_lifecycle`, and the `failures` returned by
+- `failures[].class_name`, `failures[].test_name`, `failures[].message`,
+  `failures[].exception_type`, `failures[].stack_trace`, `failures[].module`,
+  `failures[].location.file`, `report_error` and `report_errors` of
+  `run_maven_test` and `run_maven_lifecycle`, and the `failures` returned by
   `get_last_maven_test_failures`;
 - `projects[].properties` and `error` of `get_effective_pom`;
 - `descriptor.properties` of `get_artifact_pom`.
@@ -1776,7 +1803,7 @@ test diagnostics, the project root, execution repository and home directory
 become `<PROJECT_ROOT>`, `<MAVEN_REPOSITORY>` and `<HOME>`. `redaction_count`
 reports the number of actual replacements. Matching runs on the original UTF-8
 text, so arbitrary Unicode output cannot crash a request. Long test failure
-messages are redacted before they are truncated.
+messages and stack traces are redacted before they are truncated.
 
 Requested content is returned verbatim: `get_class_source`,
 `get_declaration_source`, `get_jar_entry` and the other artifact tools do not
