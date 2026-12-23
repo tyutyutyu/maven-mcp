@@ -12,8 +12,8 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use rmcp::{
-    RoleClient, ServiceExt,
-    model::CallToolRequestParams,
+    RoleClient, ServiceError, ServiceExt,
+    model::{CallToolRequestParams, ErrorCode},
     service::RunningService,
     transport::{ConfigureCommandExt, TokioChildProcess},
 };
@@ -141,6 +141,54 @@ const SCOPED_PROJECT_POM: &str = r#"<project xmlns="http://maven.apache.org/POM/
 </project>
 "#;
 
+/// A two-module reactor in which `app` depends on the SNAPSHOT of `lib`. The group differs
+/// from the synthetic `org.example:lib` artifact of the local repository.
+const REACTOR_POM: &str = r#"<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.example.reactor</groupId>
+  <artifactId>parent</artifactId>
+  <version>1.0-SNAPSHOT</version>
+  <packaging>pom</packaging>
+  <modules>
+    <module>lib</module>
+    <module>app</module>
+  </modules>
+  <build>
+    <pluginManagement>
+      <plugins>
+        <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-dependency-plugin</artifactId><version>3.8.1</version></plugin>
+      </plugins>
+    </pluginManagement>
+  </build>
+</project>
+"#;
+
+/// Adds the modules of `REACTOR_POM`, with a source in `lib` that nothing has compiled.
+fn write_reactor_modules(project: &Path) -> Result<()> {
+    for (module, dependencies) in [
+        ("lib", ""),
+        (
+            "app",
+            "<dependencies><dependency><groupId>org.example.reactor</groupId><artifactId>lib</artifactId><version>1.0-SNAPSHOT</version></dependency></dependencies>",
+        ),
+    ] {
+        std::fs::create_dir_all(project.join(module))?;
+        std::fs::write(
+            project.join(module).join("pom.xml"),
+            format!(
+                "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><parent><groupId>org.example.reactor</groupId><artifactId>parent</artifactId><version>1.0-SNAPSHOT</version></parent><artifactId>{module}</artifactId>{dependencies}</project>\n"
+            ),
+        )?;
+    }
+    let sources = project.join("lib/src/main/java/org/example/reactor");
+    std::fs::create_dir_all(&sources)?;
+    std::fs::write(
+        sources.join("Lib.java"),
+        "package org.example.reactor;\n\npublic class Lib {}\n",
+    )?;
+    Ok(())
+}
+
 /// Writes the POM and a JAR of `classes` for one artifact; `jar_classifier` names the JAR
 /// `<id>-<version>-<classifier>.jar`.
 fn write_artifact(
@@ -254,6 +302,7 @@ async fn connect(
                 .env("MAVEN_EXECUTABLE", &environment.maven)
                 .env("MAVEN_TIMEOUT_SECONDS", MAVEN_TIMEOUT_SECONDS)
                 .env("MAVEN_SKIP_RC", "1")
+                .env("MAVEN_EXECUTION_NETWORK", "false")
                 .env("MAVEN_MCP_INDEX_CACHE", "false")
                 .env("RUST_LOG", "maven_mcp=warn");
             for name in IGNORED_MAVEN_ENVIRONMENT {
@@ -440,6 +489,45 @@ async fn real_maven_build_classpath_excludes_test_scope_dependencies() -> Result
         classpath_artifacts(&client, &project_path, "test").await?,
         ["org.libs:helper:2.0", "org.libs:testkit:1.0"]
     );
+
+    client.cancel().await?;
+    Ok(())
+}
+
+/// Reproduces the current behavior: the classpath goal runs without a lifecycle phase, so
+/// Maven 3.9 looks for the unbuilt sibling in the local repository, and no index is built.
+#[tokio::test]
+#[ignore = "needs a pinned real Maven; run scripts/real-maven-smoke.sh"]
+async fn real_maven_cannot_index_a_reactor_with_an_unbuilt_sibling_offline() -> Result<()> {
+    let environment = SmokeEnvironment::from_env()?;
+    let project = SmokeProject::with_pom(&environment, REACTOR_POM)?;
+    write_reactor_modules(&project.project)?;
+    let client = connect(&environment, &project).await?;
+
+    let arguments = json!({ "project_path": project.project_path(), "query": "Lib" });
+    let outcome = client
+        .call_tool(
+            CallToolRequestParams::new("search_classes").with_arguments(
+                arguments
+                    .as_object()
+                    .context("tool arguments must be an object")?
+                    .clone(),
+            ),
+        )
+        .await;
+    let Err(ServiceError::McpError(error)) = outcome else {
+        bail!("search_classes must fail with an MCP error: {outcome:?}");
+    };
+    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR, "{error:?}");
+    for expected in [
+        "Could not find artifact org.example.reactor:lib:jar:1.0-SNAPSHOT",
+        "Category: unresolved_reactor_sibling.",
+    ] {
+        assert!(error.message.contains(expected), "{}", error.message);
+    }
+    for directory in ["target", "lib/target", "app/target"] {
+        assert!(!project.project.join(directory).exists(), "{directory}");
+    }
 
     client.cancel().await?;
     Ok(())

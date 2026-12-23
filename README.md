@@ -2487,7 +2487,9 @@ runs Maven offline, never reading `~/.m2` or the user's Maven settings or
 real Maven reproduces the versioned `tests/fixtures/dependency_tree.txt` capture
 and that the server's dependency, classpath, class search and effective-POM
 tools work against real Maven over STDIO, including that the `build` classpath
-omits a `test` scope dependency that the `test` classpath includes.
+omits a `test` scope dependency that the `test` classpath includes, and that the
+index of a multi-module project whose sibling SNAPSHOT is not built cannot be
+created offline.
 `target/real-maven-smoke/` is a local
 cache; do not commit it.
 
