@@ -1555,7 +1555,8 @@ user's permissions.
 | `unit` (default) | `test` phase with `-Dtest=<selector>` | `target/surefire-reports` |
 | `integration` | `verify` phase with `-Dit.test=<selector>` | `target/failsafe-reports` |
 
-The selector is `test_class`, or `test_class#test_method`. An integration run
+The selector is `test_class`, or `test_class#test_method`. See "Test selectors"
+below. An integration run
 skips the Surefire unit tests: it passes `-Dsurefire.skip=true` for projects
 that map that property, and `-Dtest=MavenMcpNoUnitTest`, a class that does not
 exist, for all others. It runs `verify`, so the lifecycle phases before
@@ -1575,21 +1576,73 @@ otherwise no Failsafe report is written and `report_status` is `missing`.
 }
 ```
 
+#### Test selectors
+
+`test_class` accepts the part of the Surefire filter syntax that selects tests:
+
+| Example | Selects |
+| --- | --- |
+| `OrderServiceTest`, `com.acme.OrderServiceTest` | one class |
+| `*IT`, `com.acme.*Test`, `Order?Test` | classes that match the pattern |
+| `OrderServiceTest$*` | the nested classes of a class |
+| `OrderServiceTest#createsOrder`, `OrderServiceTest#creates*` | methods of a class |
+| `OrderServiceTest,InvoiceServiceTest#totals` | each item of a comma-separated list |
+
+A class or method name in the selector holds only ASCII letters, digits and
+`_ $ . * ? [ ]`; `#` separates the method and `,` the items. `test_method` adds
+`#<name>` to `test_class`, which must then be one class name or pattern without
+`#` or `,`. Whitespace, `/`, `\`, `-`, exclusions (`!`), `%regex[...]` and every
+other character are rejected with a `runner_error` outcome, before Maven starts.
+Each of the two fields holds at most 512 bytes.
+
+What a pattern matches is decided by the Surefire or Failsafe version of the
+project and its test provider. For example, with JUnit 5 use `Class#method` (or
+`Class#method*`) to run every invocation of a parameterized test; an index such
+as `method[0]` is a JUnit 4 parameterized name and matches no JUnit 5 test.
+
+#### Report fields
+
 `run_maven_test`, and `run_maven_lifecycle` with `test` or `verify`, read the
 `TEST-*.xml` files and `failsafe-summary.xml` that the run wrote or updated, and
 return:
 
-- `report_status` – `available`, `missing` (the run wrote no report) or
-  `invalid` (unreadable or malformed);
+- `report_status` – `available`, `missing` (the run wrote no report),
+  `no_tests_matched` (`run_maven_test` only: the selector matched no test) or
+  `invalid` (every report of the run is unreadable or malformed);
 - `report_sources` – the report sets that were read: `surefire`, `failsafe` or
   both;
 - `summary` – the `passed`, `failed`, `errors` and `skipped` counts of all read
   reports;
+- `tests_executed` (`run_maven_test` only) – the sum of the `tests` counts of
+  the reports, which includes skipped tests; `0` when the run executed no test,
+  omitted when that is unknown (for example after a compilation error);
 - `failures` – each with `class_name`, `test_name`, `kind` (`failure` or
   `error`), `source` (`surefire` or `failsafe`) and `message`;
-- `report_error` – why the reports are invalid, or the failure message that
-  `failsafe-summary.xml` records, for example for a crashed test JVM. The counts
-  of a module without `TEST-*.xml` files come from that summary.
+- `report_error` – why the reports are invalid, why no test ran, that test
+  execution could not be confirmed, or the failure message that
+  `failsafe-summary.xml` records, for example for a crashed test JVM. The counts of a module without `TEST-*.xml` files come from that summary;
+- `report_errors` – one entry per report file that could not be read. The counts
+  and failures of the other files are kept and `report_status` stays
+  `available`, so check this list before reading a run as passed. Omitted when
+  every file was read.
+
+A successful Maven run does not mean that a test ran. `run_maven_test` reports a
+run without executed tests as follows, with `tests_executed: 0` and a
+`report_error` that names the selector:
+
+- `no_tests_matched` – the `surefire:test` goal (for `integration`,
+  `failsafe:integration-test`) ran in a successful build and counted no test;
+- `missing` – the Maven output says that the tests are skipped, because
+  `-DskipTests`, `maven.test.skip` or another skip setting is active, for example
+  in `.mvn/maven.config` or the POM.
+
+Both are read from the whole Maven log, also the part that
+`MAX_MAVEN_OUTPUT_BYTES` cuts from the returned output. A successful run that
+wrote no report and logged no test goal is `missing` without `tests_executed`,
+and its `report_error` says that test execution could not be confirmed for the
+selector. This happens with a quiet build (`-q` in `.mvn/maven.config`), which
+also hides an active skip setting, or when the project does not bind the test
+goal.
 
 A failed or erroneous test in the reports makes the outcome `test_failure`, even
 when Maven succeeded (`testFailureIgnore`). A `timeout`, `runner_error` or
@@ -1703,8 +1756,8 @@ returned or retained. It protects these fields:
 - `stdout` and `stderr` of every Maven run, including the build diagnostics,
   compiler diagnostics and MCP error text derived from them;
 - `failures[].class_name`, `failures[].test_name`, `failures[].message` and
-  `report_error` of `run_maven_test` and `run_maven_lifecycle`, and the
-  `failures` returned by
+  `report_error` and `report_errors` of `run_maven_test` and
+  `run_maven_lifecycle`, and the `failures` returned by
   `get_last_maven_test_failures`;
 - `projects[].properties` and `error` of `get_effective_pom`;
 - `descriptor.properties` of `get_artifact_pom`.
@@ -1869,7 +1922,7 @@ Surefire and Failsafe reports follow the report-error contract in
 | --- | --- | --- |
 | `MAX_RESULTS` | `100` | Maximum number of items in one tool response. |
 | `MAX_SOURCE_BYTES` | `1048576` | Maximum size of one source, exact JAR entry, or processed class/resource; returned content is truncated, while oversized inspection input is skipped or reported as an error. |
-| `MAX_XML_BYTES` | `16777216` | Range 1–67108864. Maximum size of one POM, effective POM, JaCoCo, Surefire or Failsafe XML file. Larger files fail the request with an explicit error; they are never truncated or partially parsed. |
+| `MAX_XML_BYTES` | `16777216` | Range 1–67108864. Maximum size of one POM, effective POM, JaCoCo, Surefire or Failsafe XML file. Larger files fail the request with an explicit error, except Surefire and Failsafe reports, which are listed in `report_errors`; no file is ever truncated or partially parsed. |
 | `MAX_JAR_ENTRIES` | `200000` | Maximum entries in one archive. Range 1–1000000. Checked before ZIP metadata allocation; exceeding it fails the requesting tool call with an MCP error. |
 | `MAX_INDEX_ENTRIES` | `20000000` | Range 1–20000000. Counts every central-directory entry, including directories. Reserved before loading records; exceeding it fails the requesting tool call with an MCP error during project-index construction. |
 | `MAX_INDEX_NAME_BYTES` | `2147483648` | Range 1–2147483648. Counts names of files and directories before ZIP metadata allocation; exceeding it fails project-index construction with an MCP error. |

@@ -6418,6 +6418,7 @@ async fn a_large_successful_test_run_returns_its_outcome_before_raw_output() -> 
             [
                 "report_status",
                 "report_sources",
+                "tests_executed",
                 "summary",
                 "failures",
                 "build"
@@ -6445,6 +6446,7 @@ async fn a_failing_large_run_pages_failures_and_summary_before_the_full_output()
         json!({
             "report_status": "available",
             "report_sources": ["surefire"],
+            "tests_executed": 1,
             "summary": {"passed": 0, "failed": 1, "errors": 0, "skipped": 0},
             "failures_count": 1,
             "build_outcome": "test_failure",
@@ -6456,7 +6458,7 @@ async fn a_failing_large_run_pages_failures_and_summary_before_the_full_output()
     assert!(pages > 2, "{pages} pages");
     assert!(
         text.starts_with(
-            r#"{"report_status":"available","report_sources":["surefire"],"summary":{"passed":0,"failed":1,"errors":0,"skipped":0},"failures":[{"class_name":"org.example.BigOutputTest","#
+            r#"{"report_status":"available","report_sources":["surefire"],"tests_executed":1,"summary":{"passed":0,"failed":1,"errors":0,"skipped":0},"failures":[{"class_name":"org.example.BigOutputTest","#
         ),
         "{}",
         &text[..300]
@@ -6471,6 +6473,7 @@ async fn a_failing_large_run_pages_failures_and_summary_before_the_full_output()
         [
             "report_status",
             "report_sources",
+            "tests_executed",
             "summary",
             "failures",
             "build"
@@ -6734,6 +6737,78 @@ async fn failsafe_failures_are_structured_for_integration_tests_and_verify() -> 
     Ok(())
 }
 
+/// Logs what Surefire 3.2.5 logs for the selected case; the selector picks the case.
+const SELECTOR_MAVEN: &str = r#"#!/bin/sh
+selector=''
+for arg in "$@"; do case "$arg" in -Dtest=*) selector=${arg#-Dtest=} ;; esac; done
+echo '[INFO] --- surefire:3.2.5:test (default-test) @ demo ---'
+case "$selector" in
+  Skipped*) echo '[INFO] Tests are skipped.' ;;
+  Nope*) ;;
+  *)
+    mkdir -p target/surefire-reports
+    printf '%s' '<testsuite tests="1"><testcase classname="FooTest" name="runs"/></testsuite>' > target/surefire-reports/TEST-FooTest.xml
+    printf '%s' '<broken>' > target/surefire-reports/TEST-BrokenTest.xml
+    ;;
+esac
+"#;
+
+#[tokio::test]
+async fn focused_runs_tell_unmatched_and_skipped_selectors_from_passed_tests() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap().to_owned();
+    std::fs::write(project.join("mvnw"), SELECTOR_MAVEN)?;
+    let client = server.connect().await?;
+    let project_path = project.display().to_string();
+    let run = |test_class: &'static str| {
+        call(
+            &client,
+            "run_maven_test",
+            json!({ "project_path": project_path, "test_class": test_class }),
+        )
+    };
+
+    let unmatched = run("Nope*IT").await?;
+    assert_eq!(
+        unmatched["report_status"], "no_tests_matched",
+        "{unmatched:#}"
+    );
+    assert_eq!(unmatched["tests_executed"], 0);
+    assert!(
+        unmatched["report_error"]
+            .as_str()
+            .unwrap()
+            .contains("`Nope*IT`"),
+        "{unmatched:#}"
+    );
+    assert_eq!(unmatched["build"]["outcome"], "success");
+
+    let skipped = run("SkippedTest").await?;
+    assert_eq!(skipped["report_status"], "missing", "{skipped:#}");
+    assert_eq!(skipped["tests_executed"], 0);
+    let reason = skipped["report_error"].as_str().unwrap();
+    assert!(reason.contains("maven.test.skip"), "{reason}");
+
+    for selector in ["*IT", "com.acme.*Test", "A,B", "Class#method"] {
+        let result = run(selector).await?;
+        assert_eq!(result["report_status"], "available", "{result:#}");
+        assert_eq!(result["tests_executed"], 1);
+        assert_eq!(result["summary"]["passed"], 1);
+        let errors = result["report_errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{result:#}");
+        assert!(
+            errors[0].as_str().unwrap().contains("TEST-BrokenTest.xml"),
+            "{result:#}"
+        );
+    }
+
+    let rejected = run("com/acme/FooTest").await?;
+    assert_eq!(rejected["build"]["outcome"], "runner_error", "{rejected:#}");
+
+    client.cancel().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_tool_schemas_cover_the_test_phase_and_the_report_sources() -> Result<()> {
     let tools = listed_tools().await?;
@@ -6765,6 +6840,22 @@ async fn test_tool_schemas_cover_the_test_phase_and_the_report_sources() -> Resu
             schema,
             name,
             &["report_status", "report_sources", "summary", "failures"],
+        );
+        assert_schema_properties(schema, name, &["report_errors"]);
+        let statuses = schema["$defs"]["TestReportStatus"].to_string();
+        assert!(statuses.contains("\"no_tests_matched\""), "{statuses}");
+        if name == "run_maven_test" {
+            assert_schema_properties(schema, name, &["tests_executed"]);
+        }
+        // The first branch of a deferrable schema holds the required fields of the result.
+        let required = schema["anyOf"][0]["required"].as_array().unwrap();
+        assert!(
+            required.contains(&json!("failures")),
+            "{name}: {required:?}"
+        );
+        assert!(
+            !required.contains(&json!("report_errors")),
+            "{name}: {required:?}"
         );
         let source = &schema["$defs"]["ReportSource"];
         assert_eq!(source["enum"], json!(["surefire", "failsafe"]), "{name}");
