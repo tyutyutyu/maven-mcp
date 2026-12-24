@@ -85,6 +85,10 @@ agent-specific development rules.
   from their production modules; test bodies stay outside the coverage denominator.
 - `tests/mcp_interface.rs`: integration contract for the public MCP tool catalog
   and error semantics.
+- `tests/mcp_repository_tools.rs`: STDIO happy path and error or boundary cases of
+  each repository and project inspection tool it lists in its header table.
+- `tests/support/calls.rs`: the tool call and result assertion helpers that the
+  STDIO test targets share.
 - `tests/scenarios/maven_search.yaml`: human-readable search examples.
 - `tests/mcp_scenarios.rs`: scenario interpretation, semantic validation,
   snapshots, and Markdown report generation.
@@ -328,6 +332,7 @@ Fast targeted runs:
 ```bash
 cargo test --lib --locked
 cargo test --test mcp_interface --locked
+cargo test --test mcp_repository_tools --locked
 cargo test --test mcp_scenarios --locked
 ```
 

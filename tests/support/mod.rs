@@ -17,6 +17,7 @@ use rmcp::{
 use tempfile::TempDir;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+pub mod calls;
 pub mod debug_log;
 
 pub struct TestServer {
