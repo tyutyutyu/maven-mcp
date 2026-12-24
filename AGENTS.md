@@ -59,6 +59,8 @@ agent-specific development rules.
   conventional `target` locations of the reactor modules.
 - `src/project/coverage_selection.rs`: decides which JaCoCo reports count for which module
   and merges the unit and integration reports of a module per source line and class.
+- `src/project/test_classes.rs`: lists test classes from the compiled
+  `target/test-classes` of a module, else from its test source files.
 - `src/project/run_trace.rs`: debug events of the Maven child lifecycle, keyed by
   a closed operation category.
 - `src/project/stack_frames.rs`: matches the stack frames of test failures against the

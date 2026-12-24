@@ -1,3 +1,5 @@
+#[path = "support/annotated_class.rs"]
+mod annotated_class;
 mod support;
 
 use std::{
@@ -2063,9 +2065,100 @@ async fn test_class_listing_reports_the_fixture_test() -> Result<()> {
         json!({ "project_path": project_path }),
     )
     .await?;
-    assert_eq!(tests["results"], json!(["org.example.FooTest"]));
+    assert_eq!(
+        tests,
+        json!({ "results": ["org.example.FooTest"], "source": "files", "truncated": false })
+    );
 
     client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_class_listing_reads_compiled_classes_and_filters_them() -> Result<()> {
+    let (server, client, project_path) = project_client().await?;
+    let classes = server
+        .project_path()
+        .expect("fixture project")
+        .join("target/test-classes");
+    for (name, annotations) in [
+        ("org/example/FooTest", [].as_slice()),
+        (
+            "org/example/FooTest$Inner",
+            &["org.junit.jupiter.api.Nested"],
+        ),
+        ("org/example/TestHelper", &[]),
+    ] {
+        annotated_class::TestClassFile {
+            name,
+            annotations,
+            ..Default::default()
+        }
+        .write(&classes);
+    }
+
+    let list = |arguments: Value| {
+        let mut request = json!({ "project_path": project_path });
+        request
+            .as_object_mut()
+            .expect("request object")
+            .extend(self::arguments(arguments));
+        call(&client, "list_maven_test_classes", request)
+    };
+    assert_eq!(
+        list(json!({})).await?,
+        json!({
+            "results": ["org.example.FooTest", "org.example.FooTest$Inner"],
+            "source": "classes",
+            "truncated": false
+        })
+    );
+    assert_eq!(
+        list(json!({ "query": "inner" })).await?["results"],
+        json!(["org.example.FooTest$Inner"])
+    );
+    let limited = list(json!({ "limit": 1 })).await?;
+    assert_eq!(limited["results"], json!(["org.example.FooTest"]));
+    assert_eq!(limited["truncated"], true);
+    let error = call_error(
+        &client,
+        "list_maven_test_classes",
+        json!({ "project_path": project_path, "module": "missing" }),
+    )
+    .await;
+    assert!(
+        error.contains("-32602") && error.contains("unknown reactor module"),
+        "{error}"
+    );
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_class_list_schema_exposes_filters_source_and_truncation() -> Result<()> {
+    let tools = listed_tools().await?;
+    let tool = tools
+        .iter()
+        .find(|tool| tool.name == "list_maven_test_classes")
+        .expect("listed tool");
+    for field in ["project_path", "module", "query", "limit"] {
+        assert!(
+            tool.input_schema["properties"].get(field).is_some(),
+            "input schema misses {field}"
+        );
+    }
+    assert_eq!(tool.input_schema["required"], json!(["project_path"]));
+    let schema = output_schema(&tools, "list_maven_test_classes");
+    assert_schema_properties(
+        schema,
+        "list_maven_test_classes",
+        &["results", "source", "truncated", "skipped_entries"],
+    );
+    assert_eq!(
+        schema["$defs"]["TestClassSource"]["enum"],
+        json!(["classes", "files", "mixed"])
+    );
     Ok(())
 }
 
