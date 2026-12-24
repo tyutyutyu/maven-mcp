@@ -26,7 +26,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
-use crate::config::{JavaEnvironment, MavenExecutionConfig, ProjectExecutionConfig};
+use crate::config::{
+    ChildEnvironment, JavaEnvironment, MavenExecutionConfig, ProjectExecutionConfig,
+};
 use crate::redaction::{redact_properties, redact_sensitive_values};
 
 mod argument_policy;
@@ -943,6 +945,7 @@ pub struct MavenRunner {
     max_results: usize,
     network_enabled: bool,
     java_environment: JavaEnvironment,
+    child_environment: ChildEnvironment,
     execution_repository: Option<PathBuf>,
     allow_arbitrary_execution: bool,
     permit: Arc<Semaphore>,
@@ -966,6 +969,7 @@ impl MavenRunner {
                 network_enabled: config.network_enabled,
                 allow_arbitrary_execution: config.allow_arbitrary_execution,
                 java_environment: config.java_environment.clone(),
+                child_environment: config.child_environment.clone(),
             },
         )
     }
@@ -991,6 +995,7 @@ impl MavenRunner {
             &root,
             config.maven_executable.as_deref(),
             config.network_enabled,
+            &config.child_environment,
         )
         .map_err(UnusableExecutable)?;
         let (project, reactor_coordinates) =
@@ -1010,6 +1015,7 @@ impl MavenRunner {
             max_results: config.max_results,
             network_enabled: config.network_enabled,
             java_environment: config.java_environment.clone(),
+            child_environment: config.child_environment.clone(),
             execution_repository,
             allow_arbitrary_execution: config.allow_arbitrary_execution,
             permit,
@@ -1848,9 +1854,7 @@ impl MavenRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for name in crate::config::SERVER_ONLY_ENVIRONMENT {
-            command.env_remove(name);
-        }
+        set_child_environment(&mut command, &self.child_environment);
         self.configure_java_environment(&mut command)
             .await
             .map_err(|error| (RunFailure::JavaSelection, error.to_string()))?;
@@ -2066,7 +2070,10 @@ impl MavenRunner {
                 bail!("Maven wrapper escaped the configured project root");
             }
             if !self.network_enabled {
-                wrapper_distribution::require_cached(&self.root, &WrapperEnvironment::inherited())?;
+                wrapper_distribution::require_cached(
+                    &self.root,
+                    &WrapperEnvironment::of_child(&self.child_environment),
+                )?;
             }
         }
         if !is_executable(&executable)? {
@@ -2079,7 +2086,7 @@ impl MavenRunner {
         let JavaEnvironment::Jenv { root } = &self.java_environment else {
             return Ok(());
         };
-        let java_home = resolve_jenv_java_home(root, &self.root).await?;
+        let java_home = resolve_jenv_java_home(root, &self.root, &self.child_environment).await?;
         let java_bin = java_home.join("bin");
         let inherited_path = std::env::var_os("PATH").unwrap_or_default();
         let path = std::env::join_paths(
@@ -2143,7 +2150,16 @@ impl MavenRunner {
     }
 }
 
-async fn resolve_jenv_java_home(jenv_root: &Path, project_root: &Path) -> Result<PathBuf> {
+/// Replaces the inherited environment of `command` with the variables a child receives.
+fn set_child_environment(command: &mut Command, environment: &ChildEnvironment) {
+    command.env_clear().envs(environment.variables());
+}
+
+async fn resolve_jenv_java_home(
+    jenv_root: &Path,
+    project_root: &Path,
+    environment: &ChildEnvironment,
+) -> Result<PathBuf> {
     let executable = jenv_root.join("bin/jenv");
     let executable = executable
         .canonicalize()
@@ -2153,6 +2169,7 @@ async fn resolve_jenv_java_home(jenv_root: &Path, project_root: &Path) -> Result
     }
 
     let mut command = Command::new(executable);
+    set_child_environment(&mut command, environment);
     command
         .arg("prefix")
         .current_dir(project_root)
@@ -2591,6 +2608,7 @@ fn select_executable(
     root: &Path,
     configured: Option<&Path>,
     network_enabled: bool,
+    environment: &ChildEnvironment,
 ) -> Result<MavenExecutable> {
     let wrapper = root.join("mvnw");
     if wrapper.is_file()
@@ -2598,7 +2616,7 @@ fn select_executable(
         && is_executable(&wrapper)?
     {
         if !network_enabled {
-            wrapper_distribution::require_cached(root, &WrapperEnvironment::inherited())?;
+            wrapper_distribution::require_cached(root, &WrapperEnvironment::of_child(environment))?;
         }
         return Ok(MavenExecutable::Wrapper(wrapper));
     }

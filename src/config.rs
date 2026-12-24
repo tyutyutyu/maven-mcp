@@ -228,6 +228,94 @@ pub enum JavaEnvironment {
     Jenv { root: PathBuf },
 }
 
+/// The variables a Maven or jenv child inherits by default.
+pub const DEFAULT_CHILD_ENVIRONMENT_NAMES: [&str; 21] = [
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "LANG",
+    "TZ",
+    "TMPDIR",
+    "JAVA_HOME",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "MAVEN_OPTS",
+    "MAVEN_ARGS",
+    "MAVEN_USER_HOME",
+    "MAVEN_CONFIG",
+    "M2_HOME",
+    "MAVEN_HOME",
+    "JENV_ROOT",
+    "NO_PROXY",
+    "no_proxy",
+    "TERM",
+    "CI",
+];
+/// The locale category variables (`LC_ALL`, `LC_CTYPE`, ...), inherited by default.
+pub const DEFAULT_CHILD_ENVIRONMENT_PREFIXES: [&str; 1] = ["LC_"];
+/// Proxy variables (`HTTP_PROXY`, `https_proxy`, ...), inherited by default.
+pub const PROXY_SUFFIXES: [&str; 2] = ["_PROXY", "_proxy"];
+
+/// Which variables of the server a Maven or jenv child receives. The [`SERVER_ONLY_ENVIRONMENT`]
+/// ones are never passed on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildEnvironment {
+    /// The default variables plus the `MAVEN_CHILD_ENVIRONMENT_ALLOWLIST` entries, each a
+    /// name or a `NAME*` prefix.
+    Allowlist(Vec<String>),
+    /// Every variable, selected with `MAVEN_MCP_CHILD_ENVIRONMENT=inherit`.
+    Inherit,
+}
+
+impl Default for ChildEnvironment {
+    fn default() -> Self {
+        Self::Allowlist(Vec::new())
+    }
+}
+
+impl ChildEnvironment {
+    /// The variables of this process that a child receives.
+    pub fn variables(&self) -> Vec<(OsString, OsString)> {
+        self.select(env::vars_os())
+    }
+
+    /// The entries of `variables` that a child receives.
+    pub fn select(
+        &self,
+        variables: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Vec<(OsString, OsString)> {
+        variables
+            .into_iter()
+            .filter(|(name, _)| self.passes(name))
+            .collect()
+    }
+
+    fn passes(&self, name: &std::ffi::OsStr) -> bool {
+        // A name that is not UTF-8 matches no entry of an allowlist.
+        let Some(name) = name.to_str() else {
+            return matches!(self, Self::Inherit);
+        };
+        if SERVER_ONLY_ENVIRONMENT.contains(&name) {
+            return false;
+        }
+        let Self::Allowlist(additional) = self else {
+            return true;
+        };
+        DEFAULT_CHILD_ENVIRONMENT_NAMES.contains(&name)
+            || DEFAULT_CHILD_ENVIRONMENT_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            || PROXY_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+            || additional
+                .iter()
+                .any(|entry| match entry.strip_suffix('*') {
+                    Some(prefix) => name.starts_with(prefix),
+                    None => name == entry,
+                })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MavenExecutionConfig {
     pub trusted_project_directories: Vec<PathBuf>,
@@ -240,6 +328,7 @@ pub struct MavenExecutionConfig {
     /// Whether `run_maven` forwards its arguments unchanged, without the restrictions.
     pub allow_arbitrary_execution: bool,
     pub java_environment: JavaEnvironment,
+    pub child_environment: ChildEnvironment,
 }
 
 #[derive(Debug, Clone)]
@@ -254,6 +343,7 @@ pub struct ProjectExecutionConfig {
     /// Whether `run_maven` forwards its arguments unchanged, without the restrictions.
     pub allow_arbitrary_execution: bool,
     pub java_environment: JavaEnvironment,
+    pub child_environment: ChildEnvironment,
 }
 
 impl ProjectExecutionConfig {
@@ -268,6 +358,7 @@ impl ProjectExecutionConfig {
             network_enabled: config.network_enabled,
             allow_arbitrary_execution: config.allow_arbitrary_execution,
             java_environment: config.java_environment.clone(),
+            child_environment: config.child_environment.clone(),
         }
     }
 }
@@ -345,10 +436,10 @@ impl Config {
     }
 }
 
-/// Variables that configure only this server's own limits, logging, cache and stats. They
-/// are removed from every Maven child, so they cannot change a Maven result and never take
-/// part in the persisted classpath identity, even when it digests every other variable.
-pub const SERVER_ONLY_ENVIRONMENT: [&str; 20] = [
+/// Variables that configure only this server's own limits, logging, cache, stats and child
+/// environment. No Maven or jenv child receives them, so they cannot change a Maven result and
+/// never take part in the persisted classpath identity.
+pub const SERVER_ONLY_ENVIRONMENT: [&str; 22] = [
     "MAX_RESULTS",
     "MAX_SOURCE_BYTES",
     "MAX_PROJECT_INDEXES",
@@ -365,6 +456,8 @@ pub const SERVER_ONLY_ENVIRONMENT: [&str; 20] = [
     "MAX_MCP_RESULT_CACHE_BYTES",
     "MAVEN_TIMEOUT_SECONDS",
     "MAVEN_ALLOW_ARBITRARY_EXECUTION",
+    "MAVEN_CHILD_ENVIRONMENT_ALLOWLIST",
+    "MAVEN_MCP_CHILD_ENVIRONMENT",
     "MAVEN_MCP_INDEX_CACHE",
     "MAVEN_MCP_CACHE_DIR",
     "MAVEN_MCP_RUNTIME_DIR",
@@ -422,7 +515,55 @@ fn maven_execution_from_env(use_jenv: bool) -> Result<MavenExecutionConfig> {
         network_enabled: boolean_env("MAVEN_EXECUTION_NETWORK")?,
         allow_arbitrary_execution: boolean_env("MAVEN_ALLOW_ARBITRARY_EXECUTION")?,
         java_environment: java_environment_from_env(use_jenv)?,
+        child_environment: parse_child_environment(
+            env::var_os("MAVEN_MCP_CHILD_ENVIRONMENT").as_deref(),
+            env::var_os("MAVEN_CHILD_ENVIRONMENT_ALLOWLIST").as_deref(),
+        )?,
     })
+}
+
+/// The mode of `MAVEN_MCP_CHILD_ENVIRONMENT` with the `MAVEN_CHILD_ENVIRONMENT_ALLOWLIST`
+/// entries. The allowlist is validated also when `inherit` makes it irrelevant.
+fn parse_child_environment(
+    mode: Option<&std::ffi::OsStr>,
+    allowlist: Option<&std::ffi::OsStr>,
+) -> Result<ChildEnvironment> {
+    let additional = allowlist
+        .map(parse_child_environment_allowlist)
+        .transpose()?
+        .unwrap_or_default();
+    let Some(mode) = mode else {
+        return Ok(ChildEnvironment::Allowlist(additional));
+    };
+    match mode.to_str() {
+        Some(mode) if mode.eq_ignore_ascii_case("allowlist") => {
+            Ok(ChildEnvironment::Allowlist(additional))
+        }
+        Some(mode) if mode.eq_ignore_ascii_case("inherit") => Ok(ChildEnvironment::Inherit),
+        _ => bail!("MAVEN_MCP_CHILD_ENVIRONMENT must be allowlist or inherit"),
+    }
+}
+
+/// Comma-separated variable names or `NAME*` prefixes. The error never quotes the value, which
+/// could be a secret pasted into the wrong variable.
+fn parse_child_environment_allowlist(value: &std::ffi::OsStr) -> Result<Vec<String>> {
+    let invalid = "MAVEN_CHILD_ENVIRONMENT_ALLOWLIST must be comma-separated variable names or NAME* prefixes of ASCII letters, digits and underscores";
+    let value = value.to_str().context(invalid)?;
+    value
+        .split(',')
+        .map(|entry| {
+            let entry = entry.trim();
+            let name = entry.strip_suffix('*').unwrap_or(entry);
+            let valid = name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            if !valid {
+                bail!(invalid);
+            }
+            Ok(entry.to_owned())
+        })
+        .collect()
 }
 
 fn java_environment_from_env(use_jenv: bool) -> Result<JavaEnvironment> {

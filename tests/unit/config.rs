@@ -128,3 +128,119 @@ fn positive_limits_accept_missing_and_valid_values_and_reject_zero_and_invalid_o
         }
     }
 }
+
+fn variables(names: &[&str]) -> Vec<(OsString, OsString)> {
+    names
+        .iter()
+        .map(|name| (OsString::from(name), OsString::from("value")))
+        .collect()
+}
+
+fn selected(environment: &ChildEnvironment, names: &[&str]) -> Vec<String> {
+    environment
+        .select(variables(names))
+        .into_iter()
+        .map(|(name, _)| name.into_string().unwrap())
+        .collect()
+}
+
+fn child_environment(mode: Option<&str>, allowlist: Option<&str>) -> Result<ChildEnvironment> {
+    parse_child_environment(
+        mode.map(std::ffi::OsStr::new),
+        allowlist.map(std::ffi::OsStr::new),
+    )
+}
+
+#[test]
+fn the_default_child_environment_keeps_only_what_maven_and_java_need() {
+    let passed = [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "TMPDIR",
+        "JAVA_HOME",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "MAVEN_OPTS",
+        "MAVEN_ARGS",
+        "MAVEN_USER_HOME",
+        "MAVEN_CONFIG",
+        "M2_HOME",
+        "MAVEN_HOME",
+        "JENV_ROOT",
+        "HTTP_PROXY",
+        "https_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "TERM",
+        "CI",
+    ];
+    let withheld = [
+        "SECRET_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "SSH_AUTH_SOCK",
+        "MAVEN_TRUSTED_PROJECT_DIRECTORIES",
+        "MAVEN_EXECUTABLE",
+        "MAVEN_EXECUTION_NETWORK",
+        "MVNW_PASSWORD",
+        "PATHEXT",
+        "path",
+    ];
+    let environment = child_environment(None, None).unwrap();
+
+    assert_eq!(environment, ChildEnvironment::default());
+    assert_eq!(
+        child_environment(Some("allowlist"), None).unwrap(),
+        environment
+    );
+    assert_eq!(selected(&environment, &passed), passed);
+    assert_eq!(selected(&environment, &withheld), Vec::<String>::new());
+}
+
+#[test]
+fn allowlist_entries_are_names_or_prefixes_and_inherit_passes_everything_else() {
+    let names = ["EXACT", "EXACT_NOT", "PRE_ONE", "PRE", "RUST_LOG"];
+    let extended = child_environment(None, Some("EXACT, PRE_*")).unwrap();
+    assert_eq!(selected(&extended, &names), ["EXACT", "PRE_ONE"]);
+
+    let inherited = child_environment(Some("INHERIT"), Some("EXACT")).unwrap();
+    assert_eq!(inherited, ChildEnvironment::Inherit);
+    assert_eq!(
+        selected(&inherited, &names),
+        ["EXACT", "EXACT_NOT", "PRE_ONE", "PRE"],
+        "server-only variables are never passed on"
+    );
+
+    // Not even an allowlist entry that matches them passes server-only variables.
+    let server_only = child_environment(None, Some("RUST_LOG,MAX_*")).unwrap();
+    assert!(selected(&server_only, &["RUST_LOG", "MAX_RESULTS"]).is_empty());
+}
+
+#[test]
+fn invalid_child_environment_settings_name_the_variable() {
+    for mode in ["", "all", "none", "inherit "] {
+        let error = child_environment(Some(mode), None).unwrap_err().to_string();
+        assert!(
+            error.contains("MAVEN_MCP_CHILD_ENVIRONMENT"),
+            "{mode:?}: {error}"
+        );
+    }
+    for allowlist in [
+        "", " ", "A,", "A,,B", "*", "A*B", "*_TOKEN", "A=B", "A B", "1A",
+    ] {
+        for mode in [None, Some("inherit")] {
+            let error = child_environment(mode, Some(allowlist))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("MAVEN_CHILD_ENVIRONMENT_ALLOWLIST"),
+                "{allowlist:?}: {error}"
+            );
+        }
+    }
+}

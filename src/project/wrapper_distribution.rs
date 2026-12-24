@@ -3,6 +3,7 @@
 //! started unless everything it needs is already there.
 
 use std::{
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::File,
     io::Read,
@@ -11,6 +12,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use zip::ZipArchive;
+
+use crate::config::ChildEnvironment;
 
 /// Upper bound of the wrapper script and properties that are read.
 const MAX_WRAPPER_FILE_BYTES: u64 = 1_048_576;
@@ -29,11 +32,22 @@ pub(super) struct WrapperEnvironment {
 }
 
 impl WrapperEnvironment {
-    pub(super) fn inherited() -> Self {
-        let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    /// What the wrapper sees: the environment of the Maven child, not of this server.
+    pub(super) fn of_child(environment: &ChildEnvironment) -> Self {
+        Self::of(environment.variables())
+    }
+
+    fn of(variables: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        let mut variables: BTreeMap<OsString, OsString> = variables.into_iter().collect();
+        let maven_user_home = variables.remove(OsStr::new("MAVEN_USER_HOME"));
+        let mut set = |name: &str| {
+            variables
+                .remove(OsStr::new(name))
+                .filter(|value| !value.is_empty())
+        };
         Self {
             home: set("HOME"),
-            maven_user_home: std::env::var_os("MAVEN_USER_HOME"),
+            maven_user_home,
             repository_url: set("MVNW_REPOURL").map(|url| url.to_string_lossy().into_owned()),
         }
     }

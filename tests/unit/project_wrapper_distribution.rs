@@ -312,3 +312,26 @@ fn properties_without_a_distribution_url_cannot_be_verified() {
 
     assert!(wrapper.error(None).contains("no distributionUrl"));
 }
+
+#[test]
+fn the_wrapper_environment_is_that_of_the_maven_child() {
+    let variables = || {
+        [
+            ("HOME", "/home/u"),
+            ("MVNW_REPOURL", "https://mirror.example"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+    };
+    let of =
+        |environment: ChildEnvironment| WrapperEnvironment::of(environment.select(variables()));
+
+    // A wrapper that does not receive the mirror downloads from its own URL.
+    let reduced = of(ChildEnvironment::default());
+    assert_eq!(reduced.home, Some("/home/u".into()));
+    assert_eq!(reduced.repository_url, None);
+    let extended = of(ChildEnvironment::Allowlist(vec!["MVNW_*".to_owned()]));
+    assert_eq!(
+        extended.repository_url.as_deref(),
+        Some("https://mirror.example")
+    );
+}

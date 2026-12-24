@@ -121,6 +121,19 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- **Breaking:** Maven and jenv child processes no longer inherit the whole server
+  environment, so credentials in variables outside the allowlist are no longer
+  passed to plugins and tests by default. The children receive only `HOME`,
+  `USER`, `LOGNAME`, `PATH`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `JAVA_HOME`,
+  `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `MAVEN_OPTS`, `MAVEN_ARGS`,
+  `MAVEN_USER_HOME`, `MAVEN_CONFIG`, `M2_HOME`, `MAVEN_HOME`, `JENV_ROOT`, the
+  proxy variables, `TERM` and `CI`. Add others, such as the `${env.NAME}`
+  variables of `settings.xml` or `MVNW_REPOURL`, with the new
+  `MAVEN_CHILD_ENVIRONMENT_ALLOWLIST` (comma-separated names or `NAME*`
+  prefixes), or set `MAVEN_MCP_CHILD_ENVIRONMENT=inherit` to restore the earlier
+  behavior. Invalid values of either variable stop the server at startup. The
+  persisted classpath identity now covers only variables that the Maven child
+  receives. See "Maven child environment" in `README.md`.
 - **Breaking:** `run_maven` no longer passes every argument unchanged. The new
   `MAVEN_ALLOW_ARBITRARY_EXECUTION` setting is `false` by default: the server
   adds `--offline` (unless `MAVEN_EXECUTION_NETWORK=true`) and

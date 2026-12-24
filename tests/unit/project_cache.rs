@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::config::{JavaEnvironment, MavenExecutionConfig};
+use crate::config::{ChildEnvironment, JavaEnvironment, MavenExecutionConfig};
 
 fn limits(max_indexes: usize, max_runners: usize, max_bytes: u64) -> CacheLimits {
     CacheLimits {
@@ -31,6 +31,7 @@ fn execution_config() -> MavenExecutionConfig {
         network_enabled: false,
         allow_arbitrary_execution: false,
         java_environment: JavaEnvironment::Inherit,
+        child_environment: ChildEnvironment::default(),
     }
 }
 

@@ -1058,7 +1058,10 @@ impl MavenMcpServer {
                     let classpath = cache
                         .load_classpath(&context)
                         .and_then(|payload| decode_payload::<ClasspathManifest>(&payload).ok())
-                        .and_then(|manifest| manifest.reusable_classpath(&context, &fingerprint))
+                        .and_then(|manifest| {
+                            let environment = &config.execution.child_environment;
+                            manifest.reusable_classpath(&context, &fingerprint, environment)
+                        })
                         .map(|(paths, inputs)| {
                             let repository_root = repository_root_for(&paths, &root, &config);
                             (paths, inputs, repository_root)
@@ -1393,11 +1396,12 @@ impl MavenMcpServer {
         let Some(cache) = self.index_cache.clone() else {
             return;
         };
+        let config = self.config.clone();
         let written = self
             .blocking(move || {
                 let manifest = build
                     .inputs
-                    .filter(ResolutionInputs::is_current)
+                    .filter(|inputs| inputs.is_current(&config.execution.child_environment))
                     .and_then(|inputs| {
                         ClasspathManifest::settled(
                             &build.context,

@@ -193,6 +193,10 @@ Java-selection flag are:
 - `MAVEN_ALLOW_ARBITRARY_EXECUTION`, default `false`; `true`, `false`, `1` or `0`.
   When `true`, `run_maven` passes its arguments unchanged: nothing is rejected
   and neither `--offline` nor `-Dmaven.repo.local` is added.
+- `MAVEN_CHILD_ENVIRONMENT_ALLOWLIST`, optional comma-separated variable names
+  or `NAME*` prefixes that Maven and jenv children receive in addition to the
+  default ones (see "Native Runtime Security").
+- `MAVEN_MCP_CHILD_ENVIRONMENT`, default `allowlist`; `allowlist` or `inherit`.
 - `MAX_MCP_RESPONSE_BYTES`, default: `12288`; must be a positive integer large
   enough for a `deferred_result` marker and a one-character page (startup check).
 - `MAX_MCP_RESULT_CACHE_BYTES`, default: `67108864`; must be a positive integer.
@@ -225,8 +229,8 @@ requests select trusted Maven projects through `project_path`.
 When `--jenv` is enabled, resolve Java before every Maven child from that
 request's canonical project root. Ignore inherited `JENV_VERSION` and `JENV_DIR`,
 validate the absolute selected home and executable `bin/java`, and modify
-`JAVA_HOME`/`PATH` only on the Maven child. When disabled, preserve inherited
-Java environment behavior.
+`JAVA_HOME`/`PATH` only on the Maven child. When disabled, the Maven child gets
+the server's `JAVA_HOME` and `PATH`.
 
 `maven-mcp --version` prints the package version and embedded commit. Install
 verified, versioned copies with `scripts/local-install.sh` (`task install:*`);
@@ -383,6 +387,17 @@ scripts/run-inspector.sh --cli --method tools/list
   stay a closed allowlist (`compile`, `test-compile`, `test`, `verify`).
 - Native Maven execution is not a sandbox; plugins and tests run with the local
   user's permissions.
+- Maven and jenv children start with a cleared environment plus
+  `ChildEnvironment::variables()` (`src/config.rs`): `HOME`, `USER`, `LOGNAME`,
+  `PATH`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `JAVA_HOME`, `JAVA_TOOL_OPTIONS`,
+  `JDK_JAVA_OPTIONS`, `MAVEN_OPTS`, `MAVEN_ARGS`, `MAVEN_USER_HOME`,
+  `MAVEN_CONFIG`, `M2_HOME`, `MAVEN_HOME`, `JENV_ROOT`, `*_PROXY`, `*_proxy`,
+  `NO_PROXY`, `no_proxy`, `TERM`, `CI` and the
+  `MAVEN_CHILD_ENVIRONMENT_ALLOWLIST` entries.
+  `MAVEN_MCP_CHILD_ENVIRONMENT=inherit` is the operator's escape hatch. The
+  server-only settings are never passed on. A new child process, and code that
+  predicts what a child sees (the wrapper offline check, the classpath identity),
+  must use the same function. Widening the default list is a security decision.
 - `run_maven` accepts an exact ordered `arguments` array and passes each string
   directly to the shared runner without shell parsing; only NUL bytes are invalid
   OS arguments. Empty arrays and empty strings are valid. Its response is

@@ -543,6 +543,7 @@ fn wrapper_project(script: &str) -> (TempDir, ProjectExecutionConfig) {
         network_enabled: false,
         allow_arbitrary_execution: false,
         java_environment: JavaEnvironment::Inherit,
+        child_environment: ChildEnvironment::default(),
     };
     (root, config)
 }
@@ -587,6 +588,7 @@ fn selects_an_absolute_system_maven_without_a_wrapper() {
         network_enabled: false,
         allow_arbitrary_execution: false,
         java_environment: JavaEnvironment::Inherit,
+        child_environment: ChildEnvironment::default(),
     };
 
     let runner = MavenRunner::discover(&config).unwrap();
@@ -613,6 +615,7 @@ fn rejects_module_paths_outside_the_configured_root() {
         network_enabled: false,
         allow_arbitrary_execution: false,
         java_environment: JavaEnvironment::Inherit,
+        child_environment: ChildEnvironment::default(),
     };
 
     assert!(MavenRunner::discover(&config).is_err());
@@ -700,6 +703,54 @@ async fn applies_jenv_selected_java_only_to_the_maven_child() {
         .await;
 
     assert_eq!(result.status, MavenRunStatus::Success, "{result:#?}");
+}
+
+/// Cargo sets `CARGO_MANIFEST_DIR` for the test process: a variable no child needs.
+/// The fake jenv and wrapper record variable names only, never the host's values.
+#[tokio::test]
+async fn jenv_and_maven_children_receive_the_reduced_environment() {
+    let jenv_root = TempDir::new().unwrap();
+    let java_home = jenv_root.path().join("jdks/selected");
+    write_executable(&java_home.join("bin/java"), "#!/bin/sh\nexit 0\n");
+    write_executable(
+        &jenv_root.path().join("bin/jenv"),
+        &format!(
+            "#!/bin/sh\nawk 'BEGIN {{ for (name in ENVIRON) print name }}' > \"$JENV_ROOT/child-environment\"\nprintf '%s\\n' '{}'\n",
+            java_home.display()
+        ),
+    );
+    let (project, mut config) = wrapper_project(
+        "#!/bin/sh\nawk 'BEGIN { for (name in ENVIRON) print name }' > child-environment\n",
+    );
+    config.java_environment = JavaEnvironment::Jenv {
+        root: jenv_root.path().to_owned(),
+    };
+
+    for (child_environment, inherited) in [
+        (ChildEnvironment::default(), false),
+        (ChildEnvironment::Inherit, true),
+    ] {
+        config.child_environment = child_environment;
+        let result = MavenRunner::discover(&config)
+            .unwrap()
+            .run(&MavenInvocation {
+                phase: LifecyclePhase::Compile,
+                module: None,
+                also_make: false,
+            })
+            .await;
+        assert_eq!(result.status, MavenRunStatus::Success, "{result:#?}");
+
+        for dump in [
+            jenv_root.path().join("child-environment"),
+            project.path().join("child-environment"),
+        ] {
+            let dump = fs::read_to_string(dump).unwrap();
+            let has = |name: &str| dump.lines().any(|line| line == name);
+            assert!(has("PATH"), "PATH is missing");
+            assert_eq!(has("CARGO_MANIFEST_DIR"), inherited);
+        }
+    }
 }
 
 #[tokio::test]
@@ -2420,6 +2471,7 @@ fn rediscovery_rereads_the_reactor_and_keeps_the_last_focused_test_state() {
                 network_enabled: config.network_enabled,
                 allow_arbitrary_execution: config.allow_arbitrary_execution,
                 java_environment: config.java_environment.clone(),
+                child_environment: config.child_environment.clone(),
             },
             Arc::new(Semaphore::new(1)),
         )
