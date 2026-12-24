@@ -151,9 +151,11 @@ continue at step 3 with `<root>/stable/maven-mcp` as the binary path.
 - **Trust boundary.** Only the host grants trust, through
   `MAVEN_TRUSTED_PROJECT_DIRECTORIES`. A canonical project root must be inside
   one of these trusted directory trees; both sides are canonicalized first, so
-  a symlink cannot escape a tree. Neither the requested path nor the client's
-  working directory grants trust. Without the variable, every project tool is
-  refused (see [Opt-in Project Execution](#opt-in-project-execution)).
+  a symlink cannot escape a tree. Trust is decided before anything else about
+  the path is reported, and it is checked again immediately before Maven starts.
+  Neither the requested path nor the client's working directory grants trust.
+  Without the variable, every project tool is refused (see
+  [Opt-in Project Execution](#opt-in-project-execution)).
 - **Lazy project index.** The first index-dependent request of a project builds
   its index from that project's Maven classpath only; artifacts elsewhere in the
   local Maven repository are never searched. Later requests reuse the index
@@ -1544,6 +1546,20 @@ depth, and may itself be a Maven project root. Without this variable, all
 Maven-backed project operations are unavailable. The client-supplied
 `project_path` validates the selected project; it never grants trust itself.
 
+Pass the real path of the project (`realpath` prints it). The server resolves
+`..` segments and symlinks only along paths that lead into a trusted directory
+tree or lie inside one, so a path through a symlink or a directory elsewhere is
+rejected, even when it would end inside a tree. This also applies when a
+configured directory is itself a symlink: pass the path below its target. Every
+rejected path gets the same error, whether it exists or not.
+
+The server checks the project root again after a request has waited for another
+Maven run and for the jenv Java selection. When the directory was meanwhile
+replaced, for example by a symlink, Maven is not started and the result has
+`runner_error` with the same message. A Maven Wrapper is started by its
+canonical path, so a symlinked `mvnw` sees its target as `$0`. These checks do
+not protect against a process that keeps changing the tree while Maven starts.
+
 For example, on Unix:
 
 ```bash
@@ -2341,11 +2357,13 @@ and reported as `Maven failed with outcome Timeout`. Later calls and new session
 are fast, because they reuse the in-memory index and the
 [persistent index cache](#persistent-index-cache).
 
-**Trusted directory tree and project root.** Every message names the rule that failed:
+**Trusted directory tree and project root.** A path that does not resolve inside a
+trusted directory tree gets one message, whether it exists or not; the other
+messages name the rule that failed:
 
 | Message | Fix |
 | --- | --- |
-| `project_path is not inside a directory configured by MAVEN_TRUSTED_PROJECT_DIRECTORIES` | Set `MAVEN_TRUSTED_PROJECT_DIRECTORIES` in the host configuration (it is not read from your shell or from the host's working directory) to a directory that contains the project. Symlinks are resolved before the check: the real project directory must be inside the trusted directory tree, so a link inside the tree that points to a project outside it is rejected. |
+| `project_path is not a trusted project: it must be an existing directory inside a directory configured by MAVEN_TRUSTED_PROJECT_DIRECTORIES` | Check that the directory exists and set `MAVEN_TRUSTED_PROJECT_DIRECTORIES` in the host configuration (it is not read from your shell or from the host's working directory) to a directory that contains it. Pass the real path, as `realpath` prints it: a link inside the tree that points outside it is rejected, and so is a path that reaches the tree through a link elsewhere. |
 | `project_path must be an absolute path` | Pass the full path, for example `/home/<user>/work/trusted-projects/my-service`. |
 | `project_path must contain a pom.xml` | Pass the directory of the root `pom.xml`; in a multi-module build, that is the reactor root. |
 | `MAVEN_EXECUTABLE must be an absolute executable path when no Maven Wrapper is available` | Add the Maven Wrapper to the project (executable `mvnw` and `.mvn/wrapper/maven-wrapper.properties`), or set `MAVEN_EXECUTABLE` to the absolute path of `mvn`. |

@@ -2413,6 +2413,87 @@ async fn project_tools_reject_projects_outside_the_trusted_tree() -> Result<()> 
 }
 
 #[tokio::test]
+async fn untrusted_project_paths_share_one_error_whatever_they_name() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let base = server
+        .trusted_project_directory()
+        .expect("a trusted directory")
+        .canonicalize()?;
+    let trusted = base.join("nested");
+    // A sibling whose name extends the trusted directory's name is not inside it.
+    let sibling = base.join("nested-evil");
+    std::fs::create_dir_all(sibling.join("project"))?;
+    std::fs::create_dir(sibling.join("empty"))?;
+    std::fs::write(sibling.join("project/pom.xml"), "<project/>")?;
+    std::fs::write(sibling.join("file"), "")?;
+    std::os::unix::fs::symlink(sibling.join("project"), trusted.join("outward"))?;
+    std::os::unix::fs::symlink(sibling.join("missing"), trusted.join("dangling"))?;
+    std::fs::create_dir(trusted.join("empty"))?;
+
+    let trusted_value = trusted.display().to_string();
+    let (client, _) = server
+        .connect_with_limits(&[("MAVEN_TRUSTED_PROJECT_DIRECTORIES", &trusted_value)])
+        .await?;
+    let inspect = |path: PathBuf| json!({ "project_path": path.display().to_string() });
+
+    for accepted in [
+        "projects/fixture-project",
+        "empty/../projects/./fixture-project",
+    ] {
+        let project = call(
+            &client,
+            "inspect_maven_project",
+            inspect(trusted.join(accepted)),
+        )
+        .await?;
+        assert_eq!(project["artifact_id"], "fixture-project", "{accepted}");
+    }
+    let no_pom = call_error(
+        &client,
+        "inspect_maven_project",
+        inspect(trusted.join("empty")),
+    )
+    .await;
+    assert!(no_pom.contains("must contain a pom.xml"), "{no_pom}");
+
+    let expected = call_error(
+        &client,
+        "inspect_maven_project",
+        inspect(sibling.join("project")),
+    )
+    .await;
+    assert!(
+        expected.contains("not a trusted project")
+            && expected.contains("MAVEN_TRUSTED_PROJECT_DIRECTORIES"),
+        "{expected}"
+    );
+    for rejected in [
+        "nested-evil/empty",
+        "nested-evil/file",
+        "nested-evil/missing",
+        "nested/../nested-evil/project",
+        "nested/../nested-evil/missing",
+        "nested/outward",
+        "nested/outward/missing",
+        "nested/dangling",
+        // Leaving the tree and returning must not tell whether the visited entry exists.
+        "nested-evil/empty/../../nested/projects/fixture-project",
+        "nested-evil/missing/../../nested/projects/fixture-project",
+    ] {
+        let error = call_error(
+            &client,
+            "inspect_maven_project",
+            inspect(base.join(rejected)),
+        )
+        .await;
+        assert_eq!(error, expected, "{rejected}");
+    }
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn lifecycle_compile_reports_success() -> Result<()> {
     let (_server, client, project_path) = project_client().await?;
 

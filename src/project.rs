@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
     os::unix::{fs::PermissionsExt, process::CommandExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{
         Arc,
@@ -55,23 +55,46 @@ const MAX_TEST_MESSAGE_CHARS: usize = 2_000;
 const MAX_STACK_TRACE_LINES: usize = 64;
 const MAX_STACK_TRACE_CHARS: usize = 8_000;
 
-/// Created and dropped while the global Maven permit is held.
-struct EffectivePomOutput(PathBuf);
+/// Created and dropped while the global Maven permit is held. The output is only written, read
+/// or deleted while it is still inside the project: a directory may be replaced meanwhile.
+struct EffectivePomOutput<'a> {
+    runner: &'a MavenRunner,
+    path: PathBuf,
+}
 
-impl EffectivePomOutput {
-    fn prepare(path: PathBuf) -> Result<Self> {
+impl<'a> EffectivePomOutput<'a> {
+    /// `directory` is the canonical directory that `effective_pom_directory` just returned.
+    fn prepare(runner: &'a MavenRunner, directory: &Path) -> Result<Self> {
+        let path = directory.join("effective-pom.xml");
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("cannot clear previous effective POM output"),
         }
-        Ok(Self(path))
+        Ok(Self { runner, path })
+    }
+
+    /// Fails unless the project root is unchanged, the output directory still resolves to
+    /// itself inside it and the output is not a symlink.
+    fn require_contained(&self) -> Result<()> {
+        self.runner.require_unchanged_root()?;
+        let unmoved = self.path.parent().is_some_and(|directory| {
+            directory
+                .canonicalize()
+                .is_ok_and(|current| current == directory)
+        });
+        if !unmoved || self.path.is_symlink() {
+            bail!("effective POM output escaped project root");
+        }
+        Ok(())
     }
 }
 
-impl Drop for EffectivePomOutput {
+impl Drop for EffectivePomOutput<'_> {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if self.require_contained().is_ok() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -1024,6 +1047,11 @@ impl MavenRunner {
         })
     }
 
+    /// The canonical project root that the runner was discovered for.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn project(&self) -> &MavenProject {
         &self.project
     }
@@ -1203,7 +1231,14 @@ impl MavenRunner {
             }
         };
         let executed = self
-            .execute_permitted(operation, arguments, Instant::now(), wait, observe_stdout)
+            .execute_permitted(
+                operation,
+                arguments,
+                Instant::now(),
+                wait,
+                None,
+                observe_stdout,
+            )
             .await;
         let mut build = MavenBuildResult::from_run(executed.result);
         let runner = self.clone();
@@ -1383,30 +1418,6 @@ impl MavenRunner {
 
     pub async fn effective_pom(&self, module: Option<&str>) -> EffectivePomResult {
         let started = Instant::now();
-        let output_directory = self.root.join("target/maven-mcp");
-        if let Err(error) = std::fs::create_dir_all(&output_directory) {
-            return EffectivePomResult {
-                status: DiagnosticStatus::Invalid,
-                projects: Vec::new(),
-                error: Some("cannot prepare effective POM output directory".to_owned()),
-                build: MavenBuildResult::from_run(self.runner_error(started, error.to_string())),
-            };
-        }
-        let output_directory = match output_directory.canonicalize() {
-            Ok(path) if path.starts_with(&self.root) => path,
-            _ => {
-                return EffectivePomResult {
-                    status: DiagnosticStatus::Invalid,
-                    projects: Vec::new(),
-                    error: Some("effective POM output escaped project root".to_owned()),
-                    build: MavenBuildResult::from_run(self.runner_error(
-                        started,
-                        "effective POM output escaped project root".to_owned(),
-                    )),
-                };
-            }
-        };
-        let output = output_directory.join("effective-pom.xml");
         let (_permit, wait) = match self.acquire_permit(MavenOperation::EffectivePom).await {
             Ok(acquired) => acquired,
             Err(error) => {
@@ -1433,7 +1444,21 @@ impl MavenRunner {
                 };
             }
         };
-        let output = match EffectivePomOutput::prepare(output) {
+        // The project is only written after the permit wait, which it may have changed in.
+        let output_directory = match self.effective_pom_directory() {
+            Ok(directory) => directory,
+            Err(error) => {
+                return EffectivePomResult {
+                    status: DiagnosticStatus::Invalid,
+                    projects: Vec::new(),
+                    error: Some(self.redacted(&error.to_string())),
+                    build: MavenBuildResult::from_run(
+                        self.runner_error(started, error.to_string()),
+                    ),
+                };
+            }
+        };
+        let output = match EffectivePomOutput::prepare(self, &output_directory) {
             Ok(output) => output,
             Err(error) => {
                 return EffectivePomResult {
@@ -1447,19 +1472,33 @@ impl MavenRunner {
             }
         };
         arguments.push(OsString::from("help:effective-pom"));
-        arguments.push(OsString::from(format!("-Doutput={}", output.0.display())));
+        arguments.push(OsString::from(format!(
+            "-Doutput={}",
+            output.path.display()
+        )));
         let build = MavenBuildResult::from_run(
             self.execute_permitted(
                 MavenOperation::EffectivePom,
                 arguments,
                 Instant::now(),
                 wait,
+                Some(&output),
                 &mut |_| {},
             )
             .await
             .result,
         );
-        if !output.0.exists() {
+        // A run that ended in `runner_error` has no output of its own to read.
+        let ran = !matches!(build.run.status, MavenRunStatus::RunnerError);
+        if ran && let Err(error) = output.require_contained() {
+            return EffectivePomResult {
+                status: DiagnosticStatus::Invalid,
+                projects: Vec::new(),
+                error: Some(self.redacted(&error.to_string())),
+                build,
+            };
+        }
+        if !ran || !output.path.exists() {
             return EffectivePomResult {
                 status: DiagnosticStatus::Missing,
                 projects: Vec::new(),
@@ -1467,7 +1506,7 @@ impl MavenRunner {
                 build,
             };
         }
-        match parse_effective_pom(&output.0) {
+        match parse_effective_pom(&output.path) {
             Ok(projects) => EffectivePomResult {
                 status: DiagnosticStatus::Available,
                 projects,
@@ -1481,6 +1520,28 @@ impl MavenRunner {
                 build,
             },
         }
+    }
+
+    /// Creates `target/maven-mcp` one level at a time, so that nothing is created through a
+    /// symlink that leads outside the project.
+    fn effective_pom_directory(&self) -> Result<PathBuf> {
+        self.require_unchanged_root()?;
+        let mut directory = self.root.clone();
+        for name in ["target", "maven-mcp"] {
+            directory.push(name);
+            if let Err(error) = std::fs::create_dir(&directory)
+                && error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(error).context("cannot prepare effective POM output directory");
+            }
+            directory = directory
+                .canonicalize()
+                .context("cannot prepare effective POM output directory")?;
+            if !directory.starts_with(&self.root) {
+                bail!("effective POM output escaped project root");
+            }
+        }
+        Ok(directory)
     }
 
     pub async fn dependency_tree(
@@ -1789,7 +1850,7 @@ impl MavenRunner {
                 };
             }
         };
-        self.execute_permitted(operation, arguments, started, wait, &mut |_| {})
+        self.execute_permitted(operation, arguments, started, wait, None, &mut |_| {})
             .await
     }
 
@@ -1815,10 +1876,14 @@ impl MavenRunner {
         arguments: Vec<OsString>,
         started: Instant,
         wait: Duration,
+        output: Option<&EffectivePomOutput<'_>>,
         observe_stdout: &mut (dyn FnMut(&[u8]) + Send),
     ) -> ExecutedMaven {
         let trace = MavenRunTrace::start(operation, wait, self.timeout);
-        match self.run_child(arguments, started, observe_stdout).await {
+        match self
+            .run_child(arguments, started, output, observe_stdout)
+            .await
+        {
             Ok(executed) => {
                 trace.finish(&executed.result, None);
                 executed
@@ -1840,13 +1905,19 @@ impl MavenRunner {
         &self,
         arguments: Vec<OsString>,
         started: Instant,
+        output: Option<&EffectivePomOutput<'_>>,
         observe_stdout: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<ExecutedMaven, (RunFailure, String)> {
-        let executable = self
-            .validated_executable()
-            .map_err(|error| (RunFailure::Executable, error.to_string()))?;
+        // The caller may have waited for the permit, and jenv runs in the project too.
+        self.require_unchanged_root()
+            .map_err(|error| (RunFailure::ProjectRoot, error.to_string()))?;
+        let java_home = self
+            .selected_java_home()
+            .await
+            .map_err(|error| (RunFailure::JavaSelection, error.to_string()))?;
+        let executable = self.validated_spawn(output)?;
 
-        let mut command = Command::new(executable);
+        let mut command = Command::new(&executable);
         command
             .args(arguments)
             .current_dir(&self.root)
@@ -1855,13 +1926,21 @@ impl MavenRunner {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         set_child_environment(&mut command, &self.child_environment);
-        self.configure_java_environment(&mut command)
-            .await
-            .map_err(|error| (RunFailure::JavaSelection, error.to_string()))?;
+        if let Some(java_home) = java_home {
+            set_java_home(&mut command, java_home)
+                .map_err(|error| (RunFailure::JavaSelection, error.to_string()))?;
+        }
         command.as_std_mut().process_group(0);
-        let mut child = spawn_maven(&mut command)
-            .await
-            .map_err(|error| (RunFailure::Spawn, format!("cannot start Maven: {error}")))?;
+        let mut child = spawn_maven(&mut command, || {
+            if self.validated_spawn(output)? != executable {
+                return Err((
+                    RunFailure::Executable,
+                    "selected Maven executable changed before it could start".to_owned(),
+                ));
+            }
+            Ok(())
+        })
+        .await?;
         let process_id = child.id();
         let mut process_group = ProcessGroupGuard::new(process_id);
         let stdout = child.stdout.take();
@@ -2063,7 +2142,30 @@ impl MavenRunner {
         format!("available module selectors: {listed}{more}")
     }
 
-    fn validated_executable(&self) -> Result<&Path> {
+    /// Fails unless the project root is still the canonical project root that passed the
+    /// trust check: a directory replaced by a symlink since then resolves elsewhere.
+    fn require_unchanged_root(&self) -> Result<()> {
+        match canonical_project_root(&self.root) {
+            Ok(root) if root == self.root => Ok(()),
+            _ => bail!(UNTRUSTED_PROJECT),
+        }
+    }
+
+    /// Checks everything in the project that a Maven start depends on: the root, the effective
+    /// POM output that the child writes and the executable, whose canonical path is returned.
+    fn validated_spawn(
+        &self,
+        output: Option<&EffectivePomOutput<'_>>,
+    ) -> Result<PathBuf, (RunFailure, String)> {
+        self.require_unchanged_root()
+            .and_then(|()| output.map_or(Ok(()), EffectivePomOutput::require_contained))
+            .map_err(|error| (RunFailure::ProjectRoot, error.to_string()))?;
+        self.validated_executable()
+            .map_err(|error| (RunFailure::Executable, error.to_string()))
+    }
+
+    /// The canonical path of the selected executable, which is the path to start.
+    fn validated_executable(&self) -> Result<PathBuf> {
         let executable = self.executable.path().canonicalize()?;
         if matches!(self.executable, MavenExecutable::Wrapper(_)) {
             if !executable.starts_with(&self.root) {
@@ -2079,22 +2181,17 @@ impl MavenRunner {
         if !is_executable(&executable)? {
             bail!("selected Maven executable is not executable");
         }
-        Ok(self.executable.path())
+        Ok(executable)
     }
 
-    async fn configure_java_environment(&self, command: &mut Command) -> Result<()> {
+    /// The Java home that jenv selects for the project, or `None` without `--jenv`.
+    async fn selected_java_home(&self) -> Result<Option<PathBuf>> {
         let JavaEnvironment::Jenv { root } = &self.java_environment else {
-            return Ok(());
+            return Ok(None);
         };
-        let java_home = resolve_jenv_java_home(root, &self.root, &self.child_environment).await?;
-        let java_bin = java_home.join("bin");
-        let inherited_path = std::env::var_os("PATH").unwrap_or_default();
-        let path = std::env::join_paths(
-            std::iter::once(java_bin).chain(std::env::split_paths(&inherited_path)),
-        )
-        .context("cannot construct PATH for jenv-selected Java")?;
-        command.env("JAVA_HOME", java_home).env("PATH", path);
-        Ok(())
+        resolve_jenv_java_home(root, &self.root, &self.child_environment)
+            .await
+            .map(Some)
     }
 
     fn redact(&self, bytes: &[u8]) -> (String, usize) {
@@ -2148,6 +2245,18 @@ impl MavenRunner {
             stream_tails: StreamTails::default(),
         }
     }
+}
+
+/// Makes `java_home` the Java of the child that `command` starts.
+fn set_java_home(command: &mut Command, java_home: PathBuf) -> Result<()> {
+    let java_bin = java_home.join("bin");
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(java_bin).chain(std::env::split_paths(&inherited_path)),
+    )
+    .context("cannot construct PATH for jenv-selected Java")?;
+    command.env("JAVA_HOME", java_home).env("PATH", path);
+    Ok(())
 }
 
 /// Replaces the inherited environment of `command` with the variables a child receives.
@@ -2424,6 +2533,62 @@ fn focused_test_result_bytes(result: &FocusedTestResult) -> u64 {
     total as u64
 }
 
+/// The one error of every `project_path` that does not resolve inside a trusted directory
+/// tree. It is the same whether the path exists or not, so it reveals nothing about the host.
+pub const UNTRUSTED_PROJECT: &str = "project_path is not a trusted project: it must be an existing directory inside a directory configured by MAVEN_TRUSTED_PROJECT_DIRECTORIES";
+
+/// Resolves the absolute `path` like `canonicalize`, but returns `None` unless the result is
+/// inside a `trusted` directory, and never looks up an entry that is neither inside one nor on
+/// the way to one. Otherwise `<outside>/name/../..` would tell whether `name` exists.
+pub fn resolve_trusted_path(path: &Path, trusted: &[PathBuf]) -> Option<PathBuf> {
+    let reachable = |candidate: &Path| {
+        trusted
+            .iter()
+            .any(|directory| candidate.starts_with(directory) || directory.starts_with(candidate))
+    };
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        if component == Component::ParentDir {
+            if !resolved.is_dir() {
+                return None;
+            }
+            resolved.pop();
+            continue;
+        }
+        resolved.push(component);
+        if !reachable(&resolved) {
+            return None;
+        }
+        resolved = resolved.canonicalize().ok()?;
+        if !reachable(&resolved) {
+            return None;
+        }
+    }
+    trusted
+        .iter()
+        .any(|directory| resolved.starts_with(directory))
+        .then_some(resolved)
+}
+
+/// The project checks of `canonical_project_root` for a `root` that passed the trust check.
+/// The root is never replaced by what it resolves to now: unless it still resolves to itself,
+/// it is refused with `UNTRUSTED_PROJECT` and nothing is reported about where it leads.
+pub fn recheck_project_root(root: PathBuf) -> Result<PathBuf> {
+    let is_directory = root.is_dir();
+    let has_pom = root.join("pom.xml").is_file();
+    // Resolved after the probes, so their answers are only reported for a root still in place.
+    if !root.canonicalize().is_ok_and(|current| current == root) {
+        bail!(UNTRUSTED_PROJECT);
+    }
+    if !is_directory {
+        bail!("project_path must be a directory");
+    }
+    if !has_pom {
+        bail!("project_path must contain a pom.xml");
+    }
+    Ok(root)
+}
+
 pub fn canonical_project_root(project_path: &Path) -> Result<PathBuf> {
     if !project_path.is_absolute() {
         bail!("project_path must be an absolute path");
@@ -2575,7 +2740,7 @@ fn normalize_module_selector(parent: &str, module: &str) -> Result<String> {
     if path.is_absolute()
         || path
             .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
+            .any(|component| matches!(component, Component::ParentDir))
     {
         bail!("module selector must remain inside project_path");
     }
@@ -2733,10 +2898,15 @@ where
     Ok(output)
 }
 
-async fn spawn_maven(command: &mut Command) -> std::io::Result<Child> {
+/// `validate` runs immediately before every attempt, so also after each wait for a retry.
+async fn spawn_maven(
+    command: &mut Command,
+    mut validate: impl FnMut() -> Result<(), (RunFailure, String)>,
+) -> Result<Child, (RunFailure, String)> {
     const MAX_ATTEMPTS: usize = 3;
 
     for attempt in 1..=MAX_ATTEMPTS {
+        validate()?;
         match command.spawn() {
             Ok(child) => return Ok(child),
             Err(error)
@@ -2744,7 +2914,9 @@ async fn spawn_maven(command: &mut Command) -> std::io::Result<Child> {
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err((RunFailure::Spawn, format!("cannot start Maven: {error}")));
+            }
         }
     }
     unreachable!("spawn retry loop must return")

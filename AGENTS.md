@@ -379,6 +379,15 @@ scripts/run-inspector.sh --cli --method tools/list
 - The canonical project root must be equal to or nested below a configured
   trusted directory; use component-aware path containment after canonicalizing
   both sides, so symlinks cannot escape the directory tree.
+- Decide trust before reporting anything about a path: resolve a request path
+  only with `resolve_trusted_path`, which looks up nothing that is neither
+  inside a trusted directory nor on the way to one, and answer every other path
+  with `UNTRUSTED_PROJECT`. Do not canonicalize a request path before that.
+- After every wait (the permit, jenv, a spawn retry), and immediately before a
+  Maven start or a write into the project, require the canonical project root to
+  be unchanged. The same holds for the effective POM output, which is also
+  checked before it is read or deleted. Start children with the canonical working
+  directory and executable paths.
 - One Maven process may run at a time across the whole STDIO server, including
   interleaved trusted project contexts.
 - The structured test tools read only the Surefire and Failsafe reports that

@@ -48,6 +48,9 @@ impl MavenOperation {
 pub(super) enum RunFailure {
     /// The global execution permit could not be acquired.
     Permit,
+    /// The project root, or the output directory that the run writes in it, no longer
+    /// resolves to the directory that passed the check.
+    ProjectRoot,
     /// The selected executable or wrapper failed validation.
     Executable,
     /// The jenv Java selection failed.
@@ -64,6 +67,7 @@ impl RunFailure {
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Permit => "permit",
+            Self::ProjectRoot => "project_root",
             Self::Executable => "executable",
             Self::JavaSelection => "java_selection",
             Self::Spawn => "spawn",
