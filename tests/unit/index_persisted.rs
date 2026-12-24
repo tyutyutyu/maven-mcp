@@ -409,3 +409,22 @@ fn a_reused_record_keeps_its_skipped_class_count() {
     assert_eq!(fresh.index.stats().skipped_classes, 1);
     assert_eq!(reused.index.stats().skipped_classes, 1);
 }
+
+#[test]
+fn a_reused_record_keeps_its_skipped_oversized_class_count() {
+    let project = Project::new();
+    write_jar(
+        &project.classpath[1],
+        &[("org/libs/Util.class", &[0u8; 2048])],
+    );
+    settle(&project.root);
+    let records = MemoryRecords::default();
+
+    let fresh = project.build(Some(&records), 1024);
+    records.store(&fresh);
+    let reused = project.build(Some(&records), 1024);
+
+    assert!(reused.records.reused.contains(&project.classpath[1]));
+    assert_eq!(fresh.index.stats().skipped_oversized_classes, 1);
+    assert_eq!(reused.index.stats().skipped_oversized_classes, 1);
+}

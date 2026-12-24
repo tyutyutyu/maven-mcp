@@ -10,7 +10,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use cafebabe::{
     ClassAccessFlags, FieldAccessFlags, MethodAccessFlags, ParseOptions,
-    attributes::{Annotation, AttributeData, AttributeInfo},
+    attributes::{
+        Annotation, AttributeData, AttributeInfo, InnerClassAccessFlags, InnerClassEntry,
+    },
     constant_pool::ConstantPoolItem,
 };
 use regex::Regex;
@@ -60,6 +62,8 @@ struct JarRecord {
     /// Effective class files of this binary JAR that could not be read or parsed, so they
     /// contribute no hierarchy, reference, or provider facts.
     skipped_classes: usize,
+    /// The part of `skipped_classes` that exceeds `MAX_SOURCE_BYTES`.
+    skipped_oversized_classes: usize,
 }
 
 impl JarRecord {
@@ -266,6 +270,37 @@ pub struct ClassMemberDescription {
     pub visibility: String,
     pub modifiers: Vec<String>,
     pub annotations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(description = "Exception types of the throws clause of a method or constructor")]
+    pub throws: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(description = "Kind of a class: class, interface, enum, record or annotation")]
+pub enum ClassKind {
+    Class,
+    Interface,
+    Enum,
+    Record,
+    Annotation,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct RecordComponentDescription {
+    pub name: String,
+    pub descriptor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generic_signature: Option<String>,
+    pub annotations: Vec<String>,
+}
+
+/// A member class declared by the described class, with the modifiers of its declaration.
+#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct InnerClassDescription {
+    pub class_name: String,
+    pub visibility: String,
+    pub modifiers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
@@ -273,6 +308,7 @@ pub struct ClassDescription {
     pub class_name: String,
     pub jar: JarSummary,
     pub class_file_version: u16,
+    pub kind: ClassKind,
     pub visibility: String,
     pub modifiers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -280,6 +316,15 @@ pub struct ClassDescription {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub super_class: Option<String>,
     pub interfaces: Vec<String>,
+    #[schemars(description = "Components of a record in declaration order")]
+    pub record_components: Vec<RecordComponentDescription>,
+    #[schemars(description = "Permitted direct subtypes of a sealed class or interface")]
+    pub permitted_subclasses: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Host class of the nest (Java 11 or newer) of a nested class")]
+    pub nest_host: Option<String>,
+    #[schemars(description = "Member classes declared by this class")]
+    pub inner_classes: Vec<InnerClassDescription>,
     pub constructors: Vec<ClassMemberDescription>,
     pub methods: Vec<ClassMemberDescription>,
     pub fields: Vec<ClassMemberDescription>,
@@ -294,6 +339,11 @@ pub struct ArtifactFileStatus {
     pub classifier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Class files of a binary JAR above MAX_SOURCE_BYTES, which the index skips; omitted for other files and for a JAR that cannot be read within the archive limits"
+    )]
+    pub skipped_oversized_classes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
@@ -336,6 +386,31 @@ pub struct ClassApiChange {
     pub current_super_class: Option<String>,
     pub added_interfaces: Vec<String>,
     pub removed_interfaces: Vec<String>,
+    pub changes: Vec<ApiChange>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq, Ord, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "What changed: class_modifiers_changed or member_modifiers_changed (visibility, static, final, abstract), permitted_subclasses_changed (sealed permits list) or throws_changed"
+)]
+pub enum ApiChangeKind {
+    ClassModifiersChanged,
+    PermittedSubclassesChanged,
+    MemberModifiersChanged,
+    ThrowsChanged,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct ApiChange {
+    pub change_kind: ApiChangeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "The changed member, spelled as in added_members; omitted for a change of the class itself"
+    )]
+    pub member: Option<String>,
+    pub previous: Vec<String>,
+    pub current: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
@@ -631,6 +706,11 @@ pub struct IndexStats {
         description = "Class files of binary JARs that could not be read or parsed; they are missing from hierarchy, reference and provider search"
     )]
     pub skipped_classes: usize,
+    #[serde(default)]
+    #[schemars(
+        description = "The part of skipped_classes that was skipped because the class file exceeds MAX_SOURCE_BYTES"
+    )]
+    pub skipped_oversized_classes: usize,
 }
 
 #[derive(Debug)]
@@ -870,6 +950,11 @@ impl MavenIndex {
             unique_class_count: self.class_locations.len(),
             artifact_count: self.artifacts.len(),
             skipped_classes: self.jars.iter().map(|jar| jar.skipped_classes).sum(),
+            skipped_oversized_classes: self
+                .jars
+                .iter()
+                .map(|jar| jar.skipped_oversized_classes)
+                .sum(),
         }
     }
 
@@ -1241,10 +1326,14 @@ impl MavenIndex {
     }
 
     pub fn artifact_health(&self, coordinate: &str) -> Result<ArtifactHealth> {
-        Self::artifact_health_at(&self.root, coordinate)
+        Self::artifact_health_at(&self.root, coordinate, self.max_source_bytes)
     }
 
-    pub fn artifact_health_at(root: &Path, coordinate: &str) -> Result<ArtifactHealth> {
+    pub fn artifact_health_at(
+        root: &Path,
+        coordinate: &str,
+        max_source_bytes: usize,
+    ) -> Result<ArtifactHealth> {
         let key = parse_exact_coordinate(coordinate)?;
         let coordinate = format!("{}:{}:{}", key.group_id, key.artifact_id, key.version);
         let directory = contained_artifact_path(root, &key, None)?.filter(|path| path.is_dir());
@@ -1288,7 +1377,13 @@ impl MavenIndex {
                         repository_ids.insert(repository_id.trim().to_owned());
                     }
                 }
-            } else if let Some(status) = artifact_file_status(&key, &file_name, &entry.path()) {
+            } else if let Some(mut status) = artifact_file_status(&key, &file_name, &entry.path()) {
+                if status.kind == "jar"
+                    && documented_classifier(status.classifier.as_deref()).is_none()
+                {
+                    status.skipped_oversized_classes =
+                        count_oversized_classes(&entry.path(), max_source_bytes);
+                }
                 files.push(status);
             }
         }
@@ -1430,12 +1525,14 @@ impl MavenIndex {
             let previous_members = api_members(previous_class);
             let current_members = api_members(current_class);
             let added_members = current_members
-                .difference(&previous_members)
-                .cloned()
+                .keys()
+                .filter(|member| !previous_members.contains_key(*member))
+                .map(|(member, _)| member.clone())
                 .collect::<Vec<_>>();
             let removed_members = previous_members
-                .difference(&current_members)
-                .cloned()
+                .keys()
+                .filter(|member| !current_members.contains_key(*member))
+                .map(|(member, _)| member.clone())
                 .collect::<Vec<_>>();
             let previous_interfaces = previous_class
                 .interfaces
@@ -1455,10 +1552,17 @@ impl MavenIndex {
                 .difference(&current_interfaces)
                 .cloned()
                 .collect::<Vec<_>>();
+            let changes = api_changes(
+                previous_class,
+                current_class,
+                &previous_members,
+                &current_members,
+            );
             if added_members.is_empty()
                 && removed_members.is_empty()
                 && added_interfaces.is_empty()
                 && removed_interfaces.is_empty()
+                && changes.is_empty()
                 && previous_class.super_class == current_class.super_class
             {
                 continue;
@@ -1471,6 +1575,7 @@ impl MavenIndex {
                 current_super_class: current_class.super_class.clone(),
                 added_interfaces,
                 removed_interfaces,
+                changes,
             });
         }
 
@@ -2287,7 +2392,7 @@ fn exact_binary_jar_path(root: &Path, key: &ArtifactKey) -> Result<PathBuf> {
         })
 }
 
-/// Reads the public classes of one repository JAR through a single archive handle, under
+/// Reads the public and protected classes of one repository JAR through a single archive handle, under
 /// the shared archive budget and the multi-release class selection of the index.
 fn public_class_api(
     root: &Path,
@@ -2325,6 +2430,7 @@ fn public_class_api(
         class_facts: Vec::new(),
         providers: Vec::new(),
         skipped_classes: 0,
+        skipped_oversized_classes: 0,
     };
     let mut api = BTreeMap::new();
     for class_name in &jar.classes {
@@ -2337,7 +2443,7 @@ fn public_class_api(
             max_source_bytes,
             false,
         )?;
-        if description.visibility == "public" {
+        if is_api_visibility(&description.visibility) {
             api.insert(description.class_name.clone(), description);
         }
     }
@@ -2375,6 +2481,7 @@ fn load_jar_record(
         providers,
         fact_strings,
         skipped_classes,
+        skipped_oversized_classes,
     } = if documented_classifier(classifier.as_deref()).is_some() {
         JarFacts::default()
     } else {
@@ -2393,6 +2500,7 @@ fn load_jar_record(
         class_facts,
         providers,
         skipped_classes,
+        skipped_oversized_classes,
     })
 }
 
@@ -2822,7 +2930,11 @@ struct JarFacts {
     providers: Vec<IndexedProvider>,
     fact_strings: Vec<Arc<str>>,
     skipped_classes: usize,
+    skipped_oversized_classes: usize,
 }
+
+/// The `error_kind` of a class file above `MAX_SOURCE_BYTES`.
+const SIZE_LIMIT: &str = "size_limit";
 
 /// Why one class file contributes no facts, as a stable `error_kind` category.
 type SkippedClass = &'static str;
@@ -2836,7 +2948,7 @@ fn read_class_bytes(
         .indexed_entry(entry_path)
         .map_err(|error| crate::log_safety::error_category(&error))?;
     if entry.size() > max_entry_bytes as u64 {
-        return Err("size_limit");
+        return Err(SIZE_LIMIT);
     }
     let mut bytes = Vec::with_capacity(
         usize::try_from(entry.size())
@@ -2850,11 +2962,16 @@ fn read_class_bytes(
 }
 
 /// One warning category for every class file that the index has to skip, once per JAR.
-fn warn_skipped_classes(skipped_classes: usize, error_kind: SkippedClass) {
+fn warn_skipped_classes(
+    skipped_classes: usize,
+    skipped_oversized_classes: usize,
+    error_kind: SkippedClass,
+) {
     tracing::warn!(
         reason = %"skipped_class",
         error_kind = %error_kind,
         skipped_classes,
+        skipped_oversized_classes,
         "skipping unreadable class files"
     );
 }
@@ -2871,6 +2988,7 @@ fn collect_jar_facts(
             if !class_entries.is_empty() {
                 warn_skipped_classes(
                     class_entries.len(),
+                    0,
                     crate::log_safety::error_category(&error),
                 );
             }
@@ -2881,6 +2999,7 @@ fn collect_jar_facts(
         }
     };
     let mut skipped_classes = 0;
+    let mut skipped_oversized_classes = 0;
     // The category of the first skipped class file stands for the whole warning.
     let mut first_skip = None;
     let mut class_facts = Vec::new();
@@ -2894,6 +3013,7 @@ fn collect_jar_facts(
             Ok(bytes) => bytes,
             Err(error_kind) => {
                 skipped_classes += 1;
+                skipped_oversized_classes += usize::from(error_kind == SIZE_LIMIT);
                 first_skip.get_or_insert(error_kind);
                 continue;
             }
@@ -2962,13 +3082,14 @@ fn collect_jar_facts(
         }
     }
     if let Some(error_kind) = first_skip {
-        warn_skipped_classes(skipped_classes, error_kind);
+        warn_skipped_classes(skipped_classes, skipped_oversized_classes, error_kind);
     }
     JarFacts {
         class_facts,
         providers: providers.into_iter().collect(),
         fact_strings: strings.into_values(),
         skipped_classes,
+        skipped_oversized_classes,
     }
 }
 
@@ -4064,6 +4185,77 @@ fn read_class_description_from(
         .map(|interface| binary_name(interface))
         .collect::<Vec<_>>();
     interfaces.sort();
+    let this_class: &str = &parsed.this_class;
+    // A nested class has an `InnerClasses` entry for itself with the declared modifiers; its
+    // class access flags are widened (`protected` to public, `private` to package-private).
+    let (visibility, modifiers) = match inner_class_entries(&parsed.attributes)
+        .iter()
+        .find(|entry| entry.inner_class_info.as_ref() == this_class)
+    {
+        Some(entry) => (
+            member_visibility(entry.access_flags.bits()),
+            inner_class_modifiers(entry.access_flags),
+        ),
+        None => (
+            if parsed.access_flags.contains(ClassAccessFlags::PUBLIC) {
+                "public"
+            } else {
+                "package_private"
+            },
+            class_modifiers(parsed.access_flags),
+        ),
+    };
+    let mut inner_classes = inner_class_entries(&parsed.attributes)
+        .iter()
+        .filter(|entry| entry.outer_class_info.as_deref() == Some(this_class))
+        .filter(|entry| entry.inner_class_info.as_ref() != this_class)
+        .filter(|entry| !public_only || entry.access_flags.contains(InnerClassAccessFlags::PUBLIC))
+        .map(|entry| InnerClassDescription {
+            class_name: binary_name(&entry.inner_class_info),
+            visibility: member_visibility(entry.access_flags.bits()).to_owned(),
+            modifiers: inner_class_modifiers(entry.access_flags),
+        })
+        .collect::<Vec<_>>();
+    inner_classes.sort_by(|left, right| left.class_name.cmp(&right.class_name));
+    let mut record_components = Vec::new();
+    let mut permitted_subclasses = Vec::new();
+    let mut nest_host = None;
+    let mut is_record = false;
+    for attribute in &parsed.attributes {
+        match &attribute.data {
+            AttributeData::Record(components) => {
+                is_record = true;
+                record_components.extend(components.iter().map(|component| {
+                    RecordComponentDescription {
+                        name: component.name.to_string(),
+                        descriptor: component.descriptor.to_string(),
+                        generic_signature: generic_signature(&component.attributes),
+                        annotations: annotation_names(&component.attributes),
+                    }
+                }));
+            }
+            AttributeData::PermittedSubclasses(classes) => {
+                permitted_subclasses.extend(classes.iter().map(|class| binary_name(class)));
+            }
+            AttributeData::NestHost(host) => nest_host = Some(binary_name(host)),
+            _ => {}
+        }
+    }
+    permitted_subclasses.sort();
+    let kind = if parsed.access_flags.contains(ClassAccessFlags::ANNOTATION) {
+        ClassKind::Annotation
+    } else if parsed.access_flags.contains(ClassAccessFlags::INTERFACE) {
+        ClassKind::Interface
+    } else if parsed.access_flags.contains(ClassAccessFlags::ENUM)
+        && parsed.super_class.as_deref() == Some("java/lang/Enum")
+    {
+        // The body class of an enum constant has the enum flag too, but extends the enum.
+        ClassKind::Enum
+    } else if is_record {
+        ClassKind::Record
+    } else {
+        ClassKind::Class
+    };
     let mut constructors = Vec::new();
     let mut methods = Vec::new();
     for method in &parsed.methods {
@@ -4087,6 +4279,7 @@ fn read_class_description_from(
             visibility: member_visibility(method.access_flags.bits()).to_owned(),
             modifiers: method_modifiers(method.access_flags),
             annotations: annotation_names(&method.attributes),
+            throws: thrown_exceptions(&method.attributes),
         };
         if method.name.as_ref() == "<init>" {
             constructors.push(description);
@@ -4105,6 +4298,7 @@ fn read_class_description_from(
             visibility: member_visibility(field.access_flags.bits()).to_owned(),
             modifiers: field_modifiers(field.access_flags),
             annotations: annotation_names(&field.attributes),
+            throws: Vec::new(),
         })
         .collect::<Vec<_>>();
     constructors.sort_by(|left, right| left.descriptor.cmp(&right.descriptor));
@@ -4119,16 +4313,16 @@ fn read_class_description_from(
         class_name: binary_name(&parsed.this_class),
         jar: jar_summary,
         class_file_version: parsed.major_version,
-        visibility: if parsed.access_flags.contains(ClassAccessFlags::PUBLIC) {
-            "public"
-        } else {
-            "package_private"
-        }
-        .to_owned(),
-        modifiers: class_modifiers(parsed.access_flags),
+        kind,
+        visibility: visibility.to_owned(),
+        modifiers,
         generic_signature: generic_signature(&parsed.attributes),
         super_class: parsed.super_class.as_ref().map(|class| binary_name(class)),
         interfaces,
+        record_components,
+        permitted_subclasses,
+        nest_host,
+        inner_classes,
         constructors,
         methods,
         fields,
@@ -4166,6 +4360,53 @@ fn class_modifiers(flags: ClassAccessFlags) -> Vec<String> {
         (flags.contains(ClassAccessFlags::ANNOTATION), "annotation"),
         (flags.contains(ClassAccessFlags::ENUM), "enum"),
     ])
+}
+
+fn inner_class_modifiers(flags: InnerClassAccessFlags) -> Vec<String> {
+    modifier_names(&[
+        (flags.contains(InnerClassAccessFlags::STATIC), "static"),
+        (flags.contains(InnerClassAccessFlags::FINAL), "final"),
+        (
+            flags.contains(InnerClassAccessFlags::INTERFACE),
+            "interface",
+        ),
+        (flags.contains(InnerClassAccessFlags::ABSTRACT), "abstract"),
+        (
+            flags.contains(InnerClassAccessFlags::SYNTHETIC),
+            "synthetic",
+        ),
+        (
+            flags.contains(InnerClassAccessFlags::ANNOTATION),
+            "annotation",
+        ),
+        (flags.contains(InnerClassAccessFlags::ENUM), "enum"),
+    ])
+}
+
+fn inner_class_entries<'a, 'b>(attributes: &'b [AttributeInfo<'a>]) -> &'b [InnerClassEntry<'a>] {
+    attributes
+        .iter()
+        .find_map(|attribute| match &attribute.data {
+            AttributeData::InnerClasses(entries) => Some(entries.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// The exception types of the `Exceptions` attribute, sorted.
+fn thrown_exceptions(attributes: &[AttributeInfo<'_>]) -> Vec<String> {
+    let mut names = attributes
+        .iter()
+        .filter_map(|attribute| match &attribute.data {
+            AttributeData::Exceptions(classes) => Some(classes),
+            _ => None,
+        })
+        .flatten()
+        .map(|class| binary_name(class))
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    names
 }
 
 fn method_modifiers(flags: MethodAccessFlags) -> Vec<String> {
@@ -4318,19 +4559,108 @@ fn collect_annotation_matches(
     );
 }
 
-fn api_members(description: &ClassDescription) -> BTreeSet<String> {
-    let methods = description
+fn is_api_visibility(visibility: &str) -> bool {
+    matches!(visibility, "public" | "protected")
+}
+
+/// The identity of an API member: its spelling by kind, name and descriptor, and whether it
+/// is a constructor, which is spelled like a method that is named after its class.
+type ApiMemberKey = (String, bool);
+
+/// The public and protected members of a class.
+fn api_members(description: &ClassDescription) -> BTreeMap<ApiMemberKey, &ClassMemberDescription> {
+    let method_key = |member: &ClassMemberDescription, is_constructor| {
+        let spelling = format!("method:{}{}", member.name, member.descriptor);
+        (spelling, is_constructor)
+    };
+    let constructors = description
         .constructors
         .iter()
-        .chain(description.methods.iter())
-        .filter(|member| matches!(member.visibility.as_str(), "public" | "protected"))
-        .map(|member| format!("method:{}{}", member.name, member.descriptor));
-    let fields = description
-        .fields
+        .map(|member| (method_key(member, true), member));
+    let methods = description
+        .methods
         .iter()
-        .filter(|member| matches!(member.visibility.as_str(), "public" | "protected"))
-        .map(|member| format!("field:{}:{}", member.name, member.descriptor));
-    methods.chain(fields).collect()
+        .map(|member| (method_key(member, false), member));
+    let fields = description.fields.iter().map(|member| {
+        let spelling = format!("field:{}:{}", member.name, member.descriptor);
+        ((spelling, false), member)
+    });
+    constructors
+        .chain(methods)
+        .chain(fields)
+        .filter(|(_, member)| is_api_visibility(&member.visibility))
+        .collect()
+}
+
+/// The modifiers that are part of the API contract: visibility, `static`, `final`, `abstract`.
+fn api_modifiers(visibility: &str, modifiers: &[String]) -> Vec<String> {
+    std::iter::once(visibility)
+        .chain(
+            modifiers
+                .iter()
+                .map(String::as_str)
+                .filter(|modifier| matches!(*modifier, "static" | "final" | "abstract")),
+        )
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Changes of a class and of its members that exist in both versions, in a deterministic
+/// order: the class first, then the members by key.
+fn api_changes(
+    previous: &ClassDescription,
+    current: &ClassDescription,
+    previous_members: &BTreeMap<ApiMemberKey, &ClassMemberDescription>,
+    current_members: &BTreeMap<ApiMemberKey, &ClassMemberDescription>,
+) -> Vec<ApiChange> {
+    let mut changes = Vec::new();
+    let mut compare = |change_kind, member: Option<&str>, previous: Vec<String>, current| {
+        if previous != current {
+            changes.push(ApiChange {
+                change_kind,
+                member: member.map(str::to_owned),
+                previous,
+                current,
+            });
+        }
+    };
+    compare(
+        ApiChangeKind::ClassModifiersChanged,
+        None,
+        api_modifiers(&previous.visibility, &previous.modifiers),
+        api_modifiers(&current.visibility, &current.modifiers),
+    );
+    compare(
+        ApiChangeKind::PermittedSubclassesChanged,
+        None,
+        previous.permitted_subclasses.clone(),
+        current.permitted_subclasses.clone(),
+    );
+    for (key, previous_member) in previous_members {
+        let Some(current_member) = current_members.get(key) else {
+            continue;
+        };
+        // A bridge method is a compiler artifact without a declaration of its own.
+        if [previous_member, current_member]
+            .iter()
+            .any(|member| member.modifiers.iter().any(|modifier| modifier == "bridge"))
+        {
+            continue;
+        }
+        compare(
+            ApiChangeKind::MemberModifiersChanged,
+            Some(&key.0),
+            api_modifiers(&previous_member.visibility, &previous_member.modifiers),
+            api_modifiers(&current_member.visibility, &current_member.modifiers),
+        );
+        compare(
+            ApiChangeKind::ThrowsChanged,
+            Some(&key.0),
+            previous_member.throws.clone(),
+            current_member.throws.clone(),
+        );
+    }
+    changes
 }
 
 fn is_text_resource(entry: &str) -> bool {
@@ -4407,7 +4737,28 @@ fn artifact_file_status(
         kind: extension.to_owned(),
         classifier,
         readable,
+        skipped_oversized_classes: None,
     })
+}
+
+/// The effective class files of one binary JAR above `max_entry_bytes`, the ones the index
+/// skips for their size; `None` when the archive cannot be read within the archive limits.
+/// Each JAR has its own budget, so the count does not depend on the other files.
+fn count_oversized_classes(path: &Path, max_entry_bytes: usize) -> Option<usize> {
+    preflight_archive(path, &mut ArchiveBudget::configured()).ok()?;
+    let mut archive = ClassArchive::open(path).ok()?;
+    let JarIndex { class_entries, .. } = read_jar_index_from(&mut archive).ok()?;
+    let mut oversized = 0;
+    for entry_path in class_entries.values() {
+        crate::blocking::checkpoint().ok()?;
+        if archive
+            .indexed_entry(entry_path)
+            .is_ok_and(|entry| entry.size() > max_entry_bytes as u64)
+        {
+            oversized += 1;
+        }
+    }
+    Some(oversized)
 }
 
 #[cfg(test)]

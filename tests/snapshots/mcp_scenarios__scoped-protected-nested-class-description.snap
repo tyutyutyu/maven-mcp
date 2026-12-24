@@ -1,0 +1,36 @@
+---
+source: tests/mcp_scenarios.rs
+expression: execution.response
+---
+{
+  "results": [
+    {
+      "class_name": "org.corpus.api.Service$Options",
+      "jar": {
+        "coordinate": "org.corpus:corpus-api:1",
+        "group_id": "org.corpus",
+        "artifact_id": "corpus-api",
+        "version": "1",
+        "path": "org/corpus/corpus-api/1/corpus-api-1.jar",
+        "class_count": 10,
+        "entry_count": 11
+      },
+      "class_file_version": 61,
+      "kind": "class",
+      "visibility": "protected",
+      "modifiers": [
+        "static"
+      ],
+      "super_class": "java.lang.Object",
+      "interfaces": [],
+      "record_components": [],
+      "permitted_subclasses": [],
+      "nest_host": "org.corpus.api.Service",
+      "inner_classes": [],
+      "constructors": [],
+      "methods": [],
+      "fields": [],
+      "annotations": []
+    }
+  ]
+}

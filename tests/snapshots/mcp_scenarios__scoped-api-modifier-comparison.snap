@@ -1,0 +1,125 @@
+---
+source: tests/mcp_scenarios.rs
+expression: execution.response
+---
+{
+  "group_id": "org.corpus",
+  "artifact_id": "corpus-api",
+  "previous_version": "1",
+  "current_version": "2",
+  "added_classes": [
+    "org.corpus.api.Triangle"
+  ],
+  "removed_classes": [],
+  "changed_classes": [
+    {
+      "class_name": "org.corpus.api.Base",
+      "added_members": [],
+      "removed_members": [],
+      "previous_super_class": "java.lang.Object",
+      "current_super_class": "java.lang.Object",
+      "added_interfaces": [],
+      "removed_interfaces": [],
+      "changes": [
+        {
+          "change_kind": "class_modifiers_changed",
+          "previous": [
+            "public"
+          ],
+          "current": [
+            "public",
+            "abstract"
+          ]
+        }
+      ]
+    },
+    {
+      "class_name": "org.corpus.api.Service",
+      "added_members": [],
+      "removed_members": [],
+      "previous_super_class": "java.lang.Object",
+      "current_super_class": "java.lang.Object",
+      "added_interfaces": [],
+      "removed_interfaces": [],
+      "changes": [
+        {
+          "change_kind": "throws_changed",
+          "member": "method:load()V",
+          "previous": [
+            "java.io.IOException"
+          ],
+          "current": [
+            "java.io.IOException",
+            "java.lang.InterruptedException"
+          ]
+        },
+        {
+          "change_kind": "member_modifiers_changed",
+          "member": "method:name()Ljava/lang/String;",
+          "previous": [
+            "public"
+          ],
+          "current": [
+            "public",
+            "final"
+          ]
+        }
+      ]
+    },
+    {
+      "class_name": "org.corpus.api.Service$Options",
+      "added_members": [],
+      "removed_members": [],
+      "previous_super_class": "java.lang.Object",
+      "current_super_class": "java.lang.Object",
+      "added_interfaces": [],
+      "removed_interfaces": [],
+      "changes": [
+        {
+          "change_kind": "class_modifiers_changed",
+          "previous": [
+            "protected",
+            "static"
+          ],
+          "current": [
+            "public",
+            "static"
+          ]
+        },
+        {
+          "change_kind": "member_modifiers_changed",
+          "member": "method:Service$Options()V",
+          "previous": [
+            "protected"
+          ],
+          "current": [
+            "public"
+          ]
+        }
+      ]
+    },
+    {
+      "class_name": "org.corpus.api.Shape",
+      "added_members": [],
+      "removed_members": [],
+      "previous_super_class": "java.lang.Object",
+      "current_super_class": "java.lang.Object",
+      "added_interfaces": [],
+      "removed_interfaces": [],
+      "changes": [
+        {
+          "change_kind": "permitted_subclasses_changed",
+          "previous": [
+            "org.corpus.api.Circle",
+            "org.corpus.api.Square"
+          ],
+          "current": [
+            "org.corpus.api.Circle",
+            "org.corpus.api.Square",
+            "org.corpus.api.Triangle"
+          ]
+        }
+      ]
+    }
+  ]
+}

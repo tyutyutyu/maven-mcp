@@ -49,13 +49,16 @@ async fn documented_mcp_search_scenarios_match_snapshots() -> Result<()> {
     ensure!(!catalog.scenarios.is_empty(), "scenario catalog is empty");
     ensure_unique_ids(&catalog.scenarios)?;
 
-    let server = TestServer::start_with_repository_inspection_project().await?;
+    let server = TestServer::start_with_api_corpus_project().await?;
     let project_path = server
         .project_path()
         .context("scenario fixture must include a Maven project")?
         .display()
         .to_string();
-    let client = server.connect().await?;
+    // The records of the corpus API are larger than the fixture's default `MAX_SOURCE_BYTES`.
+    let (client, _) = server
+        .connect_with_limits(&[("MAX_SOURCE_BYTES", "65536")])
+        .await?;
     let project_root = server
         .project_path()
         .context("scenario fixture must include a Maven project")?;

@@ -10,7 +10,8 @@ expression: execution.response
     {
       "file_name": "resource-fixture-1.0.jar",
       "kind": "jar",
-      "readable": true
+      "readable": true,
+      "skipped_oversized_classes": 0
     },
     {
       "file_name": "resource-fixture-1.0.pom",

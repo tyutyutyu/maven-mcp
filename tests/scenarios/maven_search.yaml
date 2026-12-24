@@ -161,6 +161,50 @@ scenarios:
           jar:
             coordinate: org.libs:helper:2.0
 
+  - id: scoped-record-class-description
+    title: Components of a record
+    description: A record reports its kind and its components in declaration order.
+    tool: describe_class
+    arguments:
+      class_name: org.corpus.api.Pair
+    expect:
+      result_count: 1
+      contains:
+        - class_name: org.corpus.api.Pair
+          kind: record
+          record_components:
+            - name: key
+            - name: value
+
+  - id: scoped-sealed-interface-description
+    title: Permitted subtypes of a sealed interface
+    description: A sealed interface lists the subtypes that its classfile permits.
+    tool: describe_class
+    arguments:
+      class_name: org.corpus.api.Shape
+    expect:
+      result_count: 1
+      contains:
+        - kind: interface
+          permitted_subclasses:
+            - org.corpus.api.Circle
+            - org.corpus.api.Square
+
+  - id: scoped-protected-nested-class-description
+    title: Declared modifiers of a nested class
+    description: A protected static nested class is reported as declared, although javac marks its classfile public.
+    tool: describe_class
+    arguments:
+      class_name: org.corpus.api.Service$Options
+    expect:
+      result_count: 1
+      contains:
+        - kind: class
+          visibility: protected
+          modifiers:
+            - static
+          nest_host: org.corpus.api.Service
+
   - id: scoped-exact-service-entry
     title: Read an exact service entry
     description: The service descriptor of a selected JAR can be read as text content.
@@ -225,6 +269,21 @@ scenarios:
           - org.example.api.CurrentApi
         removed_classes:
           - org.example.api.LegacyApi
+
+  - id: scoped-api-modifier-comparison
+    title: API diff with modifier, permits and throws changes
+    description: Changes that keep every signature are listed with a stable change_kind.
+    tool: compare_artifact_api
+    arguments:
+      group_id: org.corpus
+      artifact_id: corpus-api
+      previous_version: "1"
+      current_version: "2"
+    expect:
+      matches:
+        added_classes:
+          - org.corpus.api.Triangle
+        removed_classes: []
 
   - id: scoped-jar-resource-content-search
     title: Content search in a JAR resource

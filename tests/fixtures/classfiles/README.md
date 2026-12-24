@@ -11,7 +11,8 @@ the gate compiles anything.
 | `sources/java17/` | adds records, a sealed interface with its permitted classes, and `module-info` |
 | `sources/java21/` | adds a record pattern in a type switch |
 | `sources/kotlin/` | several classes in one file, a file facade, a data class |
-| `compiled/<set>/` | the class files of each set: `java8`, `java17`, `java21`, `java25`, `kotlin` |
+| `sources/api-v1/`, `sources/api-v2/` | two versions of one API: records, a sealed interface, nested classes of every visibility, and modifier, `permits` and `throws` changes |
+| `compiled/<set>/` | the class files of each set: `java8`, `java17`, `java21`, `java25`, `kotlin`, `api-v1`, `api-v2` |
 | `jars/corpus-<set>.jar` | the same class files packaged as one JAR per set |
 
 In the JARs of the modular sets (`java17`, `java21` and `java25`),
@@ -19,7 +20,8 @@ In the JARs of the modular sets (`java17`, `java21` and `java25`),
 `ModulePackages` attribute to it.
 
 `java8`, `java17`, `java21` and `java25` are compiled with `javac --release` from
-the sources of every source level up to their own.
+the sources of every source level up to their own. `api-v1` and `api-v2` are each
+compiled with `--release 17` from their own sources.
 
 ## Regenerating
 

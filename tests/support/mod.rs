@@ -85,6 +85,20 @@ impl TestServer {
         Ok(server)
     }
 
+    /// The repository inspection project with version 1 of the corpus API on the classpath and
+    /// both versions in the repository (see [`install_api_corpus`]).
+    #[allow(dead_code)]
+    pub async fn start_with_api_corpus_project() -> Result<Self> {
+        let server = Self::start_with_repository_inspection_project().await?;
+        let project_path = server
+            .project_path
+            .as_ref()
+            .context("test server has no project")?;
+        install_api_corpus(&project_path.join("execution-repository"))?;
+        std::fs::write(project_path.join(".api-corpus-fixture"), "enabled\n")?;
+        Ok(server)
+    }
+
     /// A project whose classpath is the checked-in `javac` and `kotlinc` corpus, installed by
     /// [`install_classfile_corpus`].
     pub async fn start_with_classfile_corpus_project() -> Result<Self> {
@@ -253,7 +267,7 @@ impl TestServer {
 
     /// The SQLite database of this server's on-disk index cache.
     pub fn index_cache_database(&self) -> PathBuf {
-        self.index_cache.path().join("index-v5.sqlite3")
+        self.index_cache.path().join("index-v6.sqlite3")
     }
 
     /// Replaces the source entries of the project-scoped `org.libs:helper:2.0` artifact.
@@ -488,6 +502,9 @@ case " $* " in
     if [ -f .repository-inspection-fixture ]; then
       classpath="$classpath:$PWD/execution-repository/org/libs/api-fixture/1.0/api-fixture-1.0.jar:$PWD/execution-repository/org/libs/resource-fixture/1.0/resource-fixture-1.0.jar"
     fi
+    if [ -f .api-corpus-fixture ]; then
+      classpath="$classpath:$PWD/execution-repository/org/corpus/corpus-api/1/corpus-api-1.jar"
+    fi
     if [ -f .multi-release-fixture ]; then
       for jar in multi-release/1.0/multi-release-1.0 multi-release/2.0/multi-release-2.0 plain-release/1.0/plain-release-1.0; do
         classpath="$classpath:$PWD/execution-repository/org/libs/$jar.jar"
@@ -711,6 +728,20 @@ pub fn install_classfile_corpus(repository: &Path) -> Result<Vec<PathBuf>> {
             Ok(jar)
         })
         .collect()
+}
+
+/// Installs the two versions of the corpus API as `org.corpus:corpus-api:{1,2}` and returns
+/// the JAR of version 1.
+fn install_api_corpus(repository: &Path) -> Result<PathBuf> {
+    for version in ["1", "2"] {
+        let jar = corpus_artifact(repository, "corpus-api", version)?;
+        std::fs::copy(
+            classfile_corpus().join(format!("jars/corpus-api-v{version}.jar")),
+            jar,
+        )
+        .with_context(|| format!("cannot install version {version} of the corpus API"))?;
+    }
+    Ok(repository.join("org/corpus/corpus-api/1/corpus-api-1.jar"))
 }
 
 /// Installs `org.corpus:corpus-corrupt:1.0`: the corpus `Greeter` and, as `Box`, only the first

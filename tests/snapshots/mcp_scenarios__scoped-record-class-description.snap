@@ -1,0 +1,102 @@
+---
+source: tests/mcp_scenarios.rs
+expression: execution.response
+---
+{
+  "results": [
+    {
+      "class_name": "org.corpus.api.Pair",
+      "jar": {
+        "coordinate": "org.corpus:corpus-api:1",
+        "group_id": "org.corpus",
+        "artifact_id": "corpus-api",
+        "version": "1",
+        "path": "org/corpus/corpus-api/1/corpus-api-1.jar",
+        "class_count": 10,
+        "entry_count": 11
+      },
+      "class_file_version": 61,
+      "kind": "record",
+      "visibility": "public",
+      "modifiers": [
+        "final"
+      ],
+      "generic_signature": "<K:Ljava/lang/Object;V:Ljava/lang/Object;>Ljava/lang/Record;",
+      "super_class": "java.lang.Record",
+      "interfaces": [],
+      "record_components": [
+        {
+          "name": "key",
+          "descriptor": "Ljava/lang/Object;",
+          "generic_signature": "TK;",
+          "annotations": []
+        },
+        {
+          "name": "value",
+          "descriptor": "Ljava/lang/Object;",
+          "generic_signature": "TV;",
+          "annotations": []
+        }
+      ],
+      "permitted_subclasses": [],
+      "inner_classes": [],
+      "constructors": [
+        {
+          "name": "Pair",
+          "descriptor": "(Ljava/lang/Object;Ljava/lang/Object;)V",
+          "generic_signature": "(TK;TV;)V",
+          "visibility": "public",
+          "modifiers": [],
+          "annotations": []
+        }
+      ],
+      "methods": [
+        {
+          "name": "equals",
+          "descriptor": "(Ljava/lang/Object;)Z",
+          "visibility": "public",
+          "modifiers": [
+            "final"
+          ],
+          "annotations": []
+        },
+        {
+          "name": "hashCode",
+          "descriptor": "()I",
+          "visibility": "public",
+          "modifiers": [
+            "final"
+          ],
+          "annotations": []
+        },
+        {
+          "name": "key",
+          "descriptor": "()Ljava/lang/Object;",
+          "generic_signature": "()TK;",
+          "visibility": "public",
+          "modifiers": [],
+          "annotations": []
+        },
+        {
+          "name": "toString",
+          "descriptor": "()Ljava/lang/String;",
+          "visibility": "public",
+          "modifiers": [
+            "final"
+          ],
+          "annotations": []
+        },
+        {
+          "name": "value",
+          "descriptor": "()Ljava/lang/Object;",
+          "generic_signature": "()TV;",
+          "visibility": "public",
+          "modifiers": [],
+          "annotations": []
+        }
+      ],
+      "fields": [],
+      "annotations": []
+    }
+  ]
+}
