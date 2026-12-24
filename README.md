@@ -92,8 +92,8 @@ continue at step 3 with `<root>/stable/maven-mcp` as the binary path.
    `MAVEN_TRUSTED_PROJECT_DIRECTORIES` in the host configuration. Without it, every
    project tool is refused (see [Opt-in Project Execution](#opt-in-project-execution)).
    Every tool call names its project by `project_path`: the absolute directory of
-   the root `pom.xml`, inside that trusted directory tree. The structured Maven
-   tools run Maven offline by default, so fill the local Maven repository once
+   the root `pom.xml`, inside that trusted directory tree. The Maven tools run
+   Maven offline by default, so fill the local Maven repository once
    while you are online, from the project directory:
 
    ```bash
@@ -161,11 +161,14 @@ continue at step 3 with `<root>/stable/maven-mcp` as the binary path.
   [persistent index cache](#persistent-index-cache) is derived, deletable data,
   and the server never writes the local Maven repository itself.
 - **Maven execution.** At most one Maven process runs at a time across the
-  server. The structured tools run Maven offline by default, and every run has a
-  timeout, output limits, redaction, and process-group cleanup. Maven execution
-  is not a sandbox: plugins and tests run with the local user's permissions,
-  and `run_maven` options can reach files and networks outside the trusted
-  project (see [Arbitrary Maven goals and arguments](#arbitrary-maven-goals-and-arguments)).
+  server. Every run uses the host's network and local repository settings
+  (offline by default), and has a timeout, output limits, redaction, and
+  process-group cleanup. `run_maven` rejects arguments that change the
+  resolution roots or run programs unless the host sets
+  `MAVEN_ALLOW_ARBITRARY_EXECUTION=true`. Maven execution is not a sandbox:
+  plugins and tests run with the local user's permissions and can reach files
+  and networks outside the trusted project (see
+  [Arbitrary Maven goals and arguments](#arbitrary-maven-goals-and-arguments)).
 - **Bounded, honest results.** Size and count limits bound every response. A
   partial result says so through its `incomplete` or `truncated` field instead
   of looking complete, and a result too large for one MCP response is paged
@@ -394,8 +397,10 @@ Project inspection and execution use the same request `project_path`:
 - `refresh_maven_project` – explicitly refreshes one project: drops its cached
   model and index, abandons a running index build, re-reads the POMs, wrapper and
   Maven configuration, and rebuilds the index (see [Explicit refresh](#explicit-refresh)).
-- `run_maven` – runs any Maven phases, plugin goals and options from an exact
-  argument list, returning execution status and bounded, redacted output.
+- `run_maven` – runs Maven phases, plugin goals and options from an exact
+  argument list, returning execution status and bounded, redacted output;
+  arguments that change the resolution roots or run programs need
+  `MAVEN_ALLOW_ARBITRARY_EXECUTION=true`.
 - `run_maven_lifecycle` – runs the allowlisted `compile`, `test-compile`,
   `test`, or `verify` lifecycle (the `phase` values are `compile`,
   `test_compile`, `test` and `verify`). Each `reactor_summary[].status` is one of
@@ -617,8 +622,8 @@ part, by name and value, together with the list of names that are set:
   first, as Maven's XML parser does (`${env.A&#95;B}` reads `A_B`).
 
 The server's own settings (`MAX_*` limits, `MAVEN_TIMEOUT_SECONDS`,
-`MAVEN_MCP_*`, `RUST_LOG`) never take part; they are removed from every Maven
-child. When one of the scanned files exists but cannot be read (or exceeds
+`MAVEN_ALLOW_ARBITRARY_EXECUTION`, `MAVEN_MCP_*`, `RUST_LOG`) never take part;
+they are removed from every Maven child. When one of the scanned files exists but cannot be read (or exceeds
 16 MiB) or uses an XML entity declared in a DTD, the references are unknown and
 every other inherited variable takes part, so an unseen reference never reuses a
 stale classpath.
@@ -1531,10 +1536,12 @@ Then the client may select a Maven project below either directory:
 
 The project is writable because Maven creates `target/` files. The execution
 repository, when configured, must be a separate, dedicated writable directory.
-Structured lifecycle, test and diagnostic tools run Maven offline by default
-(`--offline`); set `MAVEN_EXECUTION_NETWORK=true` to let those tools resolve
-dependencies and plugins. The general `run_maven` tool passes the requested
-argument list exactly, without adding offline, repository or batch-mode flags.
+Every Maven-backed tool runs Maven offline by default (`--offline`); set
+`MAVEN_EXECUTION_NETWORK=true` to let Maven resolve dependencies and plugins.
+`MAVEN_EXECUTION_REPO_PATH` selects the local repository of every run. The one
+exception is `run_maven` under `MAVEN_ALLOW_ARBITRARY_EXECUTION=true`, which
+passes the requested argument list exactly (see
+[Arbitrary Maven goals and arguments](#arbitrary-maven-goals-and-arguments)).
 All tools run at most one Maven process at a time across the entire STDIO server,
 apply time and output limits, and redact paths and common credential patterns.
 For focused tests, serialization covers the report snapshot, Maven execution,
@@ -1546,6 +1553,41 @@ Previous effective POM output is cleared before execution, and temporary output
 is removed on success, failure, timeout or request cancellation.
 Native execution is not a sandbox: Maven plugins and tests run with the local
 user's permissions.
+
+### Maven Wrapper bootstrap
+
+The Maven Wrapper downloads its Maven distribution before Maven starts, so
+`--offline` cannot stop that download. While `MAVEN_EXECUTION_NETWORK` is not
+`true`, the server therefore starts a project's wrapper only when nothing has to
+be downloaded, and otherwise fails the call with an error that says so:
+
+- The script-only wrapper needs its unpacked distribution,
+  `wrapper/dists/<name>/<URL hash>` with `bin/mvn` (`bin/mvnd.sh` for mvnd)
+  below `MAVEN_USER_HOME` (default `~/.m2`; the scripts of wrapper 3.2.0 and
+  3.3.0 always use `~/.m2`).
+- A wrapper that runs `maven-wrapper.jar` needs
+  `.mvn/wrapper/maven-wrapper.jar` and the distribution archive stored in the
+  directory named after its URL, below `zipStoreBase`/`zipStorePath`
+  (`<name>/<URL hash>/<archive>`), and must not set `alwaysDownload=true`.
+- A `file:` `distributionUrl` without a host also works when the file it names
+  exists (unless `MVNW_REPOURL` rewrites it).
+
+With `MVNW_REPOURL` set, the distribution must be cached for the mirrored URL,
+except for jar wrappers older than 3.2.0, which store it under the original URL.
+A layout that the server cannot verify counts as not cached: for example the
+cache of the older Takari wrapper, or `maven-wrapper.properties` entries of a
+jar wrapper that are not plain `name=value` lines.
+
+This also applies to `run_maven` with arbitrary execution allowed, and to the
+tools that only read the project model, because the project's runner cannot be
+selected. The guarantee does not cover arguments under
+`MAVEN_ALLOW_ARBITRARY_EXECUTION=true`: the check does not read them, and
+`-Dmaven.user.home` or `-Duser.dir` can make a jar wrapper look elsewhere and
+download. To fill the cache, run `./mvnw --version` in the project once while
+online, with the same `MAVEN_USER_HOME` and `MVNW_REPOURL` as the server.
+`MAVEN_EXECUTABLE` is not used as a replacement for such a wrapper. The check
+reads the wrapper's configuration; it does not restrict what a changed `mvnw`
+script does, which is project code like any build script.
 
 ### Test class listing
 
@@ -1816,9 +1858,9 @@ result limit.
 
 ### Arbitrary Maven goals and arguments
 
-Use `run_maven` for any lifecycle phase, plugin goal, profile, property or Maven
-option. Each `arguments` item is one argument, in order; do not include `mvn` or
-`mvnw`, and do not add shell quotes around items containing spaces. The server
+Use `run_maven` for lifecycle phases, plugin goals, profiles, properties and
+Maven options that the structured tools do not offer. Each `arguments` item is
+one argument, in order; do not include `mvn` or `mvnw`, and do not add shell quotes around items containing spaces. The server
 selects the project's Maven Wrapper or configured Maven executable and starts
 it from the canonical trusted `project_path`.
 
@@ -1841,17 +1883,43 @@ structured execution result rather than an MCP argument error.
 A `run_maven` call (like `run_maven_lifecycle` and `run_maven_test`) drops the
 cached project index and re-reads the reactor model, so index-backed tools such
 as `get_class_source` rebuild it on the next request. Those tools read
-`MAVEN_EXECUTION_REPO_PATH` when it is set (otherwise `$HOME/.m2/repository`), so
-when it is configured, pass the same directory as `-Dmaven.repo.local=...` in
-goals such as `dependency:sources`.
+`MAVEN_EXECUTION_REPO_PATH` when it is set (otherwise `$HOME/.m2/repository`),
+which is also the repository that `run_maven` uses by default.
 
-This tool does not inject `--offline` from `MAVEN_EXECUTION_NETWORK` or
-`-Dmaven.repo.local` from `MAVEN_EXECUTION_REPO_PATH`. Pass `--offline` or
-`-Dmaven.repo.local=/absolute/cache/path` explicitly when needed. Maven's own
-environment, settings and `.mvn` configuration still apply. Options such as
-`-f` and `--settings` may point outside the selected project, and goals such as
-`deploy` may publish artifacts. The trusted-directory check authorizes the
-starting project; it does not confine Maven's filesystem or network access.
+By default the host's settings apply. The server puts `--offline` (unless
+`MAVEN_EXECUTION_NETWORK=true`) and `-Dmaven.repo.local=<path>` (when
+`MAVEN_EXECUTION_REPO_PATH` is set) before your arguments, adds no other flag,
+and rejects these arguments with an invalid-params error that names the argument:
+
+| Rejected | Examples |
+| --- | --- |
+| Another POM, settings or toolchains file | `-f`, `--file`, `-s`, `--settings`, `-gs`, `--global-settings`, `-t`, `--toolchains`, `-gt`, and the Maven 4 `-ps`, `-is`, `-it` |
+| A file of further options, which could hold any rejected argument | the Maven 4 `-af`, `--at-file` |
+| Another local repository or Maven extension | `-Dmaven.repo.local` (also `maven.repo.local.*`), `-Dmaven.ext.class.path` |
+| Another place for the Maven Wrapper to look for its distribution | `-Dmaven.user.home`, `-Duser.dir` |
+| Goals that run programs or install arbitrary files | `exec:*`, `antrun:*`, `install:install-file`, also with a version (`exec:3.5.0:exec`) or by plugin coordinate |
+| Publishing | any goal that starts with `deploy` (`deploy`, `deploy:*`), `site-deploy`, the deploy plugin by coordinate |
+| Quoted arguments | an argument that starts or ends with `"`, which Maven would strip and join |
+
+Every spelling that Maven reads as one of these options is rejected, such as an
+attached value (`-fpom.xml`), bundled flags (`-Xf`), an abbreviated long option
+(`--sett`), `-D` followed by the property as the next argument, or the
+wrapper's own `--D` and `--system-prop`. An execution ID (`@id`) does not change
+whether a goal is rejected.
+
+Set `MAVEN_ALLOW_ARBITRARY_EXECUTION=true` in the MCP server environment to pass
+every argument unchanged. The server then adds no flag at all, so
+`MAVEN_EXECUTION_NETWORK` and `MAVEN_EXECUTION_REPO_PATH` do not apply to
+`run_maven`: pass `--offline` or `-Dmaven.repo.local=/absolute/cache/path`
+yourself when needed, and expect that options such as `-f` and `--settings` may
+point outside the selected project and goals such as `deploy` may publish
+artifacts.
+
+Maven's own environment, settings and `.mvn` configuration still apply. The
+rejected list is not a sandbox: other plugins, the project's own build
+configuration and tests can still run programs, use the network or write files.
+The trusted-directory check authorizes the starting project; it does not confine
+Maven's filesystem or network access.
 
 The response is an object with `status` (`success`, `build_failure`, `timeout`
 or `runner_error`), optional `exit_code`, `duration_ms`, `timed_out`,
@@ -2100,8 +2168,9 @@ Surefire and Failsafe reports follow the report-error contract in
 | `MAX_MCP_RESULT_CACHE_BYTES` | `67108864` | Positive byte budget of the in-memory store of oversized results (at most 16, each expiring 300 seconds after it was stored or last read, at most 1800 seconds after it was stored), and the largest serialized result. A result above it fails with an MCP error naming this variable. |
 | `MAVEN_TRUSTED_PROJECT_DIRECTORIES` | none | Required for Maven-backed project operations. Platform path-list of existing absolute directory trees; a canonical `project_path` must be equal to or nested below one entry. |
 | `MAVEN_EXECUTABLE` | none | Absolute Maven binary path; required only when no valid executable Maven Wrapper is available. |
-| `MAVEN_EXECUTION_REPO_PATH` | none | Optional existing writable Maven local repository for structured Maven execution and exact artifact inspection. Exact artifact inspection otherwise reads `$HOME/.m2/repository`. `run_maven` requires an explicit `-Dmaven.repo.local` argument to select this repository. |
-| `MAVEN_EXECUTION_NETWORK` | `false` | When `true`, structured lifecycle, test and diagnostic tools omit `--offline`. `run_maven` never injects this flag. |
+| `MAVEN_EXECUTION_REPO_PATH` | none | Optional existing writable Maven local repository for Maven execution and exact artifact inspection. Exact artifact inspection otherwise reads `$HOME/.m2/repository`. `run_maven` gets it as `-Dmaven.repo.local`, except under `MAVEN_ALLOW_ARBITRARY_EXECUTION=true`. |
+| `MAVEN_EXECUTION_NETWORK` | `false` | When `true`, Maven-backed tools omit `--offline` and the Maven Wrapper may download its distribution (see [Maven Wrapper bootstrap](#maven-wrapper-bootstrap)). `run_maven` under `MAVEN_ALLOW_ARBITRARY_EXECUTION=true` never gets `--offline`. |
+| `MAVEN_ALLOW_ARBITRARY_EXECUTION` | `false` | `true`, `false`, `1` or `0`; any other value stops the server at startup. When `true`, `run_maven` passes its arguments unchanged: nothing is rejected and no flag is added (see [Arbitrary Maven goals and arguments](#arbitrary-maven-goals-and-arguments)). |
 | `MAVEN_TIMEOUT_SECONDS` | `300` | Maximum runtime of one Maven child process. |
 | `MAX_MAVEN_OUTPUT_BYTES` | `1048576` | Separate upper limit for stdout and stderr. |
 | `MAVEN_MCP_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/maven-mcp` or `$HOME/.cache/maven-mcp/runtime` | User-private directory for live runtime status files consumed by `maven-mcp stats`. |
@@ -2194,6 +2263,8 @@ are fast, because they reuse the in-memory index and the
 | `project_path must be an absolute path` | Pass the full path, for example `/home/<user>/work/trusted-projects/my-service`. |
 | `project_path must contain a pom.xml` | Pass the directory of the root `pom.xml`; in a multi-module build, that is the reactor root. |
 | `MAVEN_EXECUTABLE must be an absolute executable path when no Maven Wrapper is available` | Add the Maven Wrapper to the project (executable `mvnw` and `.mvn/wrapper/maven-wrapper.properties`), or set `MAVEN_EXECUTABLE` to the absolute path of `mvn`. |
+| `the Maven Wrapper distribution is not cached` | Run `./mvnw --version` in the project once while online, or set `MAVEN_EXECUTION_NETWORK=true` (see [Maven Wrapper bootstrap](#maven-wrapper-bootstrap)). |
+| `run_maven rejected the argument` | Drop the argument, or let the host set `MAVEN_ALLOW_ARBITRARY_EXECUTION=true` (see [Arbitrary Maven goals and arguments](#arbitrary-maven-goals-and-arguments)). |
 
 **Java and jenv.** With `--jenv`, Java is selected for each request from the
 project's `.java-version`, through `JENV_ROOT/bin/jenv` (default `$HOME/.jenv`).
@@ -2203,8 +2274,8 @@ the project's `.java-version` names a version that `jenv versions` does not list
 Without `--jenv`, Maven uses the `JAVA_HOME` and `PATH` of the server process,
 which come from the host, not from your interactive shell.
 
-**Maven cache.** The structured tools, including the classpath resolution behind
-the first index, run Maven with `--offline`. A cold or incomplete local
+**Maven cache.** The Maven-backed tools, including the classpath resolution
+behind the first index, run Maven with `--offline`. A cold or incomplete local
 repository therefore fails the first index-dependent call with
 `cannot build Maven classpath for project index:` followed by Maven's own
 message and `Category: offline_artifact_missing`, for example
@@ -2236,12 +2307,13 @@ empty result usually means that the sources artifact is not there;
 as `source_entry_missing` instead. To fetch missing sources artifacts, run
 `./mvnw -B dependency:sources` (with `-Dmaven.repo.local=...` when
 `MAVEN_EXECUTION_REPO_PATH` is set), or call `run_maven` with
-`["dependency:sources"]`. `run_maven` passes only the arguments you give it and
-adds neither `-Dmaven.repo.local` nor `--offline`, so when
-`MAVEN_EXECUTION_REPO_PATH` is set, call it with
-`["dependency:sources", "-Dmaven.repo.local=/absolute/repository"]` naming that
-same directory. A `run_maven` call drops the project index, so the
-next request sees the new files; after downloading them outside the server, call
+`["dependency:sources"]` when the server has `MAVEN_EXECUTION_NETWORK=true`;
+offline it can only use what is already in the repository. Under
+`MAVEN_ALLOW_ARBITRARY_EXECUTION=true`, `run_maven` adds neither
+`-Dmaven.repo.local` nor `--offline`, so pass the directory of
+`MAVEN_EXECUTION_REPO_PATH` yourself when it is set. A `run_maven` call drops
+the project index, so the next request sees the new files; after downloading
+them outside the server, call
 `refresh_maven_project`. An unreadable
 sources archive is an MCP error, not an empty result. `incomplete: true` from
 `search_source` means that `MAX_SOURCE_BYTES` or the aggregate scan limit cut
@@ -2292,10 +2364,13 @@ for another reason, such as an archive limit, has no category either.
 | `no_indexable_entries` | No entry is a local repository JAR or a reactor output. | Declare dependencies, or set `MAVEN_EXECUTION_REPO_PATH` for an unrecognized repository. |
 | `unindexable_entries` | Some selected entries cannot be indexed; the message counts the reasons. | Depends on the first reason, for example build the missing files. |
 
-`run_maven` injects no flags, so a suggested argument list carries `--offline`
-when the server runs offline, except for the steps that must write or download
-(`install`, `dependency:go-offline`). When `MAVEN_EXECUTION_REPO_PATH` is set,
-the next step also asks for `-Dmaven.repo.local` with that directory.
+The suggested `run_maven` arguments need no network or repository flag, because
+the server adds them; a step that has to download, such as
+`dependency:go-offline`, is then suggested outside the server. Under
+`MAVEN_ALLOW_ARBITRARY_EXECUTION=true` `run_maven` adds no flag, so a suggested
+argument list carries `--offline` when the server runs offline, except for the
+steps that must write or download (`install`, `dependency:go-offline`), and asks
+for `-Dmaven.repo.local` when `MAVEN_EXECUTION_REPO_PATH` is set.
 
 A Maven tool that gets an unknown `module` is not an MCP error: it reports
 `runner_error`, and the message lists the available module selectors (at most

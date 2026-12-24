@@ -85,9 +85,12 @@ fn write_version(root: &Path, version: &str, classes: &[&str]) -> Result<()> {
 fn write_project(root: &Path) -> Result<()> {
     std::fs::create_dir_all(root)?;
     std::fs::create_dir_all(root.join(".mvn/wrapper"))?;
+    // A local file as the distribution, so that the offline wrapper check passes.
+    let distribution = root.join(".mvn/wrapper/maven.zip");
+    std::fs::write(&distribution, "")?;
     std::fs::write(
         root.join(".mvn/wrapper/maven-wrapper.properties"),
-        "distributionUrl=https://example.invalid/maven.zip\n",
+        format!("distributionUrl=file://{}\n", distribution.display()),
     )?;
     std::fs::write(
         root.join("pom.xml"),

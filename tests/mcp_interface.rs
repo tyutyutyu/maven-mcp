@@ -1460,7 +1460,7 @@ exit 1
 }
 
 #[tokio::test]
-async fn arbitrary_maven_arguments_preserve_boundaries_and_do_not_inject_flags() -> Result<()> {
+async fn arbitrary_maven_opt_in_preserves_boundaries_and_does_not_inject_flags() -> Result<()> {
     let server = TestServer::start_with_project().await?;
     let project = server.project_path().unwrap();
     std::fs::write(
@@ -1471,7 +1471,7 @@ for arg do printf '%s\0' "$arg" >> argv.bin; done
 printf '%s\n' '[INFO] BUILD SUCCESS'
 "#,
     )?;
-    let client = server.connect().await?;
+    let (client, _) = server.connect_with_limits(&[ARBITRARY_EXECUTION]).await?;
     let argv = vec![
         "clean",
         "install",
@@ -1480,6 +1480,10 @@ printf '%s\n' '[INFO] BUILD SUCCESS'
         "-Pcustom,other",
         "-Dmessage=hello world",
         "-Dmessage=second",
+        "exec:exec",
+        "org.example:custom-plugin:1.2:goal",
+        "install:install-file",
+        "-Dmaven.ext.class.path=extension.jar",
         "--settings",
         "settings with spaces.xml",
         "-f",
@@ -1523,6 +1527,193 @@ printf '%s\n' '[INFO] BUILD SUCCESS'
         assert!(!project.join("shell-substitution").exists());
         assert!(!project.join("shell-semicolon").exists());
     }
+    client.cancel().await?;
+    Ok(())
+}
+
+const ARBITRARY_EXECUTION: (&str, &str) = ("MAVEN_ALLOW_ARBITRARY_EXECUTION", "true");
+
+/// A wrapper that records the arguments of its last run.
+const ARGUMENT_RECORDING_WRAPPER: &str =
+    "#!/bin/sh\n: > argv.bin\nfor arg do printf '%s\\0' \"$arg\" >> argv.bin; done\n";
+
+fn recorded_arguments(project: &Path) -> Result<Vec<String>> {
+    Ok(std::fs::read_to_string(project.join("argv.bin"))?
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect())
+}
+
+async fn run_maven_with(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    project: &Path,
+    argv: &[&str],
+) -> std::result::Result<rmcp::model::CallToolResult, rmcp::ServiceError> {
+    client
+        .call_tool(
+            CallToolRequestParams::new("run_maven").with_arguments(arguments(json!({
+                "project_path": project.display().to_string(),
+                "arguments": argv
+            }))),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn arbitrary_maven_applies_the_network_and_repository_settings() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap();
+    std::fs::write(project.join("mvnw"), ARGUMENT_RECORDING_WRAPPER)?;
+    let repository = format!(
+        "-Dmaven.repo.local={}",
+        project
+            .join("execution-repository")
+            .canonicalize()?
+            .display()
+    );
+    let allowed = [
+        "clean",
+        "verify",
+        "install",
+        "dependency:tree",
+        "-DskipTests",
+        "-Pcustom",
+        "-pl",
+        "core",
+        "-am",
+        "-fae",
+    ];
+
+    let client = server.connect().await?;
+    let result = structured(run_maven_with(&client, project, &allowed).await?);
+    assert_eq!(result["status"], "success", "{result:#}");
+    let mut expected = vec!["--offline", repository.as_str()];
+    expected.extend(allowed);
+    assert_eq!(recorded_arguments(project)?, expected);
+    client.cancel().await?;
+
+    let (client, _) = server
+        .connect_with_limits(&[("MAVEN_EXECUTION_NETWORK", "true")])
+        .await?;
+    let result = structured(run_maven_with(&client, project, &["compile"]).await?);
+    assert_eq!(result["status"], "success", "{result:#}");
+    assert_eq!(
+        recorded_arguments(project)?,
+        [repository.as_str(), "compile"]
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn arbitrary_maven_refuses_new_roots_and_programs_without_the_opt_in() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap();
+    std::fs::write(project.join("mvnw"), ARGUMENT_RECORDING_WRAPPER)?;
+    let client = server.connect().await?;
+
+    for (argv, rejected) in [
+        (&["-f", "other/pom.xml"][..], "-f"),
+        (&["--file=other/pom.xml"], "--file=other/pom.xml"),
+        (&["-s", "settings.xml"], "-s"),
+        (&["--settings", "settings.xml"], "--settings"),
+        (&["-gs", "settings.xml"], "-gs"),
+        (
+            &["--global-settings=settings.xml"],
+            "--global-settings=settings.xml",
+        ),
+        (&["-t", "toolchains.xml"], "-t"),
+        (&["--toolchains", "toolchains.xml"], "--toolchains"),
+        (&["-af", "options.txt", "compile"], "-af"),
+        (&["--at-file", "options.txt", "compile"], "--at-file"),
+        (&["--at-file=options.txt"], "--at-file=options.txt"),
+        (
+            &["-Dmaven.repo.local=/tmp/other"],
+            "-Dmaven.repo.local=/tmp/other",
+        ),
+        (
+            &["-D", "maven.repo.local=/tmp/other"],
+            "maven.repo.local=/tmp/other",
+        ),
+        (
+            &["-Dmaven.ext.class.path=x.jar"],
+            "-Dmaven.ext.class.path=x.jar",
+        ),
+        (&["compile", "exec:exec"], "exec:exec"),
+        (&["antrun:run"], "antrun:run"),
+        (&["install:install-file"], "install:install-file"),
+        (&["deploy"], "deploy"),
+        (&["deploy:deploy-file"], "deploy:deploy-file"),
+        (&["exec:3.5.0:exec"], "exec:3.5.0:exec"),
+        (&["deploy-custom:publish"], "deploy-custom:publish"),
+        (
+            &["-Dmaven.user.home=/tmp/empty", "compile"],
+            "-Dmaven.user.home=/tmp/empty",
+        ),
+    ] {
+        let error = run_maven_with(&client, project, argv)
+            .await
+            .expect_err("a refused argument must be a protocol error")
+            .to_string();
+        assert_contains_all(&error, &["-32602", "MAVEN_ALLOW_ARBITRARY_EXECUTION=true"]);
+        assert!(
+            error.contains(&format!("argument {rejected:?}"))
+                || error.contains(&format!("argument \\\"{rejected}\\\"")),
+            "{argv:?}: {error}"
+        );
+        assert!(!project.join("argv.bin").exists(), "{argv:?} reached Maven");
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_invalid_arbitrary_execution_setting_stops_the_server() -> Result<()> {
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_maven-mcp"))
+        .env("MAVEN_ALLOW_ARBITRARY_EXECUTION", "yes")
+        .env("MAVEN_MCP_INDEX_CACHE", "false")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await?;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("MAVEN_ALLOW_ARBITRARY_EXECUTION must be true, false, 1, or 0")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_uncached_wrapper_distribution_needs_the_network() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap();
+    std::fs::write(project.join("mvnw"), "#!/bin/sh\ntouch child-started\n")?;
+    std::fs::write(
+        project.join(".mvn/wrapper/maven-wrapper.properties"),
+        "distributionUrl=https://example.invalid/apache-maven-3.9.9-bin.zip\n",
+    )?;
+    let user_home = tempfile::tempdir()?;
+    let user_home_path = user_home.path().display().to_string();
+    let limits = [("MAVEN_USER_HOME", user_home_path.as_str())];
+
+    let (client, _) = server.connect_with_limits(&limits).await?;
+    let error = run_maven_with(&client, project, &["compile"])
+        .await
+        .expect_err("an uncached distribution must fail")
+        .to_string();
+    assert_contains_all(
+        &error,
+        &["distribution is not cached", "MAVEN_EXECUTION_NETWORK=true"],
+    );
+    assert!(!project.join("child-started").exists());
+    client.cancel().await?;
+
+    let (client, _) = server
+        .connect_with_limits(&[limits[0], ("MAVEN_EXECUTION_NETWORK", "true")])
+        .await?;
+    let result = structured(run_maven_with(&client, project, &["compile"]).await?);
+    assert_eq!(result["status"], "success", "{result:#}");
+    assert!(project.join("child-started").exists());
     client.cancel().await?;
     Ok(())
 }
@@ -2502,7 +2693,7 @@ async fn other_classpath_failures_state_a_category_and_a_next_step() -> Result<(
             &[][..],
             [
                 "Category: maven_error.",
-                "[\"--offline\",\"dependency:build-classpath\"]",
+                "run_maven with arguments [\"dependency:build-classpath\"] to see",
             ],
         ),
         (

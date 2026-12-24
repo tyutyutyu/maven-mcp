@@ -28,6 +28,7 @@ fn execution(network_enabled: bool, repository: bool) -> MavenExecutionConfig {
         max_output_bytes: 1,
         max_results: 1,
         network_enabled,
+        allow_arbitrary_execution: false,
         java_environment: JavaEnvironment::Inherit,
     }
 }
@@ -169,17 +170,48 @@ fn every_category_is_an_internal_error_with_one_next_step_without_local_paths() 
 }
 
 #[test]
-fn suggested_run_maven_arguments_follow_the_network_policy_and_repository() {
-    let offline = ClasspathFailure::MavenError.next_step(&execution(false, true));
+fn restricted_run_maven_suggestions_leave_the_host_settings_to_the_server() {
+    let restricted = execution(false, true);
+    for failure in [
+        ClasspathFailure::MavenError,
+        ClasspathFailure::MalformedOutput,
+        ClasspathFailure::UnresolvedReactorSibling,
+        ClasspathFailure::OfflineArtifactMissing,
+    ] {
+        let step = failure.next_step(&restricted);
+        assert!(!step.contains("--offline"), "{step}");
+        assert!(!step.contains("-Dmaven.repo.local="), "{step}");
+    }
+    let go_offline = ClasspathFailure::OfflineArtifactMissing.next_step(&restricted);
+    assert!(go_offline.contains("outside this server"), "{go_offline}");
+    assert!(
+        go_offline.contains("MAVEN_EXECUTION_REPO_PATH"),
+        "{go_offline}"
+    );
+}
+
+#[test]
+fn unrestricted_run_maven_suggestions_follow_the_network_policy_and_repository() {
+    let unrestricted = |network_enabled, repository| MavenExecutionConfig {
+        allow_arbitrary_execution: true,
+        ..execution(network_enabled, repository)
+    };
+    let offline = ClasspathFailure::MavenError.next_step(&unrestricted(false, true));
     assert!(
         offline.contains("[\"--offline\",\"dependency:build-classpath\"]"),
         "{offline}"
     );
     assert!(offline.contains("-Dmaven.repo.local="), "{offline}");
-    let online = ClasspathFailure::MavenError.next_step(&execution(true, false));
+    let online = ClasspathFailure::MavenError.next_step(&unrestricted(true, false));
     assert!(
         online.contains("[\"dependency:build-classpath\"]"),
         "{online}"
     );
     assert!(!online.contains("-Dmaven.repo.local="), "{online}");
+    let go_offline =
+        ClasspathFailure::OfflineArtifactMissing.next_step(&unrestricted(false, false));
+    assert!(
+        go_offline.contains("run_maven with arguments [\"dependency:go-offline\"]"),
+        "{go_offline}"
+    );
 }

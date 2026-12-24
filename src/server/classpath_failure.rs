@@ -49,20 +49,29 @@ impl ClasspathFailure {
 
     /// One sentence. It names settings and tool calls, never a local path.
     fn next_step(self, execution: &MavenExecutionConfig) -> String {
-        // `run_maven` injects no flags, so the suggested arguments carry them.
-        let repository = if execution.execution_repository.is_some() {
+        // Restricted `run_maven` applies the host's settings itself and refuses the repository
+        // property; with arbitrary execution it injects nothing, so the arguments carry them.
+        let unrestricted = execution.allow_arbitrary_execution;
+        let repository = if unrestricted && execution.execution_repository.is_some() {
             ", adding \"-Dmaven.repo.local=<directory of MAVEN_EXECUTION_REPO_PATH>\""
         } else {
             ""
         };
-        let offline = if execution.network_enabled {
-            ""
-        } else {
+        let offline = if unrestricted && !execution.network_enabled {
             "\"--offline\","
+        } else {
+            ""
+        };
+        let go_offline = if unrestricted {
+            format!("run_maven with arguments [\"dependency:go-offline\"]{repository}")
+        } else if execution.execution_repository.is_some() {
+            "outside this server, with the directory of MAVEN_EXECUTION_REPO_PATH as maven.repo.local".to_owned()
+        } else {
+            "outside this server".to_owned()
         };
         match self {
             Self::OfflineArtifactMissing => format!(
-                "For a trusted project, set MAVEN_EXECUTION_NETWORK=true in the MCP server environment and restart the server, or fill the local repository once online with dependency:go-offline (run_maven with arguments [\"dependency:go-offline\"]{repository})."
+                "For a trusted project, set MAVEN_EXECUTION_NETWORK=true in the MCP server environment and restart the server, or fill the local repository once online with dependency:go-offline ({go_offline})."
             ),
             Self::UnresolvedReactorSibling => format!(
                 "Build and install the sibling modules by calling run_maven with arguments [\"install\",\"-DskipTests\"]{repository}, then retry."

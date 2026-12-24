@@ -237,6 +237,8 @@ pub struct MavenExecutionConfig {
     pub max_output_bytes: usize,
     pub max_results: usize,
     pub network_enabled: bool,
+    /// Whether `run_maven` forwards its arguments unchanged, without the restrictions.
+    pub allow_arbitrary_execution: bool,
     pub java_environment: JavaEnvironment,
 }
 
@@ -249,6 +251,8 @@ pub struct ProjectExecutionConfig {
     pub max_output_bytes: usize,
     pub max_results: usize,
     pub network_enabled: bool,
+    /// Whether `run_maven` forwards its arguments unchanged, without the restrictions.
+    pub allow_arbitrary_execution: bool,
     pub java_environment: JavaEnvironment,
 }
 
@@ -262,6 +266,7 @@ impl ProjectExecutionConfig {
             max_output_bytes: config.max_output_bytes,
             max_results: config.max_results,
             network_enabled: config.network_enabled,
+            allow_arbitrary_execution: config.allow_arbitrary_execution,
             java_environment: config.java_environment.clone(),
         }
     }
@@ -343,7 +348,7 @@ impl Config {
 /// Variables that configure only this server's own limits, logging, cache and stats. They
 /// are removed from every Maven child, so they cannot change a Maven result and never take
 /// part in the persisted classpath identity, even when it digests every other variable.
-pub const SERVER_ONLY_ENVIRONMENT: [&str; 19] = [
+pub const SERVER_ONLY_ENVIRONMENT: [&str; 20] = [
     "MAX_RESULTS",
     "MAX_SOURCE_BYTES",
     "MAX_PROJECT_INDEXES",
@@ -359,6 +364,7 @@ pub const SERVER_ONLY_ENVIRONMENT: [&str; 19] = [
     "MAX_MCP_RESPONSE_BYTES",
     "MAX_MCP_RESULT_CACHE_BYTES",
     "MAVEN_TIMEOUT_SECONDS",
+    "MAVEN_ALLOW_ARBITRARY_EXECUTION",
     "MAVEN_MCP_INDEX_CACHE",
     "MAVEN_MCP_CACHE_DIR",
     "MAVEN_MCP_RUNTIME_DIR",
@@ -414,6 +420,7 @@ fn maven_execution_from_env(use_jenv: bool) -> Result<MavenExecutionConfig> {
         max_output_bytes: positive_env("MAX_MAVEN_OUTPUT_BYTES", DEFAULT_MAX_MAVEN_OUTPUT_BYTES)?,
         max_results: positive_env("MAX_RESULTS", DEFAULT_MAX_RESULTS)?,
         network_enabled: boolean_env("MAVEN_EXECUTION_NETWORK")?,
+        allow_arbitrary_execution: boolean_env("MAVEN_ALLOW_ARBITRARY_EXECUTION")?,
         java_environment: java_environment_from_env(use_jenv)?,
     })
 }
@@ -469,12 +476,18 @@ fn boolean_env(name: &str) -> Result<bool> {
 }
 
 fn boolean_env_or(name: &str, default: bool) -> Result<bool> {
-    match env::var(name) {
-        Ok(value) if value.eq_ignore_ascii_case("true") || value == "1" => Ok(true),
-        Ok(value) if value.eq_ignore_ascii_case("false") || value == "0" => Ok(false),
-        Ok(_) => bail!("{name} must be true, false, 1, or 0"),
-        Err(env::VarError::NotPresent) => Ok(default),
-        Err(error) => Err(error).with_context(|| format!("cannot read {name}")),
+    parse_boolean(name, env::var_os(name).as_deref(), default)
+}
+
+/// `default` when the variable is unset, otherwise its value, which must be a boolean.
+fn parse_boolean(name: &str, value: Option<&std::ffi::OsStr>, default: bool) -> Result<bool> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    match value.to_str() {
+        Some(value) if value.eq_ignore_ascii_case("true") || value == "1" => Ok(true),
+        Some(value) if value.eq_ignore_ascii_case("false") || value == "0" => Ok(false),
+        _ => bail!("{name} must be true, false, 1, or 0"),
     }
 }
 

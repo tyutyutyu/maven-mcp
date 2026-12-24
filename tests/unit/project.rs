@@ -506,6 +506,18 @@ fn write_executable(path: &Path, script: &str) {
     fs::remove_file(staged).unwrap();
 }
 
+/// Names a local file as the wrapper's distribution, so that the wrapper needs no download.
+fn write_wrapper_properties(root: &Path) {
+    let distribution = root.join(".mvn/wrapper/maven.zip");
+    fs::create_dir_all(root.join(".mvn/wrapper")).unwrap();
+    fs::write(&distribution, "").unwrap();
+    fs::write(
+        root.join(".mvn/wrapper/maven-wrapper.properties"),
+        format!("distributionUrl=file://{}", distribution.display()),
+    )
+    .unwrap();
+}
+
 fn wrapper_project(script: &str) -> (TempDir, ProjectExecutionConfig) {
     let root = TempDir::new().unwrap();
     write_pom(
@@ -517,12 +529,7 @@ fn wrapper_project(script: &str) -> (TempDir, ProjectExecutionConfig) {
     write_pom(&root.path().join("core/pom.xml"), "core", "jar", &[]);
     write_pom(&root.path().join("apps/pom.xml"), "apps", "pom", &["web"]);
     write_pom(&root.path().join("apps/web/pom.xml"), "web", "war", &[]);
-    fs::create_dir_all(root.path().join(".mvn/wrapper")).unwrap();
-    fs::write(
-        root.path().join(".mvn/wrapper/maven-wrapper.properties"),
-        "distributionUrl=https://example.invalid/maven.zip",
-    )
-    .unwrap();
+    write_wrapper_properties(root.path());
     write_executable(&root.path().join("mvnw"), script);
     let repository = root.path().join("execution-repository");
     fs::create_dir(&repository).unwrap();
@@ -534,6 +541,7 @@ fn wrapper_project(script: &str) -> (TempDir, ProjectExecutionConfig) {
         max_output_bytes: 4096,
         max_results: 100,
         network_enabled: false,
+        allow_arbitrary_execution: false,
         java_environment: JavaEnvironment::Inherit,
     };
     (root, config)
@@ -577,6 +585,7 @@ fn selects_an_absolute_system_maven_without_a_wrapper() {
         max_output_bytes: 1024,
         max_results: 100,
         network_enabled: false,
+        allow_arbitrary_execution: false,
         java_environment: JavaEnvironment::Inherit,
     };
 
@@ -592,12 +601,7 @@ fn rejects_module_paths_outside_the_configured_root() {
     let outside = parent.path().join("outside");
     write_pom(&root.join("pom.xml"), "root", "pom", &["../outside"]);
     write_pom(&outside.join("pom.xml"), "outside", "jar", &[]);
-    fs::create_dir_all(root.join(".mvn/wrapper")).unwrap();
-    fs::write(
-        root.join(".mvn/wrapper/maven-wrapper.properties"),
-        "distributionUrl=unused",
-    )
-    .unwrap();
+    write_wrapper_properties(&root);
     write_executable(&root.join("mvnw"), "#!/bin/sh\nexit 0\n");
     let config = ProjectExecutionConfig {
         project_root: root,
@@ -607,6 +611,7 @@ fn rejects_module_paths_outside_the_configured_root() {
         max_output_bytes: 1024,
         max_results: 100,
         network_enabled: false,
+        allow_arbitrary_execution: false,
         java_environment: JavaEnvironment::Inherit,
     };
 
@@ -2413,6 +2418,7 @@ fn rediscovery_rereads_the_reactor_and_keeps_the_last_focused_test_state() {
                 max_output_bytes: config.max_output_bytes,
                 max_results: config.max_results,
                 network_enabled: config.network_enabled,
+                allow_arbitrary_execution: config.allow_arbitrary_execution,
                 java_environment: config.java_environment.clone(),
             },
             Arc::new(Semaphore::new(1)),
