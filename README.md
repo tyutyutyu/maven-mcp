@@ -402,9 +402,10 @@ Project inspection and execution use the same request `project_path`:
   `success`, `failure` or `skipped`; `test` and `verify` also return
   [structured test results](#test-reports).
 - `list_maven_test_classes`, `run_maven_test`,
-  `get_last_maven_test_failures` – focused unit (Surefire) and integration
-  (Failsafe) test execution and structured failures; see
-  [Test reports](#test-reports).
+  `get_last_maven_test_failures` – test class listing (see
+  [Test class listing](#test-class-listing)), focused unit (Surefire) and
+  integration (Failsafe) test execution and structured failures (see
+  [Test reports](#test-reports)).
 - `get_effective_pom`, `get_dependency_tree`, `get_maven_classpath` – structured
   project and dependency diagnostics resolved by Maven.
 - `explain_dependency_resolution` – ties selected and omitted dependency
@@ -1545,6 +1546,76 @@ Previous effective POM output is cleared before execution, and temporary output
 is removed on success, failure, timeout or request cancellation.
 Native execution is not a sandbox: Maven plugins and tests run with the local
 user's permissions.
+
+### Test class listing
+
+`list_maven_test_classes` lists the test classes of the root project and its
+reactor modules without starting Maven:
+
+```json
+{
+  "tool": "list_maven_test_classes",
+  "arguments": {
+    "project_path": "/work/trusted-projects/team-a/service",
+    "module": "core",
+    "query": "order",
+    "limit": 20
+  }
+}
+```
+
+```json
+{
+  "results": [
+    "org.example.OrderServiceTest",
+    "org.example.OrderServiceTest$Totals"
+  ],
+  "source": "classes",
+  "truncated": false
+}
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `module` | An exact selector from `inspect_maven_project.modules`: only that module's own test classes, not those of its child modules. |
+| `query` | A case-insensitive substring of the class name. |
+| `limit` | The maximum number of classes; defaults to and is capped by `MAX_RESULTS`. |
+
+`results` is in ascending order. `truncated: true` means that more classes match,
+so the list is a partial result. Files and directories that cannot be read are
+skipped and counted in `skipped_entries`, which is absent when nothing was
+skipped.
+
+`source` says where the names come from, decided module by module:
+
+- `classes` – the classfiles in `target/test-classes`. Nested classes use `$`
+  (`OrderServiceTest$Totals`), and Kotlin tests have their declared class names.
+- `files` – the paths of the `.java` and `.kt` files below `src/test/java` and
+  `src/test/kotlin`, used where a module has no compiled test classes. This list
+  also holds helper classes, holds no nested class, and names a Kotlin file
+  rather than the classes it declares.
+- `mixed` – some listed modules have compiled test classes and others do not.
+
+In compiled classes, a class is listed when:
+
+- the name of its outermost class matches a Surefire default include (`Test*`,
+  `*Test`, `*Tests`, `*TestCase`), and it is neither abstract nor an interface;
+- a top-level class declares or inherits a JUnit 4, JUnit Jupiter or TestNG
+  test, has `@Nested` tests, extends JUnit 3's `junit.framework.TestCase`, or is
+  a `@RunWith` or `@Suite` class. Inheritance is followed through the compiled
+  classes of the reactor only: tests that a class inherits only from a
+  dependency class are not recognised. Inherited `@Nested` tests count only when
+  the base class is in the module's own compiled test classes;
+- a nested class is annotated with `@Nested`, or declares a JUnit 4 or TestNG
+  test.
+
+A top-level classfile that cannot be parsed is listed when its name matches.
+Tests that only composed (meta-)annotations or other engines mark are not
+recognised, and the include and exclude settings of the POM are not evaluated.
+The compiled classes are read as they are: run `test_compile` to include new
+tests. Removing deleted tests reliably needs a clean test compilation, for
+example `run_maven` with the arguments `clean` and `test-compile`. Like [report locations](#report-locations), a
+relocated build or test output directory is not found, so the file list is used.
 
 ### Test reports
 

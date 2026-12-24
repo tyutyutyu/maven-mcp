@@ -38,7 +38,7 @@ use crate::project::{
     DependencyResolutionStatus, DependencyScope, DependencyTreeResult, EffectivePomResult,
     FocusedTestInvocation, FocusedTestResult, LastTestFailures, LifecyclePhase, MavenBuildOutcome,
     MavenBuildResult, MavenClasspathResult, MavenInvocation, MavenLifecycleResult, MavenOutputMode,
-    MavenProject, MavenRunResult, MavenRunner, TestKind, UnusableExecutable,
+    MavenProject, MavenRunResult, MavenRunner, TestClassList, TestKind, UnusableExecutable,
     canonical_project_root,
 };
 use crate::project_cache::{
@@ -84,6 +84,24 @@ pub struct ProjectPathRequest {
         description = "Absolute Maven project root containing pom.xml; its canonical path must be inside a trusted directory tree"
     )]
     project_path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TestClassListRequest {
+    #[schemars(
+        description = "Absolute Maven project root containing pom.xml; its canonical path must be inside a trusted directory tree"
+    )]
+    project_path: String,
+    #[schemars(
+        description = "Optional exact selector from inspect_maven_project.modules; lists that module's own test classes, not those of its child modules"
+    )]
+    module: Option<String>,
+    #[schemars(description = "Optional case-insensitive substring of the class name")]
+    query: Option<String>,
+    #[schemars(
+        description = "Maximum number of classes; defaults to and is capped by MAX_RESULTS"
+    )]
+    limit: Option<usize>,
 }
 
 /// Outcome of a completed refresh. Failures are MCP errors, never this type.
@@ -2232,18 +2250,28 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "List Java and Kotlin test classes under the canonical project root and its reactor modules"
+        description = "List Java and Kotlin test classes under the canonical project root and its reactor modules, filtered by module and name; compiled test classes are preferred (tests Surefire recognises, nested classes included), source file names are the fallback, source says which was used and truncated marks a partial result"
     )]
     async fn list_maven_test_classes(
         &self,
-        Parameters(request): Parameters<ProjectPathRequest>,
-    ) -> Result<Json<Results<String>>, ErrorData> {
+        Parameters(request): Parameters<TestClassListRequest>,
+    ) -> Result<Json<TestClassList>, ErrorData> {
         let runner = self.runner_for(&request.project_path)?;
-        self.blocking(move || runner.test_classes())
-            .await?
-            .map(Results::from)
-            .map(Json)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+        if let Some(module) = request.module.as_deref() {
+            runner
+                .require_module(module)
+                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        }
+        self.blocking(move || {
+            runner.test_classes(
+                request.module.as_deref(),
+                request.query.as_deref(),
+                request.limit,
+            )
+        })
+        .await?
+        .map(Json)
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
     }
 
     #[tool(

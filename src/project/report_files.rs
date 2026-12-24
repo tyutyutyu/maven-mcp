@@ -112,7 +112,7 @@ pub(super) fn jacoco_reports(
 
 /// `directory/relative` with its metadata, or `None` when it does not exist or any component
 /// of `relative` is a symbolic link.
-fn unlinked(directory: &Path, relative: &str) -> Result<Option<(PathBuf, Metadata)>> {
+pub(super) fn unlinked(directory: &Path, relative: &str) -> Result<Option<(PathBuf, Metadata)>> {
     let mut path = directory.to_owned();
     let mut found = None;
     for component in Path::new(relative).components() {
@@ -125,7 +125,7 @@ fn unlinked(directory: &Path, relative: &str) -> Result<Option<(PathBuf, Metadat
             {
                 return Ok(None);
             }
-            Err(error) => return Err(error).context("cannot read report directory"),
+            Err(error) => return Err(error).context("cannot read build directory"),
         }
     }
     Ok(found.map(|metadata| (path, metadata)))

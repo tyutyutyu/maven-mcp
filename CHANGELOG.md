@@ -113,6 +113,16 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- **Behavior change:** `list_maven_test_classes` reads the compiled classes in
+  `target/test-classes` when a module has them: it lists nested classes
+  (`Outer$Inner`), Kotlin tests under their declared names and only the classes
+  that match the Surefire default includes and hold JUnit or TestNG tests, so
+  helper classes are gone. Other modules are still listed from their test source
+  files. The tool takes optional `module`, `query` and `limit` arguments, is
+  capped by `MAX_RESULTS`, and its result adds `source` (`classes`, `files` or
+  `mixed`), `truncated` and, when something could not be read, `skipped_entries`;
+  an unreadable entry no longer fails the call. See "Test class listing" in
+  `README.md`.
 - **Behavior change:** test and JaCoCo reports are read only from the `target`
   report directories of the root project and its reactor modules, no longer from
   every directory below the project root. Reports in a relocated build or output

@@ -33,10 +33,12 @@ mod coverage_selection;
 mod report_files;
 mod run_trace;
 mod stack_frames;
+mod test_classes;
 
 use coverage_selection::{CoverageClass, CoverageOwner, LoadedReport};
 use run_trace::{MavenOperation, MavenRunTrace, RunFailure};
 use stack_frames::{ProjectFrame, ReactorSources};
+pub use test_classes::{TestClassList, TestClassSource};
 
 const JENV_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(10);
 /// A `-Dtest` value that matches no class, so an integration-test run executes no unit test.
@@ -1323,37 +1325,31 @@ impl MavenRunner {
         )
     }
 
-    pub fn test_classes(&self) -> Result<Vec<String>> {
-        let mut classes = BTreeSet::new();
-        for entry in WalkDir::new(&self.root).follow_links(false) {
-            let entry = entry.context("cannot read project test sources")?;
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if !matches!(
-                path.extension().and_then(|value| value.to_str()),
-                Some("java" | "kt")
-            ) {
-                continue;
-            }
-            let Some(relative) = test_source_relative(path) else {
-                continue;
-            };
-            let canonical = path.canonicalize()?;
-            if !canonical.starts_with(&self.root) {
-                bail!("test source escaped project_path");
-            }
-            let mut class_name = relative
-                .with_extension("")
-                .to_string_lossy()
-                .replace(['/', '\\'], ".");
-            class_name = class_name.trim_matches('.').to_owned();
-            if !class_name.is_empty() {
-                classes.insert(class_name);
-            }
-        }
-        Ok(classes.into_iter().collect())
+    /// The test classes of the project or of one reactor module, filtered by a
+    /// case-insensitive `query` and cut at `limit`, which `MAX_RESULTS` caps. Blocking.
+    pub fn test_classes(
+        &self,
+        module: Option<&str>,
+        query: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<TestClassList> {
+        let selected = module
+            .map(|module| {
+                self.require_module(module)?;
+                let directory = self.root.join(module).canonicalize();
+                let directory = directory.context("cannot read the selected module")?;
+                if !directory.starts_with(&self.root) {
+                    bail!("module path escapes project_path");
+                }
+                Ok(directory)
+            })
+            .transpose()?;
+        let filter = test_classes::TestClassFilter {
+            module: selected.as_deref(),
+            query,
+            limit: limit.unwrap_or(self.max_results).clamp(1, self.max_results),
+        };
+        test_classes::list(&self.root, &self.report_directories(), &filter)
     }
 
     pub async fn effective_pom(&self, module: Option<&str>) -> EffectivePomResult {
@@ -1988,17 +1984,7 @@ impl MavenRunner {
             )));
         }
         if let Some(module) = module {
-            if !self
-                .project
-                .modules
-                .iter()
-                .any(|candidate| candidate.selector == module)
-            {
-                bail!(
-                    "unknown reactor module: {module}; {}",
-                    self.available_modules()
-                );
-            }
+            self.require_module(module)?;
             arguments.push(OsString::from("--projects"));
             arguments.push(OsString::from(module));
             if also_make {
@@ -2008,6 +1994,18 @@ impl MavenRunner {
             bail!("also_make requires a selected module");
         }
         Ok(arguments)
+    }
+
+    /// Fails unless `module` is the exact selector of a reactor module.
+    pub fn require_module(&self, module: &str) -> Result<()> {
+        let mut modules = self.project.modules.iter();
+        if !modules.any(|candidate| candidate.selector == module) {
+            bail!(
+                "unknown reactor module: {module}; {}",
+                self.available_modules()
+            );
+        }
+        Ok(())
     }
 
     /// The module selectors a request may name, capped at `MAX_RESULTS`.
@@ -2825,16 +2823,6 @@ fn focused_test_selector(invocation: &FocusedTestInvocation) -> Result<String> {
         );
     }
     Ok(test_class.to_owned())
-}
-
-fn test_source_relative(path: &Path) -> Option<PathBuf> {
-    let components = path.components().collect::<Vec<_>>();
-    let start = components.windows(3).position(|window| {
-        window[0].as_os_str() == "src"
-            && window[1].as_os_str() == "test"
-            && matches!(window[2].as_os_str().to_str(), Some("java" | "kotlin"))
-    })? + 3;
-    Some(components[start..].iter().collect())
 }
 
 #[derive(Debug, Deserialize, Default)]

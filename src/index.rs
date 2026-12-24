@@ -3491,7 +3491,7 @@ fn directory_file_names(root: &Path) -> Result<Vec<String>> {
 
 /// Resolves an entry name inside a class directory without leaving it: every component must
 /// be a plain name, and the resolved file must still be a regular file below the root.
-fn directory_entry_path(root: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn directory_entry_path(root: &Path, name: &str) -> Option<PathBuf> {
     let relative = Path::new(name);
     if name.is_empty()
         || !relative
@@ -4140,7 +4140,7 @@ fn generic_signature(attributes: &[AttributeInfo<'_>]) -> Option<String> {
         })
 }
 
-fn annotation_names(attributes: &[AttributeInfo<'_>]) -> Vec<String> {
+pub(crate) fn annotation_names(attributes: &[AttributeInfo<'_>]) -> Vec<String> {
     let mut names = attributes
         .iter()
         .flat_map(|attribute| match &attribute.data {
