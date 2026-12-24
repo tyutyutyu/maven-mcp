@@ -297,8 +297,9 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 When adding a tool or changing a public tool contract, update all of the
 following together:
 
-1. The request/output type and tool description in `src/server.rs`, using the
-   README terminology.
+1. The request/output type, tool description and tool annotations in
+   `src/server.rs`, using the README terminology. A description of a tool that
+   returns third-party artifact content says that the content is untrusted.
 2. The indexing or search logic and its unit tests.
 3. The expected tool-name list, `outputSchema`, and lifecycle checks in
    `tests/mcp_interface.rs`.

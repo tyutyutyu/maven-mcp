@@ -107,6 +107,14 @@ becomes the GitHub Release notes.
   `timed_out` fields carry a description. `reactor_summary[].status` is now a
   documented closed enum (`success`, `failure`, `skipped`) with the same string
   values.
+- Every tool publishes MCP tool annotations in `tools/list`: `run_maven` is
+  destructive and open-world, `run_maven_lifecycle`, `run_maven_test` and
+  `refresh_maven_project` are not read-only, and every other tool is read-only.
+  The descriptions of `get_artifact_pom`, `get_class_source`,
+  `get_declaration_source`, `get_jar_entry`, `search_jar_content`,
+  `search_providers` and `search_source` say that the returned content is
+  untrusted third-party data. See "Tool annotations and untrusted content" in
+  `README.md`.
 - Structured test failures carry `exception_type`, a bounded and redacted
   `stack_trace`, the `location` and `module` of the first project frame, and
   `duration_ms`, also when the report has no failure message.
