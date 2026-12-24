@@ -1684,6 +1684,7 @@ fn log_build_finished(summary: &BuildSummary) {
         unique_class_count = summary.stats.unique_class_count,
         artifact_count = summary.stats.artifact_count,
         skipped_classes = summary.stats.skipped_classes,
+        skipped_oversized_classes = summary.stats.skipped_oversized_classes,
         classpath_entries = summary.classpath_entries,
         persisted_classpath = summary.persisted_classpath,
         records_reused = summary.records_reused,
@@ -1824,7 +1825,7 @@ fn unindexed_classpath_message(unindexed: &[UnindexedClasspathEntry]) -> String 
 #[tool_router(router = tool_router)]
 impl MavenMcpServer {
     #[tool(
-        description = "Return statistics of the lazy project index, which the first index-dependent request of the canonical project root builds; skipped_classes counts class files that could not be read or parsed",
+        description = "Return statistics of the lazy project index, which the first index-dependent request of the canonical project root builds; skipped_classes counts class files that could not be read or parsed, and skipped_oversized_classes those of them above MAX_SOURCE_BYTES",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -1999,7 +2000,7 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "Describe classfile API metadata without requiring a sources JAR, including hierarchy, members, generic signatures, and annotations",
+        description = "Describe classfile API metadata without requiring a sources JAR, including class kind, hierarchy, record components, sealed permits, member classes, members, throws clauses, generic signatures, and annotations",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2025,7 +2026,7 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "Diagnose the read-only local state of one Maven artifact without exposing absolute paths or credentials",
+        description = "Diagnose the read-only local state of one Maven artifact without exposing absolute paths or credentials, including the number of class files above MAX_SOURCE_BYTES in each binary JAR",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2039,10 +2040,13 @@ impl MavenMcpServer {
         validate_exact_coordinate(&request.coordinate)
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         let repository = self.artifact_repository_for(&request.project_path)?;
-        self.blocking(move || MavenIndex::artifact_health_at(&repository, &request.coordinate))
-            .await?
-            .map(Json)
-            .map_err(artifact_lookup_error)
+        let max_source_bytes = self.config.max_source_bytes;
+        self.blocking(move || {
+            MavenIndex::artifact_health_at(&repository, &request.coordinate, max_source_bytes)
+        })
+        .await?
+        .map(Json)
+        .map_err(artifact_lookup_error)
     }
 
     #[tool(
@@ -2067,7 +2071,7 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "Compare the public and protected class API of two exact local versions of one Maven artifact read from the local repository, independent of the project classpath",
+        description = "Compare the public and protected class API of two exact local versions of one Maven artifact read from the local repository, independent of the project classpath, including modifier, sealed permits and throws changes",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

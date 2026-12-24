@@ -76,7 +76,8 @@ agent-specific development rules.
 - `tests/support/mod.rs`: deterministic temporary Maven fixture repository and a
   real child-process STDIO test server.
 - `tests/fixtures/classfiles/`: checked-in `javac --release 8, 17, 21, 25` and
-  Kotlin output (sources, class files, one JAR per set) that the unit and STDIO
+  Kotlin output (sources, class files, one JAR per set), plus two versions of a
+  small API (`api-v1`, `api-v2`) for comparisons, that the unit and STDIO
   tests index; `support::install_classfile_corpus` puts the JARs into the fixture
   repository. Regenerate with `scripts/compile-classfile-corpus.sh` (JDK 25 or
   newer, optionally `kotlinc`) after changing a source; CI never compiles it.

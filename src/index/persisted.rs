@@ -187,6 +187,7 @@ struct StoredRecord {
     class_facts: Vec<StoredClassFacts>,
     providers: Vec<StoredProvider>,
     skipped_classes: usize,
+    skipped_oversized_classes: usize,
 }
 
 /// Encodes a freshly built record; `None` when it must not be persisted because an input
@@ -228,6 +229,7 @@ pub(super) fn persistable(
             })
             .collect(),
         skipped_classes: record.skipped_classes,
+        skipped_oversized_classes: record.skipped_oversized_classes,
     };
     match encode_payload(&stored) {
         Ok(payload) => Some(PersistableRecord {
@@ -375,6 +377,7 @@ fn into_record(stored: StoredRecord, path: &Path, identity: &JarIdentity) -> Jar
             })
             .collect(),
         skipped_classes: stored.skipped_classes,
+        skipped_oversized_classes: stored.skipped_oversized_classes,
     }
 }
 

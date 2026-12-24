@@ -8007,3 +8007,78 @@ async fn a_corrupt_classfile_is_reported_as_a_skipped_class() -> Result<()> {
     client.cancel().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn classes_above_the_size_limit_are_counted_by_stats_and_diagnosis() -> Result<()> {
+    let server = TestServer::start_with_api_corpus_project().await?;
+    let project = server.project_path().unwrap().display().to_string();
+    // The fixture's `MAX_SOURCE_BYTES` of 1024 excludes the three records of the corpus API.
+    let (client, _) = server.connect_with_limits(&[UNPAGED]).await?;
+
+    let stats = call(&client, "index_stats", json!({"project_path": project})).await?;
+    assert_eq!(stats["skipped_oversized_classes"], 3, "{stats}");
+    assert_eq!(stats["skipped_classes"], 3, "{stats}");
+
+    let health = call(
+        &client,
+        "diagnose_artifact",
+        json!({"project_path": project, "coordinate": "org.corpus:corpus-api:1"}),
+    )
+    .await?;
+    let jar = health["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["file_name"] == "corpus-api-1.jar")
+        .unwrap();
+    assert_eq!(jar["skipped_oversized_classes"], 3, "{health}");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_jar_is_diagnosed_under_its_own_archive_budget() -> Result<()> {
+    let server = TestServer::start_with_api_corpus_project().await?;
+    let project = server.project_path().unwrap().display().to_string();
+    let directory = server
+        .project_path()
+        .unwrap()
+        .join("execution-repository/org/corpus/corpus-api/1");
+    std::fs::copy(
+        directory.join("corpus-api-1.jar"),
+        directory.join("corpus-api-1-tests.jar"),
+    )?;
+    // Each copy has 15 archive entries: either one fits the budget, both together do not.
+    let (client, _) = server
+        .connect_with_limits(&[UNPAGED, ("MAX_INDEX_ENTRIES", "20")])
+        .await?;
+
+    let health = call(
+        &client,
+        "diagnose_artifact",
+        json!({"project_path": project, "coordinate": "org.corpus:corpus-api:1"}),
+    )
+    .await?;
+    let counts = health["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|file| file["kind"] == "jar")
+        .map(|file| {
+            (
+                file["file_name"].as_str().unwrap(),
+                file["skipped_oversized_classes"].as_u64(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        counts,
+        [
+            ("corpus-api-1-tests.jar", Some(3)),
+            ("corpus-api-1.jar", Some(3)),
+        ],
+        "{health}"
+    );
+    client.cancel().await?;
+    Ok(())
+}

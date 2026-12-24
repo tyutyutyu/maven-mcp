@@ -9,14 +9,30 @@ becomes the GitHub Release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- `describe_class` takes the `visibility` and `modifiers` of a nested class from
+  its `InnerClasses` attribute, so a `protected` or `private` nested class is no
+  longer reported as `public` or `package_private`, and a static one is marked
+  `static`.
+
 ### Added
 
+- `describe_class` reports the class `kind`, `record_components`,
+  `permitted_subclasses`, `nest_host`, the declared member classes
+  (`inner_classes`) and the `throws` clauses of methods and constructors.
+- `compare_artifact_api` reports visibility, `static`, `final` and `abstract`
+  changes, changed `permits` lists and changed `throws` clauses in the new
+  `changes` list of a changed class. See "API changes" in `README.md`.
+- `index_stats`, the statistics of `refresh_maven_project`,
+  `maven-mcp stats --json` and, per binary JAR, `diagnose_artifact` report
+  `skipped_oversized_classes`: the class files above `MAX_SOURCE_BYTES`.
 - `index_stats`, the statistics of `refresh_maven_project` and
   `maven-mcp stats --json` report `skipped_classes`: the class files that could
   not be read or parsed and are therefore missing from hierarchy, reference and
   service provider search. Each affected JAR logs one `skipped_class` warning
-  instead of dropping them silently. The on-disk index cache format is now 5
-  (`index-v5.sqlite3`), so existing caches are rebuilt once on first use.
+  instead of dropping them silently. The on-disk index cache format is now 6
+  (`index-v6.sqlite3`), so existing caches are rebuilt once on first use.
 - Native STDIO MCP server for request-scoped Maven project inspection. Every
   repository- or project-dependent tool takes an explicit absolute
   `project_path`; Maven-backed operations require its canonical project root to

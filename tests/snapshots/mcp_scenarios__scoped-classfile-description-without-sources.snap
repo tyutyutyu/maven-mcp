@@ -16,10 +16,14 @@ expression: execution.response
         "entry_count": 2
       },
       "class_file_version": 61,
+      "kind": "class",
       "visibility": "public",
       "modifiers": [],
       "super_class": "java.lang.Object",
       "interfaces": [],
+      "record_components": [],
+      "permitted_subclasses": [],
+      "inner_classes": [],
       "constructors": [],
       "methods": [],
       "fields": [

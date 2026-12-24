@@ -47,6 +47,13 @@ for release in ${RELEASES}; do
   publish "java${release}"
 done
 
+# Two versions of one small API, so that tests can compare them.
+for version in v1 v2; do
+  mapfile -t files < <(find "${SOURCES}/api-${version}" -name '*.java' | LC_ALL=C sort)
+  javac --release 17 -encoding UTF-8 -d "${work}/api-${version}" "${files[@]}"
+  publish "api-${version}"
+done
+
 if command -v kotlinc >/dev/null; then
   mapfile -t files < <(find "${SOURCES}/kotlin" -name '*.kt' | LC_ALL=C sort)
   kotlinc -jvm-target 1.8 -module-name corpus -d "${work}/kotlin" "${files[@]}"
