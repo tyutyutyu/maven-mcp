@@ -26,6 +26,22 @@ fn default_config_is_not_bound_to_repository_or_project_root() {
         Duration::from_secs(DEFAULT_MAVEN_TIMEOUT_SECONDS as u64)
     );
     assert_eq!(config.execution.java_environment, JavaEnvironment::Inherit);
+    assert!(!config.execution.allow_arbitrary_execution);
+}
+
+#[test]
+fn arbitrary_execution_is_an_explicit_server_only_opt_in() {
+    let name = "MAVEN_ALLOW_ARBITRARY_EXECUTION";
+    let parse = |value: Option<&str>| parse_boolean(name, value.map(std::ffi::OsStr::new), false);
+
+    assert!(!parse(None).unwrap());
+    assert!(parse(Some("true")).unwrap() && parse(Some("1")).unwrap());
+    assert!(!parse(Some("FALSE")).unwrap() && !parse(Some("0")).unwrap());
+    for invalid in ["", "yes", "on", "true "] {
+        let error = parse(Some(invalid)).unwrap_err().to_string();
+        assert!(error.contains(name), "{invalid:?}: {error}");
+    }
+    assert!(SERVER_ONLY_ENVIRONMENT.contains(&name));
 }
 
 #[test]

@@ -66,8 +66,10 @@ Out of scope are documented limits of the design:
 
 - Maven plugins, tests and build scripts run with the local user's permissions;
   native Maven execution is not a sandbox;
-- `run_maven` arguments such as `-f` or `--settings` may point outside the
-  trusted project, and goals such as `deploy` may publish artifacts;
+- under `MAVEN_ALLOW_ARBITRARY_EXECUTION=true`, `run_maven` arguments such as
+  `-f` or `--settings` may point outside the trusted project, and goals such as
+  `deploy` may publish artifacts; without it, the rejected argument list is not a
+  sandbox against other plugins or the project's build configuration;
 - secrets without a recognizable key, header or token format, which
   pattern-based redaction cannot detect;
 - vulnerabilities in Maven, the JDK, an MCP host or a third-party dependency

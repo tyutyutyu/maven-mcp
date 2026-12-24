@@ -113,6 +113,21 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- **Breaking:** `run_maven` no longer passes every argument unchanged. The new
+  `MAVEN_ALLOW_ARBITRARY_EXECUTION` setting is `false` by default: the server
+  adds `--offline` (unless `MAVEN_EXECUTION_NETWORK=true`) and
+  `-Dmaven.repo.local` (when `MAVEN_EXECUTION_REPO_PATH` is set) and rejects
+  arguments that select another POM, settings, toolchains, local repository,
+  Maven extension, Maven user home or working directory, the Maven 4 options
+  file (`-af`, `--at-file`), quoted arguments, and `exec`, `antrun`,
+  `install:install-file` and deploy goals. Set
+  `MAVEN_ALLOW_ARBITRARY_EXECUTION=true` to restore the earlier pass-through, or
+  `MAVEN_EXECUTION_NETWORK=true` if only downloads are needed. See "Arbitrary
+  Maven goals and arguments" in `README.md`.
+- **Breaking:** while `MAVEN_EXECUTION_NETWORK` is not `true`, a Maven Wrapper
+  whose distribution is not cached now fails the call instead of downloading it.
+  Run `./mvnw --version` in the project once while online, or set
+  `MAVEN_EXECUTION_NETWORK=true`. See "Maven Wrapper bootstrap" in `README.md`.
 - **Behavior change:** `list_maven_test_classes` reads the compiled classes in
   `target/test-classes` when a module has them: it lists nested classes
   (`Outer$Inner`), Kotlin tests under their declared names and only the classes

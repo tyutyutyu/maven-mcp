@@ -176,7 +176,10 @@ impl TestServer {
                 .env("RUST_LOG", "maven_mcp=warn")
                 .env("MAVEN_MCP_CACHE_DIR", self.index_cache.path())
                 .env("MAVEN_MCP_INDEX_CACHE", "false")
-                .env_remove("MAVEN_EXECUTABLE");
+                .env_remove("MAVEN_EXECUTABLE")
+                .env_remove("MAVEN_EXECUTION_NETWORK")
+                .env_remove("MAVEN_ALLOW_ARBITRARY_EXECUTION")
+                .env_remove("MVNW_REPOURL");
             if let (Some(trusted_directory), Some(project_path)) =
                 (&self.trusted_project_directory, &self.project_path)
             {
@@ -313,6 +316,17 @@ fn write_java_asserting_wrapper(project_path: &Path, java_home: &Path) -> Result
     )
 }
 
+/// Names a local file as the wrapper's distribution, so that the wrapper needs no download.
+fn write_wrapper_properties(root: &Path) -> Result<()> {
+    let distribution = root.join(".mvn/wrapper/maven.zip");
+    std::fs::write(&distribution, "")?;
+    std::fs::write(
+        root.join(".mvn/wrapper/maven-wrapper.properties"),
+        format!("distributionUrl=file://{}", distribution.display()),
+    )?;
+    Ok(())
+}
+
 fn write_executable(path: &Path, contents: &str) -> Result<()> {
     std::fs::create_dir_all(path.parent().context("executable parent")?)?;
     std::fs::write(path, contents)?;
@@ -389,10 +403,7 @@ fn fixture_project(root: &Path, include_inspection_fixtures: bool) -> Result<()>
         "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId><artifactId>fixture-project</artifactId><version>1.0</version><packaging>jar</packaging></project>",
     )?;
     std::fs::create_dir_all(root.join(".mvn/wrapper"))?;
-    std::fs::write(
-        root.join(".mvn/wrapper/maven-wrapper.properties"),
-        "distributionUrl=https://example.invalid/maven.zip",
-    )?;
+    write_wrapper_properties(root)?;
     // Helper-only projection of tests/fixtures/dependency_tree.txt (other branches pruned).
     // Captured using Apache Maven 3.9.9, maven-dependency-plugin 3.8.1:
     // mvn -s settings.xml -B -ntp -Dmaven.repo.local=<fixture-repository>
@@ -1074,10 +1085,7 @@ impl BenchmarkProject {
             project_path.join("pom.xml"),
             "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId><artifactId>benchmark-fixture</artifactId><version>1.0</version></project>",
         )?;
-        std::fs::write(
-            project_path.join(".mvn/wrapper/maven-wrapper.properties"),
-            "distributionUrl=https://example.invalid/maven.zip",
-        )?;
+        write_wrapper_properties(&project_path)?;
         let wrapper = project_path.join("mvnw");
         std::fs::write(
             &wrapper,

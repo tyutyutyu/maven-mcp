@@ -55,6 +55,10 @@ agent-specific development rules.
 - `src/server/result_store.rs`: the bounded, project-scoped, process-local store
   of oversized tool results (16 results, byte budget, 300 s sliding TTL up to 1800 s,
   oldest first).
+- `src/project/argument_policy.rs`: the arguments that `run_maven` rejects unless
+  arbitrary execution is allowed.
+- `src/project/wrapper_distribution.rs`: whether the Maven Wrapper can start
+  without a download while the network is disabled.
 - `src/project/report_files.rs`: finds the Surefire, Failsafe and JaCoCo reports in the
   conventional `target` locations of the reactor modules.
 - `src/project/coverage_selection.rs`: decides which JaCoCo reports count for which module
@@ -182,11 +186,13 @@ Java-selection flag are:
 - `MAVEN_EXECUTABLE`, optional absolute path of the Maven binary; required only when
   the project has no valid executable Maven Wrapper.
 - `MAVEN_EXECUTION_REPO_PATH`, optional existing writable Maven local repository
-  for structured Maven execution and exact artifact inspection (artifact
-  inspection otherwise reads `$HOME/.m2/repository`). `run_maven` requires an
-  explicit `-Dmaven.repo.local` argument to select it.
-- `MAVEN_EXECUTION_NETWORK`, default `false`; when `true`, structured lifecycle,
-  test and diagnostic tools omit `--offline`. `run_maven` never injects the flag.
+  for Maven execution and exact artifact inspection (artifact inspection
+  otherwise reads `$HOME/.m2/repository`).
+- `MAVEN_EXECUTION_NETWORK`, default `false`; when `true`, Maven-backed tools omit
+  `--offline` and the Maven Wrapper may download its distribution.
+- `MAVEN_ALLOW_ARBITRARY_EXECUTION`, default `false`; `true`, `false`, `1` or `0`.
+  When `true`, `run_maven` passes its arguments unchanged: nothing is rejected
+  and neither `--offline` nor `-Dmaven.repo.local` is added.
 - `MAX_MCP_RESPONSE_BYTES`, default: `12288`; must be a positive integer large
   enough for a `deferred_result` marker and a one-character page (startup check).
 - `MAX_MCP_RESULT_CACHE_BYTES`, default: `67108864`; must be a positive integer.
@@ -376,18 +382,26 @@ scripts/run-inspector.sh --cli --method tools/list
   stay a closed allowlist (`compile`, `test-compile`, `test`, `verify`).
 - Native Maven execution is not a sandbox; plugins and tests run with the local
   user's permissions.
-- `run_maven` accepts an exact ordered `arguments` array without a goal or option
-  allowlist. Pass each string directly to the shared runner without shell parsing
-  or injected flags; only NUL bytes are invalid OS arguments. Empty arrays and
-  empty strings are valid. Its response is `MavenRunResult`, not the
-  lifecycle-specific `MavenLifecycleResult`.
+- `run_maven` accepts an exact ordered `arguments` array and passes each string
+  directly to the shared runner without shell parsing; only NUL bytes are invalid
+  OS arguments. Empty arrays and empty strings are valid. Its response is
+  `MavenRunResult`, not the lifecycle-specific `MavenLifecycleResult`.
+- Every Maven child gets the operator's network and execution-repository
+  settings. Without `MAVEN_ALLOW_ARBITRARY_EXECUTION=true`, `run_maven` puts them
+  before the caller's arguments and rejects, as invalid params, arguments that
+  change the resolution roots, run programs or publish
+  (`src/project/argument_policy.rs`). A new spelling that Maven accepts for a
+  rejected option or goal is a policy bypass. With the opt-in, the arguments are
+  forwarded unchanged.
+- While the network is disabled, a Maven Wrapper starts only when it needs no
+  download (`src/project/wrapper_distribution.rs`), checked at runner discovery
+  and before every start.
 - The general tool must retain trust authorization, shared serialization, Java
-  selection, timeout, output limits/redaction and process-group cleanup. Maven
-  options may select alternate POM/settings paths outside the trusted root;
-  directory trust authorizes startup and does not sandbox subsequent execution.
-- Offline, batch-mode and execution-repository defaults belong to the existing
-  structured tools. `run_maven` forwards only the supplied arguments; callers
-  explicitly select these options when needed.
+  selection, timeout, output limits/redaction and process-group cleanup. The
+  argument policy is not a sandbox; directory trust authorizes startup and does
+  not confine subsequent execution.
+- Batch mode and `--no-transfer-progress` belong to the existing structured
+  tools.
 - EOF, SIGINT, and SIGTERM must stop the server and every active Maven process
   group without leaving an orphan.
 

@@ -29,6 +29,7 @@ fn execution_config() -> MavenExecutionConfig {
         max_output_bytes: 1024,
         max_results: 10,
         network_enabled: false,
+        allow_arbitrary_execution: false,
         java_environment: JavaEnvironment::Inherit,
     }
 }
@@ -42,7 +43,13 @@ fn project(artifact_id: &str) -> (TempDir, PathBuf, Arc<MavenRunner>) {
     )
     .unwrap();
     fs::create_dir_all(root.join(".mvn/wrapper")).unwrap();
-    fs::write(root.join(".mvn/wrapper/maven-wrapper.properties"), "").unwrap();
+    let distribution = root.join(".mvn/wrapper/maven.zip");
+    fs::write(&distribution, "").unwrap();
+    fs::write(
+        root.join(".mvn/wrapper/maven-wrapper.properties"),
+        format!("distributionUrl=file://{}", distribution.display()),
+    )
+    .unwrap();
     fs::write(root.join("mvnw"), "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(root.join("mvnw"), fs::Permissions::from_mode(0o755)).unwrap();
     let runner = MavenRunner::discover_canonical_with_permit(

@@ -29,16 +29,19 @@ use walkdir::WalkDir;
 use crate::config::{JavaEnvironment, MavenExecutionConfig, ProjectExecutionConfig};
 use crate::redaction::{redact_properties, redact_sensitive_values};
 
+mod argument_policy;
 mod coverage_selection;
 mod report_files;
 mod run_trace;
 mod stack_frames;
 mod test_classes;
+mod wrapper_distribution;
 
 use coverage_selection::{CoverageClass, CoverageOwner, LoadedReport};
 use run_trace::{MavenOperation, MavenRunTrace, RunFailure};
 use stack_frames::{ProjectFrame, ReactorSources};
 pub use test_classes::{TestClassList, TestClassSource};
+use wrapper_distribution::WrapperEnvironment;
 
 const JENV_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(10);
 /// A `-Dtest` value that matches no class, so an integration-test run executes no unit test.
@@ -941,6 +944,7 @@ pub struct MavenRunner {
     network_enabled: bool,
     java_environment: JavaEnvironment,
     execution_repository: Option<PathBuf>,
+    allow_arbitrary_execution: bool,
     permit: Arc<Semaphore>,
     last_test_result: Arc<RwLock<Option<FocusedTestResult>>>,
     /// Estimated heap size of `last_test_result`, readable without awaiting its lock.
@@ -960,6 +964,7 @@ impl MavenRunner {
                 max_output_bytes: config.max_output_bytes,
                 max_results: config.max_results,
                 network_enabled: config.network_enabled,
+                allow_arbitrary_execution: config.allow_arbitrary_execution,
                 java_environment: config.java_environment.clone(),
             },
         )
@@ -982,8 +987,12 @@ impl MavenRunner {
         if !root.is_dir() || !root.join("pom.xml").is_file() {
             bail!("project_path must contain a root pom.xml");
         }
-        let executable = select_executable(&root, config.maven_executable.as_deref())
-            .map_err(UnusableExecutable)?;
+        let executable = select_executable(
+            &root,
+            config.maven_executable.as_deref(),
+            config.network_enabled,
+        )
+        .map_err(UnusableExecutable)?;
         let (project, reactor_coordinates) =
             discover_project(&root, matches!(executable, MavenExecutable::Wrapper(_)))?;
         let execution_repository = config
@@ -1002,6 +1011,7 @@ impl MavenRunner {
             network_enabled: config.network_enabled,
             java_environment: config.java_environment.clone(),
             execution_repository,
+            allow_arbitrary_execution: config.allow_arbitrary_execution,
             permit,
             last_test_result: Arc::new(RwLock::new(None)),
             last_test_result_bytes: Arc::new(AtomicU64::new(0)),
@@ -1102,12 +1112,25 @@ impl MavenRunner {
         if arguments.iter().any(|argument| argument.contains('\0')) {
             bail!("Maven arguments must not contain NUL bytes");
         }
-        Ok(self
-            .execute(
-                MavenOperation::Arguments,
-                arguments.iter().map(OsString::from).collect(),
-            )
-            .await)
+        let arguments = self.arbitrary_arguments(arguments)?;
+        Ok(self.execute(MavenOperation::Arguments, arguments).await)
+    }
+
+    /// The caller's arguments unchanged when the host allows arbitrary execution; otherwise
+    /// the allowed ones behind the host's network and repository settings, which come first so
+    /// that no caller option can consume them.
+    fn arbitrary_arguments(&self, arguments: &[String]) -> Result<Vec<OsString>> {
+        let mut enforced = Vec::new();
+        if !self.allow_arbitrary_execution {
+            if let Some(argument) = argument_policy::denied_argument(arguments) {
+                bail!(
+                    "run_maven rejected the argument {argument:?}: it can change the resolution roots, run programs or publish artifacts. The operator can allow it by setting MAVEN_ALLOW_ARBITRARY_EXECUTION=true in the MCP server environment and restarting the server."
+                );
+            }
+            enforced = self.policy_arguments();
+        }
+        enforced.extend(arguments.iter().map(OsString::from));
+        Ok(enforced)
     }
 
     /// Runs the allowlisted lifecycle phase; the phases that run tests also return the test
@@ -1974,15 +1997,7 @@ impl MavenRunner {
             OsString::from("--batch-mode"),
             OsString::from("--no-transfer-progress"),
         ];
-        if !self.network_enabled {
-            arguments.push(OsString::from("--offline"));
-        }
-        if let Some(repository) = &self.execution_repository {
-            arguments.push(OsString::from(format!(
-                "-Dmaven.repo.local={}",
-                repository.display()
-            )));
-        }
+        arguments.extend(self.policy_arguments());
         if let Some(module) = module {
             self.require_module(module)?;
             arguments.push(OsString::from("--projects"));
@@ -1994,6 +2009,21 @@ impl MavenRunner {
             bail!("also_make requires a selected module");
         }
         Ok(arguments)
+    }
+
+    /// The arguments that apply the host's network and repository settings to a Maven run.
+    fn policy_arguments(&self) -> Vec<OsString> {
+        let mut arguments = Vec::new();
+        if !self.network_enabled {
+            arguments.push(OsString::from("--offline"));
+        }
+        if let Some(repository) = &self.execution_repository {
+            arguments.push(OsString::from(format!(
+                "-Dmaven.repo.local={}",
+                repository.display()
+            )));
+        }
+        arguments
     }
 
     /// Fails unless `module` is the exact selector of a reactor module.
@@ -2031,10 +2061,13 @@ impl MavenRunner {
 
     fn validated_executable(&self) -> Result<&Path> {
         let executable = self.executable.path().canonicalize()?;
-        if matches!(self.executable, MavenExecutable::Wrapper(_))
-            && !executable.starts_with(&self.root)
-        {
-            bail!("Maven wrapper escaped the configured project root");
+        if matches!(self.executable, MavenExecutable::Wrapper(_)) {
+            if !executable.starts_with(&self.root) {
+                bail!("Maven wrapper escaped the configured project root");
+            }
+            if !self.network_enabled {
+                wrapper_distribution::require_cached(&self.root, &WrapperEnvironment::inherited())?;
+            }
         }
         if !is_executable(&executable)? {
             bail!("selected Maven executable is not executable");
@@ -2554,12 +2587,19 @@ impl std::error::Error for UnusableExecutable {
     }
 }
 
-fn select_executable(root: &Path, configured: Option<&Path>) -> Result<MavenExecutable> {
+fn select_executable(
+    root: &Path,
+    configured: Option<&Path>,
+    network_enabled: bool,
+) -> Result<MavenExecutable> {
     let wrapper = root.join("mvnw");
     if wrapper.is_file()
         && root.join(".mvn/wrapper/maven-wrapper.properties").is_file()
         && is_executable(&wrapper)?
     {
+        if !network_enabled {
+            wrapper_distribution::require_cached(root, &WrapperEnvironment::inherited())?;
+        }
         return Ok(MavenExecutable::Wrapper(wrapper));
     }
     let configured = configured.context(
