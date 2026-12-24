@@ -85,6 +85,34 @@ impl TestServer {
         Ok(server)
     }
 
+    /// A project whose classpath is the checked-in `javac` and `kotlinc` corpus, installed by
+    /// [`install_classfile_corpus`].
+    pub async fn start_with_classfile_corpus_project() -> Result<Self> {
+        Self::start_with_installed_classpath(install_classfile_corpus).await
+    }
+
+    /// A project whose only classpath JAR holds one intact and one corrupt classfile, installed
+    /// by [`install_corrupt_classfile_jar`].
+    pub async fn start_with_corrupt_classfile_project() -> Result<Self> {
+        Self::start_with_installed_classpath(|repository| {
+            Ok(vec![install_corrupt_classfile_jar(repository)?])
+        })
+        .await
+    }
+
+    async fn start_with_installed_classpath(
+        install: impl FnOnce(&Path) -> Result<Vec<PathBuf>>,
+    ) -> Result<Self> {
+        let server = Self::start_with_project().await?;
+        let project_path = server
+            .project_path
+            .as_ref()
+            .context("test server has no project")?;
+        let classpath = install(&project_path.join("execution-repository"))?;
+        install_controlled_wrapper(project_path, &classpath)?;
+        Ok(server)
+    }
+
     pub async fn start_with_jenv_project() -> Result<Self> {
         let mut server = Self::start_with_project().await?;
         server.jenv_root = Some(fixture_jenv_root()?);
@@ -225,7 +253,7 @@ impl TestServer {
 
     /// The SQLite database of this server's on-disk index cache.
     pub fn index_cache_database(&self) -> PathBuf {
-        self.index_cache.path().join("index-v4.sqlite3")
+        self.index_cache.path().join("index-v5.sqlite3")
     }
 
     /// Replaces the source entries of the project-scoped `org.libs:helper:2.0` artifact.
@@ -643,6 +671,63 @@ fn fixture_execution_repository(root: &Path, include_inspection_fixtures: bool) 
         )?;
     }
     Ok(())
+}
+
+/// The corpus JARs of `tests/fixtures/classfiles/jars/` as repository artifact, version and
+/// file name; all of them belong to the group `org.corpus`.
+const CORPUS_JARS: [(&str, &str, &str); 5] = [
+    ("corpus-java", "8", "corpus-java8.jar"),
+    ("corpus-java", "17", "corpus-java17.jar"),
+    ("corpus-java", "21", "corpus-java21.jar"),
+    ("corpus-java", "25", "corpus-java25.jar"),
+    ("corpus-kotlin", "1.0", "corpus-kotlin.jar"),
+];
+
+fn classfile_corpus() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classfiles")
+}
+
+fn corpus_artifact(repository: &Path, artifact: &str, version: &str) -> Result<PathBuf> {
+    let directory = repository.join(format!("org/corpus/{artifact}/{version}"));
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(
+        directory.join(format!("{artifact}-{version}.pom")),
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.corpus</groupId><artifactId>{artifact}</artifactId><version>{version}</version></project>"
+        ),
+    )?;
+    Ok(directory.join(format!("{artifact}-{version}.jar")))
+}
+
+/// Installs the compiled corpus into `repository` as `org.corpus:corpus-java:{8,17,21,25}` and
+/// `org.corpus:corpus-kotlin:1.0` and returns the installed JARs.
+pub fn install_classfile_corpus(repository: &Path) -> Result<Vec<PathBuf>> {
+    CORPUS_JARS
+        .iter()
+        .map(|(artifact, version, file)| {
+            let jar = corpus_artifact(repository, artifact, version)?;
+            std::fs::copy(classfile_corpus().join("jars").join(file), &jar)
+                .with_context(|| format!("cannot install the corpus JAR {file}"))?;
+            Ok(jar)
+        })
+        .collect()
+}
+
+/// Installs `org.corpus:corpus-corrupt:1.0`: the corpus `Greeter` and, as `Box`, only the first
+/// half of its classfile, which no parser accepts.
+pub fn install_corrupt_classfile_jar(repository: &Path) -> Result<PathBuf> {
+    let classes = classfile_corpus().join("compiled/java17/org/corpus");
+    let intact = std::fs::read(classes.join("Greeter.class"))?;
+    let truncated = std::fs::read(classes.join("Box.class"))?;
+    let jar = corpus_artifact(repository, "corpus-corrupt", "1.0")?;
+    write_jar(
+        &jar,
+        &[
+            ("org/corpus/Box.class", &truncated[..truncated.len() / 2]),
+            ("org/corpus/Greeter.class", &intact),
+        ],
+    )?;
+    Ok(jar)
 }
 
 type JarEntries<'a> = Vec<(&'a str, &'a [u8])>;

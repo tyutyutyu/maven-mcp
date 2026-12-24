@@ -1683,6 +1683,7 @@ fn log_build_finished(summary: &BuildSummary) {
         class_count = summary.stats.class_count,
         unique_class_count = summary.stats.unique_class_count,
         artifact_count = summary.stats.artifact_count,
+        skipped_classes = summary.stats.skipped_classes,
         classpath_entries = summary.classpath_entries,
         persisted_classpath = summary.persisted_classpath,
         records_reused = summary.records_reused,
@@ -1823,7 +1824,7 @@ fn unindexed_classpath_message(unindexed: &[UnindexedClasspathEntry]) -> String 
 #[tool_router(router = tool_router)]
 impl MavenMcpServer {
     #[tool(
-        description = "Return statistics of the lazy project index, which the first index-dependent request of the canonical project root builds",
+        description = "Return statistics of the lazy project index, which the first index-dependent request of the canonical project root builds; skipped_classes counts class files that could not be read or parsed",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
