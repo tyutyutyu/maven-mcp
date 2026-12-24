@@ -11,20 +11,9 @@ use anyhow::Result;
 use rmcp::model::CallToolRequestParams;
 use serde_json::{Map, Value, json};
 use support::TestServer;
-
-fn arguments(value: Value) -> Map<String, Value> {
-    value
-        .as_object()
-        .expect("tool arguments must be a JSON object")
-        .clone()
-}
-
-fn structured(result: rmcp::model::CallToolResult) -> Value {
-    assert_eq!(result.is_error, Some(false));
-    result
-        .structured_content
-        .expect("tool should return structured content")
-}
+use support::calls::{
+    Client, SECRET_MARKER, arguments, assert_no_secret_or_host_path, call, call_error, structured,
+};
 
 async fn overlapping_report_calls(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
@@ -3499,24 +3488,6 @@ async fn classfile_tools_agree_on_the_effective_multi_release_variant() -> Resul
     Ok(())
 }
 
-type Client = rmcp::service::RunningService<rmcp::RoleClient, ()>;
-
-async fn call(client: &Client, tool: &str, value: Value) -> Result<Value> {
-    Ok(structured(
-        client
-            .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments(value)))
-            .await?,
-    ))
-}
-
-async fn call_error(client: &Client, tool: &str, value: Value) -> String {
-    client
-        .call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments(value)))
-        .await
-        .expect_err("the tool call must fail")
-        .to_string()
-}
-
 async fn class_names(client: &Client, project: &Path, query: &str) -> Result<BTreeSet<String>> {
     let found = call(
         client,
@@ -5592,14 +5563,6 @@ async fn warm_index_validation_runs_as_heavy_work() -> Result<()> {
 
     client.cancel().await?;
     Ok(())
-}
-
-const SECRET_MARKER: &str = "synthetic-secret-marker";
-
-fn assert_no_secret_or_host_path(value: &Value, project: &Path) {
-    let text = value.to_string();
-    assert!(!text.contains(SECRET_MARKER), "{text}");
-    assert!(!text.contains(project.to_string_lossy().as_ref()), "{text}");
 }
 
 #[tokio::test]
