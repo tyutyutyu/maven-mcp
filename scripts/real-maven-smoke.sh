@@ -2,7 +2,8 @@
 # Opt-in smoke test against a real, pinned Apache Maven. It is not part of
 # scripts/test-pyramid.sh: the prepare step needs network access once, and the
 # test itself then runs Maven offline against an isolated copy of the prepared
-# repository. Neither step reads ~/.m2 or the user's Maven settings.
+# repository. Neither step reads ~/.m2 or the user's Maven settings. The
+# scheduled "Real Maven" workflow runs this script too.
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,15 +18,24 @@ readonly CACHE_DIR="${PROJECT_ROOT}/target/real-maven-smoke"
 readonly MAVEN_HOME="${CACHE_DIR}/apache-maven-${MAVEN_VERSION}"
 readonly PLUGIN_REPOSITORY="${CACHE_DIR}/plugin-repository"
 readonly SETTINGS="${CACHE_DIR}/settings.xml"
+readonly COMPILED_PROJECT="${PROJECT_ROOT}/tests/fixtures/real_maven"
+readonly REPORT="${PROJECT_ROOT}/target/mcp-test-report/real-maven-smoke.md"
 
 usage() {
-  echo "Usage: scripts/real-maven-smoke.sh [--refresh]" >&2
+  echo "Usage: scripts/real-maven-smoke.sh [--prepare | --refresh]" >&2
+  echo "  --prepare  only prepare the pinned Maven and plugin repository (online)" >&2
   echo "  --refresh  delete and re-prepare the pinned Maven and plugin repository" >&2
 }
 
 refresh=false
+prepare_only=false
+if (($# > 1)); then
+  usage
+  exit 2
+fi
 case "${1:-}" in
   "") ;;
+  --prepare) prepare_only=true ;;
   --refresh) refresh=true ;;
   *) usage; exit 2 ;;
 esac
@@ -70,8 +80,16 @@ fi
 
 printf '%s\n' '<settings/>' >"${SETTINGS}"
 
-if [[ ! -d "${PLUGIN_REPOSITORY}" ]]; then
-  # Resolve exactly the pinned plugins once, online, into a dedicated repository.
+# A repository that was prepared from other pins lacks artifacts that the offline
+# run needs, so the script and the POMs of the compiled project identify it.
+inputs="$(cat "${SCRIPT_DIR}/real-maven-smoke.sh" "${COMPILED_PROJECT}/pom.xml" \
+  "${COMPILED_PROJECT}"/*/pom.xml | sha512sum)"
+readonly STAMP="${PLUGIN_REPOSITORY}/.smoke-inputs"
+
+if [[ ! -f "${STAMP}" || "$(<"${STAMP}")" != "${inputs}" ]]; then
+  rm -rf "${PLUGIN_REPOSITORY}"
+  # Resolve exactly the pinned plugins and dependencies once, online, into a
+  # dedicated repository.
   seed="$(mktemp -d)"
   trap 'rm -rf "${seed}"' EXIT
   cat >"${seed}/pom.xml" <<POM
@@ -105,10 +123,33 @@ POM
     help:effective-pom "-Doutput=${seed}/effective-pom.xml" \
     dependency:tree -DoutputType=text -Dverbose \
     dependency:build-classpath)
+  # The compiled project runs its tests, which makes Surefire and JaCoCo resolve
+  # what they only load at run time. One of its tests fails on purpose.
+  cp -R "${COMPILED_PROJECT}" "${seed}/compiled"
+  echo "Real Maven smoke: preparing the compiled project; the test failure it prints is expected"
+  (cd "${seed}/compiled" && "${MAVEN_HOME}/bin/mvn" -s "${SETTINGS}" -B -ntp -q \
+    "-Dmaven.repo.local=${partial}" \
+    -Dmaven.test.failure.ignore=true \
+    verify \
+    help:evaluate -Dexpression=project.artifactId \
+    help:effective-pom "-Doutput=${seed}/compiled-effective-pom.xml" \
+    dependency:tree -DoutputType=text \
+    dependency:build-classpath)
+  printf '%s\n' "${inputs}" >"${partial}/.smoke-inputs"
   mv "${partial}" "${PLUGIN_REPOSITORY}"
 fi
 
+if [[ "${prepare_only}" == true ]]; then
+  echo "Real Maven smoke: prepared Apache Maven ${MAVEN_VERSION} and the plugin repository"
+  exit 0
+fi
+
+# The tests append every tool call and its result to the report.
+mkdir -p "$(dirname "${REPORT}")"
+rm -f "${REPORT}"
+
 echo "Real Maven smoke: Apache Maven ${MAVEN_VERSION}, ${java_version_line}"
+echo "Real Maven smoke report: ${REPORT}"
 MAVEN_MCP_SMOKE_MAVEN_HOME="${MAVEN_HOME}" \
   MAVEN_MCP_SMOKE_PLUGIN_REPOSITORY="${PLUGIN_REPOSITORY}" \
   MAVEN_MCP_SMOKE_SETTINGS="${SETTINGS}" \

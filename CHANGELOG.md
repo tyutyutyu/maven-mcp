@@ -118,6 +118,10 @@ becomes the GitHub Release notes.
 - Structured test failures carry `exception_type`, a bounded and redacted
   `stack_trace`, the `location` and `module` of the first project frame, and
   `duration_ms`, also when the report has no failure message.
+- A scheduled, non-required `Real Maven` GitHub Actions workflow runs the real
+  Maven smoke on JDK 17, 21 and 25. The smoke now also builds a two-module
+  JUnit 5 project and checks the test, lifecycle, coverage and `run_maven`
+  tools against it. See "Hosted CI" in `README.md`.
 
 ### Changed
 

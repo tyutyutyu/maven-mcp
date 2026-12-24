@@ -193,6 +193,44 @@ fn required_verify_check_passes_only_when_every_job_passes() -> Result<()> {
 }
 
 #[test]
+fn real_maven_smoke_runs_on_a_schedule_without_blocking_merges() -> Result<()> {
+    let workflow: Yaml = serde_yaml_ng::from_str(&read(".github/workflows/real-maven.yml")?)?;
+    // A push or pull request trigger would make the smoke part of the checks of a change.
+    let triggers = workflow["on"]
+        .as_mapping()
+        .context("triggers")?
+        .keys()
+        .filter_map(Yaml::as_str)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(triggers, BTreeSet::from(["schedule", "workflow_dispatch"]));
+    assert_eq!(workflow["permissions"]["contents"].as_str(), Some("read"));
+
+    let smoke = &workflow["jobs"]["smoke"];
+    let majors = smoke["strategy"]["matrix"]["java"]
+        .as_sequence()
+        .context("JDK matrix")?
+        .iter()
+        .filter_map(Yaml::as_u64)
+        .collect::<Vec<_>>();
+    assert_eq!(majors, [17, 21, 25]);
+    let script = read("scripts/real-maven-smoke.sh")?;
+    assert!(script.contains(r#"SUPPORTED_JAVA_MAJORS="17 21 25""#));
+    assert!(script.contains(r#"MAVEN_VERSION="3.9.9""#));
+    assert!(installs_the_pinned_toolchain(smoke));
+    assert!(step_commands(smoke).contains("scripts/real-maven-smoke.sh"));
+    for step in smoke["steps"].as_sequence().context("steps")? {
+        if let Some(uses) = step["uses"].as_str() {
+            let sha = uses.split_once('@').map_or("", |(_, sha)| sha);
+            assert!(
+                sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()),
+                "{uses} must be pinned to a commit SHA"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn node_tools_are_exactly_pinned_and_locked_with_integrity() -> Result<()> {
     let node_version = read(".node-version")?;
     assert!(is_exact_semver(node_version.trim()), "{node_version:?}");
