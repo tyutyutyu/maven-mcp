@@ -11,6 +11,12 @@ becomes the GitHub Release notes.
 
 ### Added
 
+- `index_stats`, the statistics of `refresh_maven_project` and
+  `maven-mcp stats --json` report `skipped_classes`: the class files that could
+  not be read or parsed and are therefore missing from hierarchy, reference and
+  service provider search. Each affected JAR logs one `skipped_class` warning
+  instead of dropping them silently. The on-disk index cache format is now 5
+  (`index-v5.sqlite3`), so existing caches are rebuilt once on first use.
 - Native STDIO MCP server for request-scoped Maven project inspection. Every
   repository- or project-dependent tool takes an explicit absolute
   `project_path`; Maven-backed operations require its canonical project root to
@@ -266,7 +272,7 @@ becomes the GitHub Release notes.
   results report the indexed binary name instead of the query spelling.
   `get_declaration_source` lists the declarations of a class whose sources JAR
   lacks its entry in `unresolved` with the new `reason` `source_entry_missing`
-  instead of returning nothing. The on-disk index cache format is now 2
+  instead of returning nothing. This raised the on-disk index cache format to 2
   (`index-v2.sqlite3`), so existing caches are rebuilt once on first use.
 - Source tools find the sources of classifier JARs. A classified JAR such as
   `artifact-1.0-jakarta.jar` used to look only for
@@ -275,8 +281,8 @@ becomes the GitHub Release notes.
   sources JAR and falls back to the plain one. A `tests` JAR now reads
   `artifact-1.0-test-sources.jar` instead of `artifact-1.0-tests-sources.jar`.
   `-test-sources.jar` and `-{classifier}-sources.jar` archives count as sources
-  JARs, not binary JARs, in `index_stats` and the search tools. The on-disk
-  index cache format is now 3 (`index-v3.sqlite3`), so existing caches are
+  JARs, not binary JARs, in `index_stats` and the search tools. This raised the
+  on-disk index cache format to 3 (`index-v3.sqlite3`), so existing caches are
   rebuilt once on first use.
 - A restarted MCP host reuses the persisted classpath instead of running
   `dependency:build-classpath` again. The classpath key digested the whole
@@ -290,6 +296,6 @@ becomes the GitHub Release notes.
   `README.md`). A stored classpath also records the variables its parent,
   imported BOM and dependency POMs outside the reactor reference as
   `${env.NAME}`, and is resolved again when one of them changes. `run_maven`, `run_maven_lifecycle` and `refresh_maven_project`
-  forget every stored classpath of the project. The on-disk index cache format
-  is now 4 (`index-v4.sqlite3`), so existing caches are rebuilt once on first
-  use.
+  forget every stored classpath of the project. This raised the on-disk index
+  cache format to 4 (`index-v4.sqlite3`), so existing caches are rebuilt once on
+  first use.

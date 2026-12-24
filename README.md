@@ -217,7 +217,8 @@ client's current working directory.
 
 The server exposes the following MCP tools:
 
-- `index_stats` – statistics for the request-scoped project index.
+- `index_stats` – statistics for the request-scoped project index, including
+  [`skipped_classes`](#skipped-class-files).
 - `search_classes` – returns every containing JAR for a partial or fully
   qualified class name.
 - `search_jars` – searches JARs by coordinate, artifact, version, filename, or
@@ -333,6 +334,21 @@ version of your project:
 - Version directories that are not canonical decimal numbers (for example `x`,
   `+11`, or `011`) or are below 9 are never selected.
 - `search_jar_entries` still lists the raw entries, including every versioned one.
+
+### Skipped class files
+
+A class file of a binary JAR or class directory that cannot be read or parsed (a
+corrupt entry, a format the classfile parser does not know, or a file larger than
+`MAX_SOURCE_BYTES`) does not fail the index. It contributes no hierarchy,
+reference or service provider facts, although `search_classes` and
+`list_jar_classes` still list it by its entry name. `index_stats` counts these
+files in `skipped_classes`; so do the statistics of `refresh_maven_project` and
+`maven-mcp stats --json`. A non-zero value therefore means that
+`search_type_hierarchy`, `search_class_references` and `search_providers` may
+miss results. Each affected JAR logs one warning with `reason=skipped_class`, the
+number of files and an `error_kind`, without class names or paths, when its index
+record is built; a record reused from the persistent cache keeps its count
+without a new warning. Sources JARs are not counted.
 
 ### Source entry resolution
 
@@ -686,7 +702,7 @@ Location and lifecycle:
 
 - Directory: `MAVEN_MCP_CACHE_DIR` when set (must be absolute), otherwise
   `$XDG_CACHE_HOME/maven-mcp/index` or `~/.cache/maven-mcp/index`. The directory
-  is made `0700` and the SQLite database `index-v4.sqlite3` is `0600`; it contains
+  is made `0700` and the SQLite database `index-v5.sqlite3` is `0600`; it contains
   local paths, class and entry names and the names (never the values) of the
   variables the model POMs reference, never source content. The file name carries
   the cache format, so an older or newer binary with another format never reads it.
@@ -704,7 +720,7 @@ Location and lifecycle:
   deleted and rebuilt automatically, and a damaged or mismatching entry is a miss
   that is rebuilt; none of these is ever served as a result. Rebuilding a damaged
   database is serialized between processes by an exclusive lock on the private
-  `index-v4.sqlite3.lock` file, which counts the rebuilds: a process deletes the
+  `index-v5.sqlite3.lock` file, which counts the rebuilds: a process deletes the
   database only when no other process rebuilt it since its own diagnosis, and
   creates the new schema before releasing the lock, so concurrent recoveries never
   delete each other's new database or its journal. A failed cache write only loses
@@ -771,7 +787,8 @@ the project:
     "source_jar_count": 17,
     "class_count": 18250,
     "unique_class_count": 18113,
-    "artifact_count": 42
+    "artifact_count": 42,
+    "skipped_classes": 0
   }
 }
 ```
@@ -1317,7 +1334,7 @@ human-readable text is not a stable interface. Parse the JSON instead:
           "state": "ready",
           "index": {
             "jar_count": 41, "source_jar_count": 3, "class_count": 9120,
-            "unique_class_count": 9050, "artifact_count": 41
+            "unique_class_count": 9050, "artifact_count": 41, "skipped_classes": 0
           },
           "estimated_bytes": 3080192,
           "classpath_entries": 43,
@@ -1329,7 +1346,7 @@ human-readable text is not a stable interface. Parse the JSON instead:
           "state": "not_indexed",
           "index": {
             "jar_count": 0, "source_jar_count": 0, "class_count": 0,
-            "unique_class_count": 0, "artifact_count": 0
+            "unique_class_count": 0, "artifact_count": 0, "skipped_classes": 0
           },
           "estimated_bytes": 0,
           "classpath_entries": null,
@@ -2861,6 +2878,21 @@ server and use a real MCP client. They can also be run separately:
 ```bash
 cargo test --test mcp_interface --locked
 ```
+
+The tests also index a checked-in corpus of real compiler output in
+`tests/fixtures/classfiles/`: `javac --release 8, 17, 21 and 25` sets (records,
+sealed types, nested and anonymous classes, lambdas, generics, annotations,
+`module-info`) and a Kotlin set. They check that every corpus class is listed,
+described and linked in hierarchy and reference search, and that no class is
+skipped. No compiler is needed to run them. After changing a corpus source,
+regenerate the class files and JARs with JDK 25 or newer (and `kotlinc` for the
+Kotlin set):
+
+```bash
+scripts/compile-classfile-corpus.sh
+```
+
+See [the corpus README](tests/fixtures/classfiles/README.md) for its layout.
 
 The integration contract verifies that all project-dependent tools require
 `project_path`, Maven-backed operations require a host-configured trusted

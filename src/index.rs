@@ -57,6 +57,9 @@ struct JarRecord {
     fact_strings: Vec<Arc<str>>,
     class_facts: Vec<IndexedClassFacts>,
     providers: Vec<IndexedProvider>,
+    /// Effective class files of this binary JAR that could not be read or parsed, so they
+    /// contribute no hierarchy, reference, or provider facts.
+    skipped_classes: usize,
 }
 
 impl JarRecord {
@@ -623,6 +626,11 @@ pub struct IndexStats {
     pub class_count: usize,
     pub unique_class_count: usize,
     pub artifact_count: usize,
+    #[serde(default)]
+    #[schemars(
+        description = "Class files of binary JARs that could not be read or parsed; they are missing from hierarchy, reference and provider search"
+    )]
+    pub skipped_classes: usize,
 }
 
 #[derive(Debug)]
@@ -861,6 +869,7 @@ impl MavenIndex {
                 .sum(),
             unique_class_count: self.class_locations.len(),
             artifact_count: self.artifacts.len(),
+            skipped_classes: self.jars.iter().map(|jar| jar.skipped_classes).sum(),
         }
     }
 
@@ -2315,6 +2324,7 @@ fn public_class_api(
         fact_strings: Vec::new(),
         class_facts: Vec::new(),
         providers: Vec::new(),
+        skipped_classes: 0,
     };
     let mut api = BTreeMap::new();
     for class_name in &jar.classes {
@@ -2360,12 +2370,16 @@ fn load_jar_record(
             return None;
         }
     };
-    let (class_facts, providers, fact_strings) =
-        if documented_classifier(classifier.as_deref()).is_some() {
-            (Vec::new(), Vec::new(), Vec::new())
-        } else {
-            collect_jar_facts(path, &entries, &class_entries, max_entry_bytes)
-        };
+    let JarFacts {
+        class_facts,
+        providers,
+        fact_strings,
+        skipped_classes,
+    } = if documented_classifier(classifier.as_deref()).is_some() {
+        JarFacts::default()
+    } else {
+        collect_jar_facts(path, &entries, &class_entries, max_entry_bytes)
+    };
     Some(JarRecord {
         key,
         classifier,
@@ -2378,6 +2392,7 @@ fn load_jar_record(
         fact_strings,
         class_facts,
         providers,
+        skipped_classes,
     })
 }
 
@@ -2800,15 +2815,74 @@ pub(crate) fn source_jar_stamp_paths(
         .unwrap_or_default()
 }
 
+/// The classfile and descriptor facts of one binary JAR.
+#[derive(Default)]
+struct JarFacts {
+    class_facts: Vec<IndexedClassFacts>,
+    providers: Vec<IndexedProvider>,
+    fact_strings: Vec<Arc<str>>,
+    skipped_classes: usize,
+}
+
+/// Why one class file contributes no facts, as a stable `error_kind` category.
+type SkippedClass = &'static str;
+
+fn read_class_bytes(
+    archive: &mut ClassArchive,
+    entry_path: &str,
+    max_entry_bytes: usize,
+) -> std::result::Result<Vec<u8>, SkippedClass> {
+    let mut entry = archive
+        .indexed_entry(entry_path)
+        .map_err(|error| crate::log_safety::error_category(&error))?;
+    if entry.size() > max_entry_bytes as u64 {
+        return Err("size_limit");
+    }
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(entry.size())
+            .unwrap_or(max_entry_bytes)
+            .min(max_entry_bytes),
+    );
+    entry
+        .read_to_end(&mut bytes)
+        .map_err(|error| crate::log_safety::io_error_category(error.kind()))?;
+    Ok(bytes)
+}
+
+/// One warning category for every class file that the index has to skip, once per JAR.
+fn warn_skipped_classes(skipped_classes: usize, error_kind: SkippedClass) {
+    tracing::warn!(
+        reason = %"skipped_class",
+        error_kind = %error_kind,
+        skipped_classes,
+        "skipping unreadable class files"
+    );
+}
+
 fn collect_jar_facts(
     path: &Path,
     entries: &[String],
     class_entries: &BTreeMap<String, String>,
     max_entry_bytes: usize,
-) -> (Vec<IndexedClassFacts>, Vec<IndexedProvider>, Vec<Arc<str>>) {
-    let Ok(mut archive) = ClassArchive::open(path) else {
-        return (Vec::new(), Vec::new(), Vec::new());
+) -> JarFacts {
+    let mut archive = match ClassArchive::open(path) {
+        Ok(archive) => archive,
+        Err(error) => {
+            if !class_entries.is_empty() {
+                warn_skipped_classes(
+                    class_entries.len(),
+                    crate::log_safety::error_category(&error),
+                );
+            }
+            return JarFacts {
+                skipped_classes: class_entries.len(),
+                ..JarFacts::default()
+            };
+        }
     };
+    let mut skipped_classes = 0;
+    // The category of the first skipped class file stands for the whole warning.
+    let mut first_skip = None;
     let mut class_facts = Vec::new();
     let mut providers = BTreeSet::new();
     let mut strings = FactStringPool::default();
@@ -2816,24 +2890,19 @@ fn collect_jar_facts(
         if crate::blocking::is_cancelled() {
             break;
         }
-        let Ok(Some(mut entry)) = archive.by_name(entry_path) else {
-            continue;
+        let bytes = match read_class_bytes(&mut archive, entry_path, max_entry_bytes) {
+            Ok(bytes) => bytes,
+            Err(error_kind) => {
+                skipped_classes += 1;
+                first_skip.get_or_insert(error_kind);
+                continue;
+            }
         };
-        if entry.size() > max_entry_bytes as u64 {
-            continue;
-        }
-        let mut bytes = Vec::with_capacity(
-            usize::try_from(entry.size())
-                .unwrap_or(max_entry_bytes)
-                .min(max_entry_bytes),
-        );
-        if entry.read_to_end(&mut bytes).is_err() {
-            continue;
-        }
-        drop(entry);
         let mut options = ParseOptions::default();
         options.parse_bytecode(false);
         let Ok(parsed) = cafebabe::parse_class_with_options(&bytes, &options) else {
+            skipped_classes += 1;
+            first_skip.get_or_insert("class_format");
             continue;
         };
         let source_class_name = binary_name(&parsed.this_class);
@@ -2892,11 +2961,15 @@ fn collect_jar_facts(
             collect_text_providers(entry_path, &text, &mut providers);
         }
     }
-    (
+    if let Some(error_kind) = first_skip {
+        warn_skipped_classes(skipped_classes, error_kind);
+    }
+    JarFacts {
         class_facts,
-        providers.into_iter().collect(),
-        strings.into_values(),
-    )
+        providers: providers.into_iter().collect(),
+        fact_strings: strings.into_values(),
+        skipped_classes,
+    }
 }
 
 /// Selects the one effective classfile entry per logical class path.

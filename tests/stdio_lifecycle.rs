@@ -1621,6 +1621,48 @@ async fn skipped_archive_warnings_carry_a_reason_but_no_archive_or_path() -> Res
     Ok(())
 }
 
+#[tokio::test]
+async fn a_skipped_classfile_is_logged_as_one_warning_without_names() -> Result<()> {
+    let fixture = TestServer::start_with_corrupt_classfile_project().await?;
+    let project = fixture.project_path().context("missing fixture project")?;
+    let (client, _, stderr) = fixture
+        .connect_with_stderr(&[
+            ("RUST_LOG", "maven_mcp=warn"),
+            ("MAX_SOURCE_BYTES", "65536"),
+        ])
+        .await?;
+    let stderr = StderrLog::capture(stderr);
+    client
+        .call_tool(tool_call(
+            "index_stats",
+            json!({ "project_path": project.display().to_string() }),
+        ))
+        .await?;
+    client.cancel().await?;
+    let lines = stderr.finish().await?;
+
+    let warnings = lines
+        .iter()
+        .filter(|line| debug_log::field(line, "reason") == Some("skipped_class"))
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1, "{lines:?}");
+    assert_eq!(
+        debug_log::field(warnings[0], "error_kind"),
+        Some("class_format")
+    );
+    assert_eq!(debug_log::field(warnings[0], "skipped_classes"), Some("1"));
+    assert_never_logged(
+        &lines,
+        &[
+            &project.display().to_string(),
+            "corpus-corrupt",
+            "org.corpus",
+            "org/corpus",
+        ],
+    );
+    Ok(())
+}
+
 /// Starts the server with `configure` applied, checks `initialize` and `tools/list`, runs
 /// `maven-mcp stats --json` with the same `configure` while the server is still serving and
 /// asserts that it succeeds without listing the server, then closes stdin and returns the

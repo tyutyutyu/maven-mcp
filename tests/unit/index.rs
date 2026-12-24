@@ -3238,6 +3238,7 @@ fn malformed_and_non_maven_jars_are_skipped() {
             class_count: 0,
             unique_class_count: 0,
             artifact_count: 0,
+            skipped_classes: 0,
         }
     );
 }
@@ -5512,4 +5513,85 @@ fn canonicalize_lenient_resolves_links_above_a_missing_file() {
         repository_root::canonicalize_lenient(Path::new("relative/missing")),
         PathBuf::from("relative/missing")
     );
+}
+
+#[test]
+fn unreadable_class_files_are_counted_as_skipped_and_the_rest_stay_indexed() {
+    let root = TempDir::new().unwrap();
+    let good = hierarchy_class("org/example/Good", "org/example/Base", &[]);
+    let truncated = hierarchy_class("org/example/Cut", "org/example/Base", &[]);
+    let flipped = hierarchy_class("org/example/Flipped", "org/example/Base", &[]);
+    let oversized = vec![0u8; 4096];
+    let jar = root.path().join("org/example/demo/1.0/demo-1.0.jar");
+    std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+    let mut writer = ZipWriter::new(File::create(&jar).unwrap());
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in [
+        ("org/example/Cut.class", &truncated[..truncated.len() / 2]),
+        ("org/example/Flipped.class", flipped.as_slice()),
+        ("org/example/Garbage.class", &[0u8; 16][..]),
+        ("org/example/Good.class", good.as_slice()),
+        ("org/example/Huge.class", oversized.as_slice()),
+    ] {
+        writer.start_file(name, stored).unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    writer.finish().unwrap();
+    // Flip one payload byte of `Flipped`: its CRC no longer matches, so reading it fails.
+    let mut raw = std::fs::read(&jar).unwrap();
+    let offset = raw
+        .windows(flipped.len())
+        .position(|window| window == flipped.as_slice())
+        .unwrap();
+    raw[offset + flipped.len() - 1] ^= 0xff;
+    std::fs::write(&jar, raw).unwrap();
+    // A sources JAR has no classfile facts, so nothing in it counts.
+    write_jar(
+        &jar.with_file_name("demo-1.0-sources.jar"),
+        &[("org/example/Garbage.class", b"x")],
+    );
+
+    let index = build_index(&root, 10, 2048);
+
+    assert_eq!(index.stats().skipped_classes, 4);
+    assert_eq!(index.stats().class_count, 5);
+    let children = index
+        .search_type_hierarchy("org.example.Base", false, None, None)
+        .into_iter()
+        .map(|found| found.type_name)
+        .collect::<Vec<_>>();
+    assert_eq!(children, ["org.example.Good"]);
+}
+
+#[test]
+fn every_checked_in_corpus_class_file_parses_into_facts() {
+    let jars = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classfiles/jars");
+    for (file, classes) in [
+        ("corpus-java8.jar", 17),
+        ("corpus-java17.jar", 21),
+        ("corpus-java21.jar", 22),
+        ("corpus-java25.jar", 22),
+        ("corpus-kotlin.jar", 5),
+    ] {
+        let root = TempDir::new().unwrap();
+        let jar = root.path().join("org/corpus/corpus/1.0/corpus-1.0.jar");
+        std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        std::fs::copy(jars.join(file), &jar).unwrap();
+
+        let index = build_index(&root, 100, 65_536);
+
+        assert_eq!(index.stats().skipped_classes, 0, "{file}");
+        let record = &index.jars[0];
+        assert_eq!(record.classes.len(), classes, "{file}");
+        let with_facts = record
+            .class_facts
+            .iter()
+            .map(|facts| record.fact_string(facts.source_class))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            with_facts,
+            record.classes.iter().map(String::as_str).collect(),
+            "{file}"
+        );
+    }
 }

@@ -468,6 +468,7 @@ fn human_report_names_every_project_state_and_its_build_figures() {
                 class_count: 40,
                 unique_class_count: 39,
                 artifact_count: 3,
+                skipped_classes: 0,
             },
             estimated_bytes: 2048,
             classpath_entries: Some(4),

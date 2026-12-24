@@ -7644,3 +7644,366 @@ async fn test_tool_schemas_cover_the_test_phase_and_the_report_sources() -> Resu
     }
     Ok(())
 }
+
+/// Class names of one corpus JAR with their direct parents, written by hand from the sources
+/// below `tests/fixtures/classfiles/sources/`.
+type CorpusClasses = Vec<(&'static str, Vec<(&'static str, &'static str)>)>;
+
+fn java_corpus_classes(release: u32) -> CorpusClasses {
+    const OBJECT: (&str, &str) = ("java.lang.Object", "extends");
+    const ANNOTATION: (&str, &str) = ("java.lang.annotation.Annotation", "implements");
+    const RECORD: (&str, &str) = ("java.lang.Record", "extends");
+    const SHAPE: (&str, &str) = ("org.corpus.Shape", "implements");
+    const OPERATION: (&str, &str) = ("org.corpus.Operation", "extends");
+    let mut classes: CorpusClasses = vec![
+        ("org.corpus.Annotated", vec![OBJECT]),
+        ("org.corpus.Anonymous", vec![OBJECT]),
+        (
+            "org.corpus.Anonymous$1",
+            vec![OBJECT, ("java.lang.Runnable", "implements")],
+        ),
+        (
+            "org.corpus.Box",
+            vec![OBJECT, ("java.lang.Comparable", "implements")],
+        ),
+        ("org.corpus.ClassTag", vec![OBJECT, ANNOTATION]),
+        (
+            "org.corpus.EnglishGreeter",
+            vec![OBJECT, ("org.corpus.Greeter", "implements")],
+        ),
+        ("org.corpus.Greeter", vec![OBJECT]),
+        ("org.corpus.Lambdas", vec![OBJECT]),
+        ("org.corpus.Operation", vec![("java.lang.Enum", "extends")]),
+        ("org.corpus.Operation$1", vec![OPERATION]),
+        ("org.corpus.Operation$2", vec![OPERATION]),
+        ("org.corpus.Outer", vec![OBJECT]),
+        ("org.corpus.Outer$Inner", vec![OBJECT]),
+        ("org.corpus.Outer$Inner$Deepest", vec![OBJECT]),
+        ("org.corpus.Outer$StaticNested", vec![OBJECT]),
+        ("org.corpus.RuntimeTag", vec![OBJECT, ANNOTATION]),
+        ("org.corpus.SourceTag", vec![OBJECT, ANNOTATION]),
+    ];
+    if release >= 17 {
+        classes.extend([
+            ("org.corpus.Circle", vec![RECORD, SHAPE]),
+            (
+                "org.corpus.Point",
+                vec![RECORD, ("java.io.Serializable", "implements")],
+            ),
+            ("org.corpus.Shape", vec![OBJECT]),
+            ("org.corpus.Square", vec![OBJECT, SHAPE]),
+        ]);
+    }
+    if release >= 21 {
+        classes.push(("org.corpus.ShapeDescriber", vec![OBJECT]));
+    }
+    classes.sort_unstable();
+    classes
+}
+
+fn kotlin_corpus_classes() -> CorpusClasses {
+    const OBJECT: (&str, &str) = ("java.lang.Object", "extends");
+    const ANIMAL: (&str, &str) = ("org.corpus.kotlin.Animal", "implements");
+    vec![
+        ("org.corpus.kotlin.Animal", vec![OBJECT]),
+        ("org.corpus.kotlin.Cat", vec![OBJECT, ANIMAL]),
+        ("org.corpus.kotlin.Dog", vec![OBJECT, ANIMAL]),
+        ("org.corpus.kotlin.Person", vec![OBJECT]),
+        ("org.corpus.kotlin.StringsKt", vec![OBJECT]),
+    ]
+}
+
+/// Lets the corpus classfiles through the fixture's small `MAX_SOURCE_BYTES` and returns whole
+/// results instead of result pages.
+const CORPUS_LIMITS: [(&str, &str); 3] = [
+    ("MAX_RESULTS", "500"),
+    ("MAX_SOURCE_BYTES", "65536"),
+    UNPAGED,
+];
+
+#[tokio::test]
+async fn every_compiled_corpus_class_is_listed_described_and_linked() -> Result<()> {
+    let server = TestServer::start_with_classfile_corpus_project().await?;
+    let project = server.project_path().unwrap().display().to_string();
+    let (client, _) = server.connect_with_limits(&CORPUS_LIMITS).await?;
+
+    let stats = call(&client, "index_stats", json!({"project_path": project})).await?;
+    assert_eq!(stats["jar_count"], 5, "{stats}");
+    assert_eq!(stats["class_count"], 17 + 21 + 22 + 22 + 5, "{stats}");
+    assert_eq!(stats["skipped_classes"], 0, "{stats}");
+
+    let jars = [(8, 52), (17, 61), (21, 65), (25, 69)]
+        .map(|(release, major)| {
+            (
+                format!("org.corpus:corpus-java:{release}"),
+                major,
+                java_corpus_classes(release),
+            )
+        })
+        .into_iter()
+        .chain([(
+            "org.corpus:corpus-kotlin:1.0".to_owned(),
+            52,
+            kotlin_corpus_classes(),
+        )]);
+    for (jar, major, classes) in jars {
+        let listed = call(
+            &client,
+            "list_jar_classes",
+            json!({"project_path": project, "jar": jar}),
+        )
+        .await?;
+        let expected = classes.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        assert_eq!(listed["results"][0]["classes"], json!(expected), "{jar}");
+
+        let mut children = std::collections::BTreeMap::<&str, BTreeSet<(String, String)>>::new();
+        for (class_name, parents) in &classes {
+            let described = call(
+                &client,
+                "describe_class",
+                json!({"project_path": project, "class_name": class_name, "jar": jar}),
+            )
+            .await?;
+            let results = described["results"].as_array().unwrap();
+            assert_eq!(results.len(), 1, "{jar} {class_name}: {described}");
+            assert_eq!(results[0]["class_name"], *class_name, "{jar}");
+            assert_eq!(
+                results[0]["class_file_version"], major,
+                "{jar} {class_name}"
+            );
+
+            let references = call(
+                &client,
+                "search_class_references",
+                json!({
+                    "project_path": project,
+                    "class_name": class_name,
+                    "direction": "outbound",
+                    "jar": jar,
+                }),
+            )
+            .await?;
+            let references = references["results"].as_array().unwrap();
+            assert!(!references.is_empty(), "{jar} {class_name}");
+            assert!(
+                references
+                    .iter()
+                    .all(|reference| reference["source_class"] == *class_name),
+                "{jar} {class_name}"
+            );
+
+            for (parent, relation) in parents {
+                children
+                    .entry(*parent)
+                    .or_default()
+                    .insert(((*class_name).to_owned(), (*relation).to_owned()));
+            }
+        }
+
+        for (parent, expected) in children {
+            let found = call(
+                &client,
+                "search_type_hierarchy",
+                json!({"project_path": project, "type_name": parent, "jar": jar}),
+            )
+            .await?;
+            let found = found["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|result| {
+                    (
+                        result["type_name"].as_str().unwrap().to_owned(),
+                        result["relation"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(found, expected, "{jar} {parent}");
+        }
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn compiled_corpus_constructs_keep_their_classfile_facts() -> Result<()> {
+    let server = TestServer::start_with_classfile_corpus_project().await?;
+    let project = server.project_path().unwrap().display().to_string();
+    let (client, _) = server.connect_with_limits(&CORPUS_LIMITS).await?;
+
+    // Who refers to a class: lambdas, records, type switches, nest members and Kotlin checks.
+    for (release, target, source) in [
+        (
+            8,
+            "java.lang.invoke.LambdaMetafactory",
+            "org.corpus.Lambdas",
+        ),
+        (
+            25,
+            "java.lang.invoke.LambdaMetafactory",
+            "org.corpus.Lambdas",
+        ),
+        (17, "java.lang.runtime.ObjectMethods", "org.corpus.Point"),
+        (
+            21,
+            "java.lang.runtime.SwitchBootstraps",
+            "org.corpus.ShapeDescriber",
+        ),
+        (25, "org.corpus.Circle", "org.corpus.ShapeDescriber"),
+        (8, "org.corpus.Outer", "org.corpus.Outer$Inner$Deepest"),
+        (25, "org.corpus.Outer", "org.corpus.Outer$Inner$Deepest"),
+    ] {
+        let jar = format!("org.corpus:corpus-java:{release}");
+        let found = call(
+            &client,
+            "search_class_references",
+            json!({
+                "project_path": project,
+                "class_name": target,
+                "direction": "inbound",
+                "jar": jar,
+            }),
+        )
+        .await?;
+        assert!(
+            found["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reference| reference["source_class"] == source),
+            "{jar} {source} -> {target}: {found}"
+        );
+    }
+    let intrinsics = call(
+        &client,
+        "search_class_references",
+        json!({
+            "project_path": project,
+            "class_name": "kotlin.jvm.internal.Intrinsics",
+            "direction": "inbound",
+        }),
+    )
+    .await?;
+    let callers = intrinsics["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reference| reference["source_class"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert!(
+        callers.contains("org.corpus.kotlin.Person")
+            && callers.contains("org.corpus.kotlin.StringsKt"),
+        "{intrinsics}"
+    );
+
+    let describe = |class_name: &'static str| {
+        let arguments = json!({
+            "project_path": project,
+            "class_name": class_name,
+            "jar": "org.corpus:corpus-java:25",
+        });
+        let client = &client;
+        async move {
+            let described = call(client, "describe_class", arguments).await?;
+            Ok::<_, anyhow::Error>(described["results"][0].clone())
+        }
+    };
+    let generic = describe("org.corpus.Box").await?;
+    assert_eq!(
+        generic["generic_signature"],
+        "<T::Ljava/lang/Comparable<TT;>;>Ljava/lang/Object;Ljava/lang/Comparable<Lorg/corpus/Box<TT;>;>;",
+        "{generic}"
+    );
+    let annotated = describe("org.corpus.Annotated").await?;
+    let annotations = annotated["annotations"].to_string();
+    assert!(
+        annotations.contains("org.corpus.RuntimeTag")
+            && annotations.contains("org.corpus.ClassTag")
+            && !annotations.contains("SourceTag"),
+        "{annotated}"
+    );
+    let operation = describe("org.corpus.Operation").await?;
+    assert!(
+        operation["modifiers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("enum")),
+        "{operation}"
+    );
+
+    // `module-info` is no listed class, but its services are indexed.
+    for release in [17, 21, 25] {
+        let providers = call(
+            &client,
+            "search_providers",
+            json!({
+                "project_path": project,
+                "service": "org.corpus.Greeter",
+                "jar": format!("org.corpus:corpus-java:{release}"),
+            }),
+        )
+        .await?;
+        let facts = providers["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|fact| {
+                (
+                    fact["descriptor_kind"].as_str().unwrap(),
+                    fact["provider"].as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            facts,
+            [
+                ("module_uses", None),
+                ("module_provides", Some("org.corpus.EnglishGreeter")),
+            ],
+            "{release}: {providers}"
+        );
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_corrupt_classfile_is_reported_as_a_skipped_class() -> Result<()> {
+    let server = TestServer::start_with_corrupt_classfile_project().await?;
+    let project = server.project_path().unwrap().display().to_string();
+    let (client, _) = server.connect_with_limits(&CORPUS_LIMITS).await?;
+
+    let stats = call(&client, "index_stats", json!({"project_path": project})).await?;
+    assert_eq!(stats["skipped_classes"], 1, "{stats}");
+    assert_eq!(stats["class_count"], 2, "{stats}");
+
+    // The class is still listed by its entry name; only its classfile facts are missing.
+    let listed = call(
+        &client,
+        "list_jar_classes",
+        json!({"project_path": project, "jar": "org.corpus:corpus-corrupt:1.0"}),
+    )
+    .await?;
+    assert_eq!(
+        listed["results"][0]["classes"],
+        json!(["org.corpus.Box", "org.corpus.Greeter"])
+    );
+    let children = call(
+        &client,
+        "search_type_hierarchy",
+        json!({"project_path": project, "type_name": "java.lang.Object"}),
+    )
+    .await?;
+    assert_eq!(children["results"].as_array().unwrap().len(), 1);
+    assert_eq!(children["results"][0]["type_name"], "org.corpus.Greeter");
+
+    let refreshed = call(
+        &client,
+        "refresh_maven_project",
+        json!({"project_path": project}),
+    )
+    .await?;
+    assert_eq!(refreshed["index"]["skipped_classes"], 1, "{refreshed}");
+    client.cancel().await?;
+    Ok(())
+}
