@@ -38,8 +38,8 @@ use crate::project::{
     DependencyResolutionStatus, DependencyScope, DependencyTreeResult, EffectivePomResult,
     FocusedTestInvocation, FocusedTestResult, LastTestFailures, LifecyclePhase, MavenBuildOutcome,
     MavenBuildResult, MavenClasspathResult, MavenInvocation, MavenLifecycleResult, MavenOutputMode,
-    MavenProject, MavenRunResult, MavenRunner, TestClassList, TestKind, UnusableExecutable,
-    canonical_project_root,
+    MavenProject, MavenRunResult, MavenRunner, TestClassList, TestKind, UNTRUSTED_PROJECT,
+    UnusableExecutable, canonical_project_root, recheck_project_root, resolve_trusted_path,
 };
 use crate::project_cache::{
     BuildCell, BuildOutcome, BuildOwner, CacheLimits, FinishedBuild, IndexLookup, ProjectCache,
@@ -804,17 +804,6 @@ impl MavenMcpServer {
         self.blocking(move || work(&index)).await
     }
 
-    fn validate_project_path(&self, project_path: &str) -> Result<PathBuf, ErrorData> {
-        canonical_project_root(&PathBuf::from(project_path)).map_err(|error| {
-            tracing::debug!(
-                reason = %"invalid_project_path",
-                error_kind = %error_category(&error),
-                "project path rejected"
-            );
-            ErrorData::invalid_params(error.to_string(), None)
-        })
-    }
-
     fn lock_projects(&self) -> Result<MutexGuard<'_, ProjectCache>, ErrorData> {
         self.projects
             .lock()
@@ -822,26 +811,32 @@ impl MavenMcpServer {
     }
 
     /// Canonicalizes `project_path` and requires it inside a host-trusted directory tree.
+    /// Trust is decided first: only a trusted path is told what else is wrong with it.
     fn trusted_project_root(&self, project_path: &str) -> Result<PathBuf, ErrorData> {
-        let root = self.validate_project_path(project_path)?;
-        if !self
-            .config
-            .execution
-            .trusted_project_directories
-            .iter()
-            .any(|directory| root.starts_with(directory))
-        {
+        let path = Path::new(project_path);
+        let trusted = &self.config.execution.trusted_project_directories;
+        let root = if path.is_absolute() {
+            let Some(resolved) = resolve_trusted_path(path, trusted) else {
+                tracing::debug!(
+                    reason = %"outside_trusted_directories",
+                    trusted_directories = trusted.len(),
+                    "project path rejected"
+                );
+                return Err(ErrorData::invalid_params(UNTRUSTED_PROJECT, None));
+            };
+            recheck_project_root(resolved)
+        } else {
+            // Rejected by `canonical_project_root` without looking at the file system.
+            canonical_project_root(path)
+        };
+        root.map_err(|error| {
             tracing::debug!(
-                reason = %"outside_trusted_directories",
-                trusted_directories = self.config.execution.trusted_project_directories.len(),
+                reason = %"invalid_project_path",
+                error_kind = %error_category(&error),
                 "project path rejected"
             );
-            return Err(ErrorData::invalid_params(
-                "project_path is not inside a directory configured by MAVEN_TRUSTED_PROJECT_DIRECTORIES",
-                None,
-            ));
-        }
-        Ok(root)
+            ErrorData::invalid_params(error.to_string(), None)
+        })
     }
 
     fn runner_for(&self, project_path: &str) -> Result<Arc<MavenRunner>, ErrorData> {
@@ -1469,12 +1464,13 @@ impl MavenMcpServer {
 
     /// Maven may have changed dependencies, sources, outputs or POMs: drop the project's
     /// index, abandon its running build and re-read the model on the next request.
-    async fn invalidate_project(&self, project_path: &str) -> Result<(), ErrorData> {
-        let root = self.validate_project_path(project_path)?;
-        self.lock_projects()?.invalidate_after_maven(&root);
+    /// The project is named by the canonical root that its runner was trusted for, so the
+    /// path the run may have replaced is not resolved again.
+    async fn invalidate_project(&self, root: &Path) -> Result<(), ErrorData> {
+        self.lock_projects()?.invalidate_after_maven(root);
         tracing::debug!(reason = %"maven_ran", "project cache invalidated");
         self.publish_runtime_status();
-        self.forget_persisted_classpaths(&root).await;
+        self.forget_persisted_classpaths(root).await;
         Ok(())
     }
 
@@ -2340,7 +2336,7 @@ impl MavenMcpServer {
             .await
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         // Arbitrary goals may change dependencies, sources or classpath.
-        self.invalidate_project(&request.project_path).await?;
+        self.invalidate_project(runner.root()).await?;
         result.apply_output(request.output);
         Ok(Json(result))
     }
@@ -2367,7 +2363,7 @@ impl MavenMcpServer {
             })
             .await;
         // Packaging and verification change the reactor outputs on the classpath.
-        self.invalidate_project(&request.project_path).await?;
+        self.invalidate_project(runner.root()).await?;
         result.apply_output(request.output);
         Ok(Json(result))
     }
@@ -2426,7 +2422,7 @@ impl MavenMcpServer {
             })
             .await;
         // Compiling and testing change the reactor outputs on the classpath.
-        self.invalidate_project(&request.project_path).await?;
+        self.invalidate_project(runner.root()).await?;
         result.build.apply_output(request.output);
         Ok(Json(result))
     }

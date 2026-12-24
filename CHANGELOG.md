@@ -121,6 +121,15 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- Every `project_path` that does not resolve inside a trusted directory tree now
+  gets the same `project_path is not a trusted project` error, whether it exists
+  or not, so errors no longer reveal what is on the host. A path that reaches a
+  tree through a symlink or a directory outside it is rejected, also when a
+  configured directory is itself a symlink: pass the real path.
+- The project root is checked again after waiting for another Maven run and for
+  jenv: a directory replaced meanwhile is refused with `runner_error` instead of
+  being run. A Maven Wrapper is started by its canonical path, and the effective
+  POM output is only created, read or deleted inside the project.
 - **Breaking:** Maven and jenv child processes no longer inherit the whole server
   environment, so credentials in variables outside the allowlist are no longer
   passed to plugins and tests by default. The children receive only `HOME`,
