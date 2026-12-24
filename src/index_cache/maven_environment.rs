@@ -1,4 +1,5 @@
-//! The part of the inherited environment that can change Maven's classpath resolution.
+//! The part of the Maven child's environment that can change Maven's classpath resolution.
+//! Callers pass only the variables a child receives (`ChildEnvironment::variables`).
 //!
 //! MCP hosts pass per-session variables (session IDs, sockets, the working directory) to
 //! every server start, so a digest of the whole environment would change on every host
@@ -23,7 +24,7 @@ use std::{
 };
 
 use super::{FNV_OFFSET, fnv1a};
-use crate::config::SERVER_ONLY_ENVIRONMENT;
+use crate::config::{PROXY_SUFFIXES, SERVER_ONLY_ENVIRONMENT};
 
 /// Variables read by the Maven launcher, the JVM and the Java selection.
 const MAVEN_ENVIRONMENT_NAMES: [&str; 6] = [
@@ -38,8 +39,6 @@ const MAVEN_ENVIRONMENT_NAMES: [&str; 6] = [
 /// `MAVEN_CONFIG`, `MAVEN_PROJECTBASEDIR`, `MAVEN_HOME`, `MAVEN_SKIP_RC`, ...), the Maven
 /// Wrapper (`MVNW_*`) and jenv (`JENV_ROOT`, `JENV_VERSION`, ...).
 const MAVEN_ENVIRONMENT_PREFIXES: [&str; 3] = ["MAVEN_", "MVNW_", "JENV_"];
-/// Proxy variables (`HTTP_PROXY`, `https_proxy`, `NO_PROXY`, ...).
-const PROXY_SUFFIXES: [&str; 2] = ["_PROXY", "_proxy"];
 /// Upper bound of one scanned configuration file; a larger file selects every variable.
 const MAX_SCANNED_FILE_BYTES: u64 = 16 << 20;
 const ENV_PROPERTY_PREFIX: &[u8] = b"env.";

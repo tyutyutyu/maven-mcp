@@ -302,6 +302,9 @@ async fn connect(
                 .env("MAVEN_EXECUTABLE", &environment.maven)
                 .env("MAVEN_TIMEOUT_SECONDS", MAVEN_TIMEOUT_SECONDS)
                 .env("MAVEN_SKIP_RC", "1")
+                // The Maven child inherits only an allowlist, which `MAVEN_SKIP_RC` extends.
+                .env("MAVEN_CHILD_ENVIRONMENT_ALLOWLIST", "MAVEN_SKIP_RC")
+                .env_remove("MAVEN_MCP_CHILD_ENVIRONMENT")
                 .env("MAVEN_EXECUTION_NETWORK", "false")
                 .env("MAVEN_MCP_INDEX_CACHE", "false")
                 .env("RUST_LOG", "maven_mcp=warn");

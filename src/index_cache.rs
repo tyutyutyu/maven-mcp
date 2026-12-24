@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     build_info,
-    config::{Config, JavaEnvironment},
+    config::{ChildEnvironment, Config, JavaEnvironment},
     index::{PersistableRecord, PersistedRecords},
     project_cache::ProjectFingerprint,
     runtime_stats::unix_ms,
@@ -509,10 +509,11 @@ impl ClasspathManifest {
         self,
         context: &str,
         project: &ProjectFingerprint,
+        environment: &ChildEnvironment,
     ) -> Option<(Vec<PathBuf>, ResolutionInputs)> {
         (self.context == context
             && self.project == *project
-            && self.inputs.is_current()
+            && self.inputs.is_current(environment)
             && self.classpath.iter().all(|path| path.exists()))
         .then_some((self.classpath, self.inputs))
     }
@@ -544,9 +545,9 @@ impl ResolutionInputs {
         }
     }
 
-    /// Whether every stamp and every referenced variable of this process is unchanged.
-    pub fn is_current(&self) -> bool {
-        self.stamps.is_current() && self.matches_environment(std::env::vars_os())
+    /// Whether every stamp and every referenced variable of the Maven child is unchanged.
+    pub fn is_current(&self, environment: &ChildEnvironment) -> bool {
+        self.stamps.is_current() && self.matches_environment(environment.variables())
     }
 
     /// Whether the referenced variables among `variables` have the recorded names and values.
@@ -577,7 +578,7 @@ struct ClasspathContext<'a> {
     execution_repository: Option<&'a Path>,
     network_enabled: bool,
     java: String,
-    /// FNV-1a digest of the inherited variables that can change Maven's resolution (see
+    /// FNV-1a digest of the Maven child's variables that can change its resolution (see
     /// `maven_environment`), so their values (possibly credentials) are never written to the
     /// cache.
     environment: String,
@@ -594,7 +595,7 @@ pub struct ContextSources<'a> {
 }
 
 /// Exact identity of a classpath resolution: project, scope, the configuration that selects
-/// Maven, the repository and Java, and every inherited variable Maven can read. Host-session
+/// Maven, the repository and Java, and every variable of the Maven child it can read. Host-session
 /// variables (`CLAUDE_CODE_SESSION_ID`, `PWD`, `SSH_AUTH_SOCK`, ...) are left out, so a host
 /// restart reuses the classpath; see `maven_environment` for the selection.
 pub fn classpath_context(sources: &ContextSources<'_>) -> String {
@@ -609,7 +610,10 @@ pub fn classpath_context(sources: &ContextSources<'_>) -> String {
     context_key(
         sources.root,
         sources.config,
-        environment_digest(std::env::vars_os(), referenced.as_ref()),
+        environment_digest(
+            sources.config.execution.child_environment.variables(),
+            referenced.as_ref(),
+        ),
     )
 }
 
@@ -719,7 +723,7 @@ pub fn resolution_inputs(sources: &ResolutionSources<'_>) -> Option<ResolutionIn
     Some(ResolutionInputs::new(
         stamps,
         model.env_references,
-        std::env::vars_os(),
+        sources.config.execution.child_environment.variables(),
     ))
 }
 

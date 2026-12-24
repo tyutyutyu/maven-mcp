@@ -2004,6 +2004,134 @@ async fn jenv_java_selection_is_request_scoped_and_reports_resolution_errors() -
     Ok(())
 }
 
+/// The names of a dump that holds one variable name per line.
+fn environment_names(dump: &str) -> BTreeSet<&str> {
+    dump.lines().collect()
+}
+
+/// Variables planted on the server: `SECRET_TOKEN` stands for a host credential.
+const PLANTED_ENVIRONMENT: [(&str, &str); 6] = [
+    ("SECRET_TOKEN", "planted-secret"),
+    ("CUSTOM_EXACT", "exact"),
+    ("CUSTOM_PREFIX_ONE", "prefixed"),
+    ("MAVEN_OPTS", "-Xmx64m"),
+    ("JAVA_HOME", "/planted/jdk"),
+    ("https_proxy", "http://proxy.invalid:3128"),
+];
+
+/// The variable names the Maven child of one `run_maven` call saw, with `settings` added to the
+/// server environment.
+async fn maven_child_environment(settings: &[(&str, &str)]) -> Result<String> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap().to_owned();
+    support::install_environment_dumping_wrapper(&project)?;
+    let limits = [&PLANTED_ENVIRONMENT[..], settings].concat();
+    let (client, _) = server.connect_with_limits(&limits).await?;
+    let result = structured(run_maven_with(&client, &project, &["validate"]).await?);
+    assert_eq!(result["status"], "success", "{result:#}");
+    client.cancel().await?;
+    Ok(std::fs::read_to_string(project.join("child-environment"))?)
+}
+
+#[tokio::test]
+async fn the_maven_child_receives_only_the_allowlisted_environment() -> Result<()> {
+    let dump = maven_child_environment(&[]).await?;
+    let names = environment_names(&dump);
+    for name in ["MAVEN_OPTS", "JAVA_HOME", "PATH", "https_proxy"] {
+        assert!(names.contains(name), "{name} is missing");
+    }
+    for name in [
+        "SECRET_TOKEN",
+        "CUSTOM_EXACT",
+        "CUSTOM_PREFIX_ONE",
+        "MAVEN_TRUSTED_PROJECT_DIRECTORIES",
+        "MAVEN_EXECUTION_REPO_PATH",
+        "MAVEN_TIMEOUT_SECONDS",
+        "MAX_RESULTS",
+        "RUST_LOG",
+    ] {
+        assert!(!names.contains(name), "{name} reached Maven");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_operator_extends_the_child_environment_or_inherits_it() -> Result<()> {
+    let extended = maven_child_environment(&[(
+        "MAVEN_CHILD_ENVIRONMENT_ALLOWLIST",
+        "CUSTOM_EXACT, CUSTOM_PREFIX_*",
+    )])
+    .await?;
+    let names = environment_names(&extended);
+    for name in ["CUSTOM_EXACT", "CUSTOM_PREFIX_ONE", "MAVEN_OPTS", "PATH"] {
+        assert!(names.contains(name), "{name} is missing");
+    }
+    assert!(!names.contains("SECRET_TOKEN"));
+
+    let inherited = maven_child_environment(&[("MAVEN_MCP_CHILD_ENVIRONMENT", "inherit")]).await?;
+    let names = environment_names(&inherited);
+    for name in [
+        "SECRET_TOKEN",
+        "CUSTOM_EXACT",
+        "MAVEN_TRUSTED_PROJECT_DIRECTORIES",
+    ] {
+        assert!(names.contains(name), "{name} is missing");
+    }
+    for name in ["MAX_RESULTS", "RUST_LOG", "MAVEN_MCP_CHILD_ENVIRONMENT"] {
+        assert!(!names.contains(name), "{name} is a server-only setting");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_jenv_child_receives_only_the_allowlisted_environment() -> Result<()> {
+    let server = TestServer::start_with_jenv_project().await?;
+    let project = server.project_path().unwrap().to_owned();
+    let (client, _) = server.connect_with_limits(&PLANTED_ENVIRONMENT).await?;
+    let result = structured(run_maven_with(&client, &project, &["validate"]).await?);
+    assert_eq!(result["status"], "success", "{result:#}");
+    client.cancel().await?;
+
+    let dump = server.jenv_child_environment()?;
+    let names = environment_names(&dump);
+    for name in ["JENV_ROOT", "PATH", "MAVEN_OPTS"] {
+        assert!(names.contains(name), "{name} is missing");
+    }
+    for name in [
+        "SECRET_TOKEN",
+        "CUSTOM_EXACT",
+        "JENV_VERSION",
+        "JENV_DIR",
+        "MAVEN_TRUSTED_PROJECT_DIRECTORIES",
+    ] {
+        assert!(!names.contains(name), "{name} reached jenv");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_invalid_child_environment_setting_stops_the_server() -> Result<()> {
+    for (name, value) in [
+        ("MAVEN_MCP_CHILD_ENVIRONMENT", "all"),
+        ("MAVEN_CHILD_ENVIRONMENT_ALLOWLIST", "*"),
+        ("MAVEN_CHILD_ENVIRONMENT_ALLOWLIST", "TOKEN=value"),
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_maven-mcp"))
+            .env(name, value)
+            .env("MAVEN_MCP_INDEX_CACHE", "false")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{name}={value}");
+        assert!(
+            stderr.contains(&format!("{name} must be")),
+            "{name}={value}: {stderr}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn disabled_jenv_mode_preserves_the_inherited_java_environment() -> Result<()> {
     let server = TestServer::start_with_inherited_java_project().await?;
@@ -5890,6 +6018,10 @@ async fn the_persisted_cache_is_size_bounded_and_forgotten_by_maven_runs_and_ref
     Ok(())
 }
 
+/// Lets the Maven child receive the `CLASSPATH_VARIANT` the controlled wrapper reads.
+const PASS_CLASSPATH_VARIANT: (&str, &str) =
+    ("MAVEN_CHILD_ENVIRONMENT_ALLOWLIST", "CLASSPATH_VARIANT");
+
 /// [`persisted_project`] whose Maven configuration references the `CLASSPATH_VARIANT` the
 /// controlled wrapper reads, so the variable takes part in the classpath identity.
 async fn persisted_project_reading_the_classpath_variant() -> Result<(TestServer, PathBuf)> {
@@ -5954,7 +6086,11 @@ async fn a_changed_inherited_environment_or_maven_installation_resolves_the_clas
         .join(":");
     std::fs::write(project.join("classpath-alpha.txt"), alpha_line)?;
     support::settle_tree(&project)?;
-    let alpha_environment = [PERSISTED, &[("CLASSPATH_VARIANT", "alpha")]].concat();
+    let alpha_environment = [
+        PERSISTED,
+        &[("CLASSPATH_VARIANT", "alpha"), PASS_CLASSPATH_VARIANT],
+    ]
+    .concat();
     let (found, cache) =
         search_in_new_process(&server, &project, "One", &alpha_environment).await?;
     assert_eq!(found, reactor_and_alpha);
@@ -6092,7 +6228,11 @@ async fn a_variable_only_a_parent_outside_the_reactor_references_resolves_the_cl
         .join(":");
     std::fs::write(project.join("classpath-alpha.txt"), alpha_line)?;
     support::settle_tree(&project)?;
-    let alpha_environment = [PERSISTED, &[("CLASSPATH_VARIANT", "alpha")]].concat();
+    let alpha_environment = [
+        PERSISTED,
+        &[("CLASSPATH_VARIANT", "alpha"), PASS_CLASSPATH_VARIANT],
+    ]
+    .concat();
     search_in_new_process(&server, &project, "One", PERSISTED).await?;
 
     // Only the repository parent reads the variable, so it is not part of the context key,
@@ -6107,6 +6247,7 @@ async fn a_variable_only_a_parent_outside_the_reactor_references_resolves_the_cl
         PERSISTED,
         &[
             ("CLASSPATH_VARIANT", "alpha"),
+            PASS_CLASSPATH_VARIANT,
             ("CLAUDE_CODE_SESSION_ID", "another-session"),
         ],
     ]

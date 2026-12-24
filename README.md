@@ -602,8 +602,8 @@ version:
 - one **classpath** per project context, keyed by the canonical project root,
   the classpath scope, `MAVEN_EXECUTABLE`, `MAVEN_EXECUTION_REPO_PATH`,
   `MAVEN_EXECUTION_NETWORK`, the Java selection (inherited or `--jenv` with its
-  root) and a digest of the inherited variables Maven can read (only the digest
-  is stored; see [Environment in the classpath key](#environment-in-the-classpath-key)).
+  root) and a digest of the variables of the Maven child that Maven can read
+  (only the digest is stored; see [Environment in the classpath key](#environment-in-the-classpath-key)).
   It is reused instead of running Maven only
   while the project fingerprint (see [Project index cache](#project-index-cache))
   is identical, every resolution input is unchanged, and every classpath entry
@@ -628,8 +628,9 @@ version:
 MCP hosts start the server with per-session variables (for example
 `CLAUDE_CODE_SESSION_ID`, `CLAUDE_PID`, `VSCODE_IPC_HOOK`, `SSH_AUTH_SOCK` or
 `PWD`). They do not change what Maven resolves, so they are not part of the key
-and a restarted host reuses the stored classpath. These variable classes take
-part, by name and value, together with the list of names that are set:
+and a restarted host reuses the stored classpath. Only variables that the
+[Maven child receives](#maven-child-environment) can take part. Of those, these
+classes do, by name and value, together with the list of names that are set:
 
 - Maven launcher and Java: `HOME`, `PATH`, `JAVA_HOME`, `JAVA_TOOL_OPTIONS`,
   `JDK_JAVA_OPTIONS`, `M2_HOME`, and every `MAVEN_*` variable (`MAVEN_OPTS`,
@@ -648,10 +649,10 @@ part, by name and value, together with the list of names that are set:
   first, as Maven's XML parser does (`${env.A&#95;B}` reads `A_B`).
 
 The server's own settings (`MAX_*` limits, `MAVEN_TIMEOUT_SECONDS`,
-`MAVEN_ALLOW_ARBITRARY_EXECUTION`, `MAVEN_MCP_*`, `RUST_LOG`) never take part;
-they are removed from every Maven child. When one of the scanned files exists but cannot be read (or exceeds
+`MAVEN_ALLOW_ARBITRARY_EXECUTION`, `MAVEN_CHILD_ENVIRONMENT_ALLOWLIST`,
+`MAVEN_MCP_*`, `RUST_LOG`) never take part; no Maven child receives them. When one of the scanned files exists but cannot be read (or exceeds
 16 MiB) or uses an XML entity declared in a DTD, the references are unknown and
-every other inherited variable takes part, so an unseen reference never reuses a
+every other variable of the Maven child takes part, so an unseen reference never reuses a
 stale classpath.
 
 The parent POMs (local `relativePath` parents outside the reactor and repository
@@ -1580,6 +1581,57 @@ is removed on success, failure, timeout or request cancellation.
 Native execution is not a sandbox: Maven plugins and tests run with the local
 user's permissions.
 
+### Maven child environment
+
+MCP hosts often carry API keys, cloud credentials and tokens in their
+environment, and every Maven plugin, test and program that a build starts could
+read them. The Maven child therefore receives only these variables of the server
+process, and so does the jenv child that selects Java with `--jenv`:
+
+- `HOME`, `USER`, `LOGNAME`, `PATH`, `TERM`, `CI`, `TMPDIR`;
+- `LANG`, `TZ` and every `LC_*` variable;
+- `JAVA_HOME`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`;
+- `MAVEN_OPTS`, `MAVEN_ARGS`, `MAVEN_CONFIG`, `MAVEN_USER_HOME`, `MAVEN_HOME`,
+  `M2_HOME`, `JENV_ROOT`;
+- `NO_PROXY`, `no_proxy` and every variable ending in `_PROXY` or `_proxy`
+  (`HTTP_PROXY`, `https_proxy`, ...).
+
+No other variable is passed on, including the server's own
+`MAVEN_TRUSTED_PROJECT_DIRECTORIES`, `MAVEN_EXECUTABLE` and
+`MAVEN_EXECUTION_*`.
+
+To add variables, set `MAVEN_CHILD_ENVIRONMENT_ALLOWLIST` in the MCP server
+environment to comma-separated names or `NAME*` prefixes, and restart the server:
+
+```text
+MAVEN_CHILD_ENVIRONMENT_ALLOWLIST=NEXUS_USERNAME,NEXUS_PASSWORD,MVNW_*
+```
+
+Names and prefixes consist of ASCII letters, digits and underscores, do not start
+with a digit and are case-sensitive; spaces around an entry are ignored. An empty
+or otherwise invalid entry, including a bare `*`, stops the server at startup.
+Common additions are:
+
+- the variables that `settings.xml`, a POM or `.mvn` configuration reads as
+  `${env.NAME}`, such as repository credentials. A missing one makes Maven fail,
+  or leaves the literal `${env.NAME}` in the value, for example as an unresolved
+  property or a rejected repository login;
+- `MVNW_REPOURL`, `MVNW_USERNAME` and `MVNW_PASSWORD` (or `MVNW_*`) for a Maven
+  Wrapper that downloads from a mirror;
+- `MAVEN_SKIP_RC`, `SSH_AUTH_SOCK` or whatever else a plugin or test of the
+  build needs.
+
+`MAVEN_MCP_CHILD_ENVIRONMENT=inherit` passes the whole server environment to the
+children again; the default is `allowlist`, and any other value stops the server
+at startup. In both modes the server's own settings (`MAX_*` limits,
+`MAVEN_TIMEOUT_SECONDS`, `MAVEN_ALLOW_ARBITRARY_EXECUTION`,
+`MAVEN_CHILD_ENVIRONMENT_ALLOWLIST`, `MAVEN_MCP_*`, `RUST_LOG`) are never passed
+on.
+
+The allowlist limits what a build finds in its environment. It is not a sandbox:
+Maven still runs with your permissions and can read your files, including
+`~/.m2/settings.xml`.
+
 ### Maven Wrapper bootstrap
 
 The Maven Wrapper downloads its Maven distribution before Maven starts, so
@@ -1611,6 +1663,9 @@ selected. The guarantee does not cover arguments under
 `-Dmaven.user.home` or `-Duser.dir` can make a jar wrapper look elsewhere and
 download. To fill the cache, run `./mvnw --version` in the project once while
 online, with the same `MAVEN_USER_HOME` and `MVNW_REPOURL` as the server.
+The wrapper receives `MVNW_REPOURL` only when it is added to the
+[Maven child environment](#maven-child-environment); the check reads the same
+variables as the wrapper.
 `MAVEN_EXECUTABLE` is not used as a replacement for such a wrapper. The check
 reads the wrapper's configuration; it does not restrict what a changed `mvnw`
 script does, which is project code like any build script.
@@ -1941,7 +1996,8 @@ yourself when needed, and expect that options such as `-f` and `--settings` may
 point outside the selected project and goals such as `deploy` may publish
 artifacts.
 
-Maven's own environment, settings and `.mvn` configuration still apply. The
+The [Maven child environment](#maven-child-environment), Maven settings and
+`.mvn` configuration still apply. The
 rejected list is not a sandbox: other plugins, the project's own build
 configuration and tests can still run programs, use the network or write files.
 The trusted-directory check authorizes the starting project; it does not confine
@@ -2159,10 +2215,12 @@ selection.
 
 The returned Java home must be absolute, readable, and contain executable
 `bin/java`. Only the Maven child receives the resolved `JAVA_HOME` and a `PATH`
-with that JDK's `bin` prepended; the MCP server environment is not mutated. A
+with that JDK's `bin` prepended; the MCP server environment is not mutated. Both
+the jenv and the Maven child otherwise receive the
+[Maven child environment](#maven-child-environment). A
 missing jenv installation, unknown project version, or invalid JDK is returned
 as a structured `runner_error`, and Maven is not started. Without `--jenv`, the
-existing inherited `JAVA_HOME` and `PATH` behavior is unchanged.
+Maven child gets the `JAVA_HOME` and `PATH` of the server process.
 
 ## Environment Variables
 
@@ -2198,6 +2256,8 @@ Surefire and Failsafe reports follow the report-error contract in
 | `MAVEN_EXECUTION_NETWORK` | `false` | When `true`, Maven-backed tools omit `--offline` and the Maven Wrapper may download its distribution (see [Maven Wrapper bootstrap](#maven-wrapper-bootstrap)). `run_maven` under `MAVEN_ALLOW_ARBITRARY_EXECUTION=true` never gets `--offline`. |
 | `MAVEN_ALLOW_ARBITRARY_EXECUTION` | `false` | `true`, `false`, `1` or `0`; any other value stops the server at startup. When `true`, `run_maven` passes its arguments unchanged: nothing is rejected and no flag is added (see [Arbitrary Maven goals and arguments](#arbitrary-maven-goals-and-arguments)). |
 | `MAVEN_TIMEOUT_SECONDS` | `300` | Maximum runtime of one Maven child process. |
+| `MAVEN_CHILD_ENVIRONMENT_ALLOWLIST` | none | Comma-separated variable names or `NAME*` prefixes that the Maven and jenv children receive in addition to the default ones; an invalid value stops the server at startup (see [Maven child environment](#maven-child-environment)). |
+| `MAVEN_MCP_CHILD_ENVIRONMENT` | `allowlist` | `allowlist` or `inherit`; any other value stops the server at startup. `inherit` passes the whole server environment, except the server's own settings, to the Maven and jenv children. |
 | `MAX_MAVEN_OUTPUT_BYTES` | `1048576` | Separate upper limit for stdout and stderr. |
 | `MAVEN_MCP_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/maven-mcp` or `$HOME/.cache/maven-mcp/runtime` | User-private directory for live runtime status files consumed by `maven-mcp stats`. |
 | `MAVEN_MCP_INDEX_CACHE` | `true` | `false` (or `0`) disables the [persistent index cache](#persistent-index-cache); every process then builds its first project index cold. |
@@ -2290,6 +2350,7 @@ are fast, because they reuse the in-memory index and the
 | `project_path must contain a pom.xml` | Pass the directory of the root `pom.xml`; in a multi-module build, that is the reactor root. |
 | `MAVEN_EXECUTABLE must be an absolute executable path when no Maven Wrapper is available` | Add the Maven Wrapper to the project (executable `mvnw` and `.mvn/wrapper/maven-wrapper.properties`), or set `MAVEN_EXECUTABLE` to the absolute path of `mvn`. |
 | `the Maven Wrapper distribution is not cached` | Run `./mvnw --version` in the project once while online, or set `MAVEN_EXECUTION_NETWORK=true` (see [Maven Wrapper bootstrap](#maven-wrapper-bootstrap)). |
+| Maven reports an unresolved `${env.NAME}` property, or a repository login or wrapper mirror stopped working | The Maven child receives only an allowlisted environment. Add the variable to `MAVEN_CHILD_ENVIRONMENT_ALLOWLIST` (see [Maven child environment](#maven-child-environment)). |
 | `run_maven rejected the argument` | Drop the argument, or let the host set `MAVEN_ALLOW_ARBITRARY_EXECUTION=true` (see [Arbitrary Maven goals and arguments](#arbitrary-maven-goals-and-arguments)). |
 
 **Java and jenv.** With `--jenv`, Java is selected for each request from the

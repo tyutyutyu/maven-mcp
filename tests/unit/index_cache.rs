@@ -327,24 +327,36 @@ fn a_classpath_manifest_is_reusable_only_while_everything_it_depends_on_is_uncha
     };
 
     assert_eq!(
-        manifest().reusable_classpath("context", &project),
+        manifest().reusable_classpath("context", &project, &ChildEnvironment::default()),
         Some((
             vec![jar.clone()],
             stamps_only(std::slice::from_ref(&settings))
         ))
     );
-    assert_eq!(manifest().reusable_classpath("other", &project), None);
+    assert_eq!(
+        manifest().reusable_classpath("other", &project, &ChildEnvironment::default()),
+        None
+    );
     let edited_pom = ProjectFingerprint::capture([directory.path().join("other.xml")]);
-    assert_eq!(manifest().reusable_classpath("context", &edited_pom), None);
+    assert_eq!(
+        manifest().reusable_classpath("context", &edited_pom, &ChildEnvironment::default()),
+        None
+    );
 
     let stale_settings = manifest();
     fs::write(&settings, "changed").unwrap();
-    assert_eq!(stale_settings.reusable_classpath("context", &project), None);
+    assert_eq!(
+        stale_settings.reusable_classpath("context", &project, &ChildEnvironment::default()),
+        None
+    );
     settled_file(&settings);
 
     let missing_entry = manifest();
     fs::remove_file(&jar).unwrap();
-    assert_eq!(missing_entry.reusable_classpath("context", &project), None);
+    assert_eq!(
+        missing_entry.reusable_classpath("context", &project, &ChildEnvironment::default()),
+        None
+    );
 
     fs::write(&settings, "recent").unwrap();
     assert!(

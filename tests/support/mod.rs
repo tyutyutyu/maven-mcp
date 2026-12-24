@@ -179,6 +179,8 @@ impl TestServer {
                 .env_remove("MAVEN_EXECUTABLE")
                 .env_remove("MAVEN_EXECUTION_NETWORK")
                 .env_remove("MAVEN_ALLOW_ARBITRARY_EXECUTION")
+                .env_remove("MAVEN_MCP_CHILD_ENVIRONMENT")
+                .env_remove("MAVEN_CHILD_ENVIRONMENT_ALLOWLIST")
                 .env_remove("MVNW_REPOURL");
             if let (Some(trusted_directory), Some(project_path)) =
                 (&self.trusted_project_directory, &self.project_path)
@@ -271,6 +273,17 @@ impl TestServer {
         Ok(project_path)
     }
 
+    /// The variable names, one per line, of the environment the fake jenv was last started with.
+    pub fn jenv_child_environment(&self) -> Result<String> {
+        let jenv_root = self
+            .jenv_root
+            .as_ref()
+            .context("test server has no jenv root")?;
+        Ok(std::fs::read_to_string(
+            jenv_root.path().join("child-environment"),
+        )?)
+    }
+
     pub fn set_jenv_version(&self, project_path: &Path, version: &str) -> Result<()> {
         let jenv_root = self
             .jenv_root
@@ -295,6 +308,7 @@ fn fixture_jenv_root() -> Result<TempDir> {
     write_executable(
         &root.path().join("bin/jenv"),
         r#"#!/bin/sh
+awk 'BEGIN { for (name in ENVIRON) print name }' > "$JENV_ROOT/child-environment"
 [ -z "${JENV_VERSION:-}" ] || exit 21
 [ -z "${JENV_DIR:-}" ] || exit 22
 version=$(sed -n '1p' .java-version)
@@ -313,6 +327,15 @@ fn write_java_asserting_wrapper(project_path: &Path, java_home: &Path) -> Result
             "#!/bin/sh\n[ \"$JAVA_HOME\" = '{}' ] || exit 31\ncase \"$PATH\" in \"$JAVA_HOME/bin:\"*) printf '%s\\n' '[INFO] BUILD SUCCESS' ;; *) exit 32 ;; esac\n",
             java_home.display()
         ),
+    )
+}
+
+/// Replaces the wrapper with one that writes the names of its environment variables, never
+/// their values, to `child-environment`.
+pub fn install_environment_dumping_wrapper(project: &Path) -> Result<()> {
+    write_executable(
+        &project.join("mvnw"),
+        "#!/bin/sh\nawk 'BEGIN { for (name in ENVIRON) print name }' > child-environment\n",
     )
 }
 

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::*;
-use crate::config::JavaEnvironment;
+use crate::config::{ChildEnvironment, JavaEnvironment};
 use crate::project::{MavenRunResult, MavenRunStatus, StreamTails};
 
 fn build(status: MavenRunStatus, stdout: &str) -> MavenBuildResult {
@@ -30,6 +30,7 @@ fn execution(network_enabled: bool, repository: bool) -> MavenExecutionConfig {
         network_enabled,
         allow_arbitrary_execution: false,
         java_environment: JavaEnvironment::Inherit,
+        child_environment: ChildEnvironment::default(),
     }
 }
 
