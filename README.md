@@ -2875,7 +2875,7 @@ There are four separate verification levels:
 | Level | Command | When | Network, credentials |
 | --- | --- | --- | --- |
 | Deterministic gate | `scripts/test-pyramid.sh` | before every handoff and in the required `verify` check | none; synthetic fixtures and fake Maven wrappers, no Maven, JDK or `~/.m2` |
-| Real Maven smoke | `scripts/real-maven-smoke.sh` | on demand | network once to prepare a pinned Maven and plugins; then offline |
+| Real Maven smoke | `scripts/real-maven-smoke.sh` | on demand, and weekly in the non-required `Real Maven` workflow | network once to prepare a pinned Maven, plugins and test libraries; then offline |
 | Multi-project dogfood smoke | `scripts/dogfood-smoke.sh` | on demand, with an installed binary | the user's own trusted Maven projects, JDK and Maven repository |
 | Agent eval | `scripts/run-agent-eval.sh` | only when separately decided | a model provider account; usually paid |
 
@@ -2927,6 +2927,7 @@ real Apache Maven:
 
 ```bash
 scripts/real-maven-smoke.sh            # prepare once, then run offline
+scripts/real-maven-smoke.sh --prepare  # only prepare, without running the tests
 scripts/real-maven-smoke.sh --refresh  # re-download and re-prepare first
 ```
 
@@ -2934,17 +2935,29 @@ It pins Apache Maven `3.9.9` (verified by SHA-512), `maven-dependency-plugin`
 `3.8.1` and `maven-help-plugin` `3.5.1`, and accepts a JDK with major version
 17, 21 or 25 from `JAVA_HOME` or `PATH` (with jenv: `jenv exec
 scripts/real-maven-smoke.sh`). Prerequisites are `curl`, `sha512sum`, `tar` and
-Cargo. A one-time online step resolves only the pinned plugins into
-`target/real-maven-smoke/` with an empty `<settings/>` file. Each run then
-copies that repository into a temporary directory, adds synthetic artifacts, and
-runs Maven offline, never reading `~/.m2` or the user's Maven settings or
-`~/.mavenrc`. The ignored Cargo tests in `tests/real_maven_smoke.rs` check that
-real Maven reproduces the versioned `tests/fixtures/dependency_tree.txt` capture
-and that the server's dependency, classpath, class search and effective-POM
-tools work against real Maven over STDIO, including that the `build` classpath
-omits a `test` scope dependency that the `test` classpath includes, and that the
-index of a multi-module project whose sibling SNAPSHOT is not built cannot be
-created offline.
+Cargo. A one-time online step resolves the pinned plugins and the dependencies
+of the compiled project into `target/real-maven-smoke/` with an empty
+`<settings/>` file; it runs again when the script or one of that project's POM
+files changes. Each run then copies that repository into a temporary directory,
+adds synthetic artifacts, and runs Maven offline, never reading `~/.m2` or the
+user's Maven settings or `~/.mavenrc`.
+
+The ignored Cargo tests in `tests/real_maven_smoke.rs` check that real Maven
+reproduces the versioned `tests/fixtures/dependency_tree.txt` capture and that
+the server's dependency, classpath, class search and effective-POM tools work
+against real Maven over STDIO, including that the `build` classpath omits a
+`test` scope dependency that the `test` classpath includes, and that the index
+of a multi-module project whose sibling SNAPSHOT is not built cannot be created
+offline.
+
+They also build the two-module project in `tests/fixtures/real_maven/`, which
+uses JUnit 5 (`@Nested` and `@ParameterizedTest`), Surefire and JaCoCo and has
+one test that fails on purpose. On it they check the structured results of
+`run_maven`, `get_maven_classpath`, `run_maven_lifecycle` with `verify`,
+`get_jacoco_coverage`, `get_jacoco_coverage_gaps`, `list_maven_test_classes` and
+`run_maven_test`. Every tool call of these tests on the server, with its result,
+is written to `target/mcp-test-report/real-maven-smoke.md`.
+
 `target/real-maven-smoke/` is a local
 cache; do not commit it.
 
@@ -3031,8 +3044,25 @@ toolchain pinned in `rust-toolchain.toml`, except `MSRV`:
   is called.
 - `verify` passes only when every job above passed. It is the required status check.
 
-The workflow has read-only repository permissions, does not persist checkout
-credentials, and uses no dependency cache.
+The `Verify` workflow has read-only repository permissions, does not persist
+checkout credentials, and uses no dependency cache.
+
+The `Real Maven` workflow (`.github/workflows/real-maven.yml`) runs the
+[real Maven smoke](#real-maven-smoke) every Monday at 04:43 UTC and on demand
+(`workflow_dispatch`), with Apache Maven `3.9.9` on Temurin JDK 17, 21 and 25.
+It does not run for pushes or pull requests and is not a required check, so its
+failures never block a merge. It has read-only repository permissions, and it
+caches `target/real-maven-smoke/` (the pinned Maven and the plugin repository).
+
+To read a failed run, open the `Real Maven smoke (JDK <major>)` job; the other
+JDKs run to the end as well. A failure in `Prepare Maven and the plugin
+repository` is a download problem or a broken pin. A failure in `Run the real
+Maven smoke` names the failed test and assertion in the log. The
+`real-maven-smoke-jdk-<major>` artifact (kept for 14 days) holds
+`real-maven-smoke.md`, with every tool call, its arguments and its result,
+including the Maven output; the last entry is usually the one that the failed
+assertion read. To reproduce, run `scripts/real-maven-smoke.sh` with the same
+JDK.
 
 A pushed `v<version>` tag starts the separate `Release` workflow
 (`.github/workflows/release.yml`), which runs this complete `Verify` workflow

@@ -325,6 +325,22 @@ cargo test --test mcp_interface --locked
 cargo test --test mcp_scenarios --locked
 ```
 
+The real Maven smoke is opt-in and needs a JDK 17, 21 or 25 and network access
+for its first run:
+
+```bash
+scripts/real-maven-smoke.sh
+```
+
+It runs the `#[ignore]` tests of `tests/real_maven_smoke.rs`, which the gate
+compiles but does not execute. `tests/fixtures/real_maven/` is the compiled
+two-module JUnit 5 project that they build; its POM files pin every plugin and
+library that the offline run may resolve, and the script prepares its repository
+again when they change. The scheduled, non-required `Real Maven` workflow
+(`.github/workflows/real-maven.yml`) runs the script on JDK 17, 21 and 25; see
+"Hosted CI" in `README.md`. Run the smoke after changing how the server invokes
+Maven or parses its output and reports.
+
 The complete pre-handoff verification gate is:
 
 ```bash

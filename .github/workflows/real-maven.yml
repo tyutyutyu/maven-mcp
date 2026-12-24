@@ -1,0 +1,70 @@
+name: Real Maven
+
+# The real Maven smoke (scripts/real-maven-smoke.sh) on every supported JDK. It runs on a
+# schedule and on demand only, never for a push or a pull request, so it is not a required
+# check and cannot block a merge. A failed run stays red in the Actions tab.
+on:
+  schedule:
+    - cron: "43 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-maven-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: Real Maven smoke (JDK ${{ matrix.java }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [17, 21, 25]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The toolchain, profile and components come from rust-toolchain.toml. The cache is off:
+      # restoring and saving it costs more runner time than it saves.
+      - name: Install pinned Rust toolchain
+        uses: moonrepo/setup-rust@abb2d32350334249b178c401e5ec5836e0cd88d3 # v1.3.0
+        with:
+          inherit-toolchain: true
+          cache: false
+
+      - name: Install JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      # The pinned Maven and the plugin repository. The script prepares them again when the
+      # key inputs change, so there is no fallback key.
+      - name: Cache the pinned Maven and plugin repository
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/real-maven-smoke/
+          key: real-maven-smoke-${{ hashFiles('scripts/real-maven-smoke.sh', 'tests/fixtures/real_maven/**/pom.xml') }}
+
+      # The only step that resolves Maven artifacts from the network.
+      - name: Prepare Maven and the plugin repository
+        run: scripts/real-maven-smoke.sh --prepare
+
+      - name: Run the real Maven smoke
+        run: scripts/real-maven-smoke.sh
+
+      - name: Upload smoke report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: real-maven-smoke-jdk-${{ matrix.java }}
+          path: target/mcp-test-report/
+          if-no-files-found: warn
+          retention-days: 14
