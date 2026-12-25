@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, ffi::OsString, fs::File, time::SystemTime};
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    fs::File,
+    time::{Instant, SystemTime},
+};
 
 use tempfile::TempDir;
 
@@ -26,6 +31,41 @@ fn write_records(cache: &PersistentIndexCache, records: &[PersistableRecord]) {
 
 fn stored(cache: &PersistentIndexCache, path: &str) -> Option<Vec<u8>> {
     PersistedRecords::load(&cache.reader().unwrap(), Path::new(path))
+}
+
+fn stored_classpath(cache: &PersistentIndexCache, context: &str) -> Option<Vec<u8>> {
+    cache.reader().unwrap().load_classpath(context)
+}
+
+/// A record whose payload really occupies `bytes`; `write` never decodes payloads.
+fn raw_record(number: usize, bytes: usize) -> PersistableRecord {
+    PersistableRecord {
+        path: PathBuf::from(format!("/repo/{number}.jar")),
+        payload: vec![0xab; bytes],
+    }
+}
+
+/// Records the use of every entry `age` in the past.
+fn age_entries(cache: &PersistentIndexCache, age: Duration) {
+    let used = i64::try_from(unix_ms()).unwrap() - i64::try_from(age.as_millis()).unwrap();
+    Connection::open(cache.database_path())
+        .unwrap()
+        .execute("UPDATE records SET last_used = ?1", [used])
+        .unwrap();
+}
+
+fn pragma(connection: &Connection, name: &str) -> i64 {
+    connection
+        .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+        .unwrap()
+}
+
+fn rows(connection: &Connection, table: &str) -> i64 {
+    connection
+        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
 }
 
 fn mode(path: &Path) -> u32 {
@@ -71,8 +111,11 @@ fn records_and_classpaths_are_stored_privately_and_read_back() {
         Some(records[0].payload.clone())
     );
     assert_eq!(stored(&cache, "/repo/b.jar"), None);
-    assert_eq!(cache.load_classpath("context"), Some(b"manifest".to_vec()));
-    assert_eq!(cache.load_classpath("other"), None);
+    assert_eq!(
+        stored_classpath(&cache, "context"),
+        Some(b"manifest".to_vec())
+    );
+    assert_eq!(stored_classpath(&cache, "other"), None);
     assert_eq!(mode(&directory.path().join("index")), 0o700);
     assert_eq!(mode(&cache.database_path()), 0o600);
 
@@ -80,7 +123,7 @@ fn records_and_classpaths_are_stored_privately_and_read_back() {
         .forget_project_classpaths(Path::new("/projects/a"))
         .unwrap();
     assert_eq!(
-        cache.load_classpath("context"),
+        stored_classpath(&cache, "context"),
         Some(b"manifest".to_vec()),
         "a key outside the project scope stays"
     );
@@ -108,13 +151,20 @@ fn forgetting_a_project_drops_every_context_of_that_root_only() {
         .forget_project_classpaths(Path::new("/projects/a"))
         .unwrap();
 
-    assert_eq!(cache.load_classpath(&first), None);
-    assert_eq!(cache.load_classpath(&second), None, "every environment");
+    assert_eq!(stored_classpath(&cache, &first), None);
+    assert_eq!(stored_classpath(&cache, &second), None, "every environment");
     assert_eq!(
-        cache.load_classpath(&sibling),
+        stored_classpath(&cache, &sibling),
         Some(b"manifest".to_vec()),
         "a root sharing the prefix stays"
     );
+    let connection = Connection::open(cache.database_path()).unwrap();
+    assert_eq!(
+        rows(&connection, "payloads"),
+        1,
+        "forgotten entries leave no payload behind"
+    );
+    assert_eq!(rows(&connection, "orphans"), 0);
 }
 
 #[test]
@@ -211,6 +261,7 @@ fn the_byte_budget_evicts_least_recently_used_entries() {
         write_records(&cache, &[record(&format!("/repo/{number}.jar"), 1000)]);
         std::thread::sleep(Duration::from_millis(2));
     }
+    age_entries(&cache, Duration::from_secs(2 * 3600));
     // Reusing the oldest entry makes it the most recently used one.
     cache
         .write(&CacheUpdate {
@@ -605,4 +656,380 @@ fn environment_digests_separate_adjacent_values() {
 
     assert_ne!(digest(&["ab", "c"]), digest(&["a", "bc"]));
     assert_eq!(digest(&["ab", "c"]), digest(&["ab", "c"]));
+}
+
+#[test]
+fn a_new_database_keeps_metadata_apart_in_a_write_ahead_log() {
+    let directory = TempDir::new().unwrap();
+    let cache = cache(&directory, 1 << 20);
+    write_records(&cache, &[record("/repo/a.jar", 10)]);
+
+    let connection = Connection::open(cache.database_path()).unwrap();
+    let journal: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal, "wal");
+    assert_eq!(pragma(&connection, "auto_vacuum"), 2, "incremental");
+    let columns: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('records') WHERE type = 'BLOB'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(columns, 0, "no payload beside the metadata");
+}
+
+#[test]
+fn writers_creating_one_database_together_all_succeed() {
+    const WRITERS: usize = 8;
+    for _ in 0..10 {
+        let directory = TempDir::new().unwrap();
+        let start = std::sync::Barrier::new(WRITERS);
+
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (directory, start) = (&directory, &start);
+                scope.spawn(move || {
+                    let cache = cache(directory, 1 << 20);
+                    start.wait();
+                    write_records(&cache, &[record(&format!("/repo/{writer}.jar"), 10)]);
+                });
+            }
+        });
+
+        let cache = cache(&directory, 1 << 20);
+        for writer in 0..WRITERS {
+            assert!(stored(&cache, &format!("/repo/{writer}.jar")).is_some());
+        }
+        let connection = Connection::open(cache.database_path()).unwrap();
+        assert_eq!(pragma(&connection, "auto_vacuum"), 2);
+        assert_eq!(cache.recovery_epoch().unwrap(), 0, "never rebuilt");
+    }
+}
+
+#[test]
+fn a_warm_build_that_reuses_every_record_barely_writes_the_log() {
+    const RECORDS: usize = 100;
+    let directory = TempDir::new().unwrap();
+    let cache = cache(&directory, 1 << 30);
+    let records = (0..RECORDS)
+        .map(|number| raw_record(number, 1 << 20))
+        .collect::<Vec<_>>();
+    let manifest = vec![0xcd; 16 * 1024];
+    cache
+        .write(&CacheUpdate {
+            classpath: Some(("context", manifest.clone())),
+            records: &records,
+            reused: &[],
+        })
+        .unwrap();
+    let reused = records
+        .iter()
+        .map(|record| record.path.clone())
+        .collect::<Vec<_>>();
+    let warm = CacheUpdate {
+        classpath: Some(("context", manifest)),
+        records: &[],
+        reused: &reused,
+    };
+    // An open connection keeps the write-ahead log from being deleted on close.
+    let observer = Connection::open(cache.database_path()).unwrap();
+    let mut log = cache.database_path().into_os_string();
+    log.push("-wal");
+    let log_bytes = || fs::metadata(PathBuf::from(&log)).map_or(0, |metadata| metadata.len());
+    let truncate_log = || {
+        observer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        assert_eq!(log_bytes(), 0);
+    };
+
+    truncate_log();
+    cache.write(&warm).unwrap();
+    assert_eq!(
+        log_bytes(),
+        0,
+        "entries used within the hour are not written"
+    );
+
+    age_entries(&cache, Duration::from_secs(2 * 3600));
+    truncate_log();
+    cache.write(&warm).unwrap();
+    assert!(log_bytes() > 0, "a due use is recorded");
+    assert!(log_bytes() < 1 << 20, "{} bytes", log_bytes());
+    let stale: i64 = observer
+        .query_row(
+            "SELECT COUNT(*) FROM records WHERE last_used < ?1",
+            [i64::try_from(unix_ms()).unwrap() - TOUCH_INTERVAL_MS],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stale, 0, "every reused entry was touched");
+}
+
+#[test]
+fn a_write_with_nothing_to_change_does_not_wait_for_another_writer() {
+    let directory = TempDir::new().unwrap();
+    let cache = PersistentIndexCache {
+        busy_timeout: Duration::from_millis(50),
+        ..cache(&directory, 1 << 20)
+    };
+    write_records(&cache, &[record("/repo/a.jar", 10)]);
+    let writer = Connection::open(cache.database_path()).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let reused = [PathBuf::from("/repo/a.jar")];
+    let warm = CacheUpdate {
+        reused: &reused,
+        ..CacheUpdate::default()
+    };
+
+    cache.write(&warm).unwrap();
+
+    writer
+        .execute("UPDATE records SET last_used = 0", [])
+        .unwrap();
+    writer.execute_batch("COMMIT; BEGIN IMMEDIATE;").unwrap();
+    let error = cache.write(&warm).unwrap_err();
+    assert!(is_contended(&error), "{error:#}");
+    assert_eq!(crate::log_safety::error_category(&error), "sqlite_busy");
+}
+
+/// The fastest of several evictions over fresh connections, each rolled back, and the number
+/// of entries one keeps. No eviction may delete a payload, which frees all of its pages; only
+/// a few pages of metadata may become free.
+fn eviction_time(cache: &PersistentIndexCache, max_bytes: u64) -> (Duration, i64) {
+    (0..5)
+        .map(|_| {
+            let mut connection = Connection::open(cache.database_path()).unwrap();
+            let transaction = connection.transaction().unwrap();
+            let free = pragma(&transaction, "freelist_count");
+            let started = Instant::now();
+            evict_to_budget(&transaction, max_bytes).unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(rows(&transaction, "payloads"), 100, "no payload is deleted");
+            let freed = pragma(&transaction, "freelist_count") - free;
+            assert!(freed < 32, "{freed} pages freed");
+            (elapsed, rows(&transaction, "records"))
+        })
+        .min()
+        .unwrap()
+}
+
+#[test]
+fn eviction_time_does_not_grow_with_the_payload_size() {
+    const RECORDS: usize = 100;
+    let filled = |bytes: usize| {
+        let directory = TempDir::new().unwrap();
+        let cache = cache(&directory, 1 << 30);
+        let records = (0..RECORDS)
+            .map(|number| raw_record(number, bytes))
+            .collect::<Vec<_>>();
+        write_records(&cache, &records);
+        (directory, cache)
+    };
+    let (_small_directory, small) = filled(1 << 10);
+    let (_large_directory, large) = filled(1 << 20);
+    // Within the budget, as after nearly every write, and over it by half of the entries.
+    let budgets = [
+        (1 << 30, 1 << 30, 100..=100),
+        (50 * (1 << 10), 50 * (1 << 20), 45..=50),
+    ];
+
+    for (small_budget, large_budget, kept) in budgets {
+        let (small_time, small_kept) = eviction_time(&small, small_budget);
+        let (large_time, large_kept) = eviction_time(&large, large_budget);
+        assert!(kept.contains(&small_kept), "{small_kept}");
+        assert!(kept.contains(&large_kept), "{large_kept}");
+        assert!(
+            large_time < small_time * 5 + Duration::from_millis(5),
+            "1 KiB payloads: {small_time:?}, 1 MiB payloads: {large_time:?}"
+        );
+    }
+}
+
+#[test]
+fn payloads_of_deleted_entries_are_freed_after_the_commit_or_by_a_later_write() {
+    let directory = TempDir::new().unwrap();
+    let cache_of_all = cache(&directory, 1 << 30);
+    let records = (0..3 * RECLAIM_BATCH as usize)
+        .map(|number| raw_record(number, 8 << 10))
+        .collect::<Vec<_>>();
+    write_records(&cache_of_all, &records);
+    let connection = Connection::open(cache_of_all.database_path()).unwrap();
+    let stored = |connection: &Connection| {
+        (
+            rows(connection, "records"),
+            rows(connection, "payloads"),
+            rows(connection, "orphans"),
+        )
+    };
+
+    // One write evicts more than one batch and frees all of it.
+    write_records(&cache(&directory, 1), &[]);
+    assert_eq!(stored(&connection), (0, 0, 0));
+
+    // Entries deleted by a write that could not free their payloads, after a crash for example.
+    write_records(&cache_of_all, &records);
+    let first_id: i64 = connection
+        .query_row("SELECT MIN(id) FROM records", [], |row| row.get(0))
+        .unwrap();
+    assert!(
+        first_id > i64::try_from(records.len()).unwrap(),
+        "ids are never reused"
+    );
+    connection.execute("DELETE FROM records", []).unwrap();
+    let count = i64::try_from(records.len()).unwrap();
+    assert_eq!(stored(&connection), (0, count, count));
+
+    // A busy database is not waited for and only postpones the work.
+    connection.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let started = Instant::now();
+    cache_of_all.write(&CacheUpdate::default()).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    connection.execute_batch("COMMIT;").unwrap();
+    assert_eq!(stored(&connection), (0, count, count));
+
+    cache_of_all.write(&CacheUpdate::default()).unwrap();
+    assert_eq!(stored(&connection), (0, 0, 0));
+}
+
+#[test]
+fn a_use_recorded_while_a_writer_waited_is_kept() {
+    let directory = TempDir::new().unwrap();
+    let cache = cache(&directory, 1 << 20);
+    write_records(&cache, &[record("/repo/a.jar", 10)]);
+    age_entries(&cache, Duration::from_secs(2 * 3600));
+    let connection = Connection::open(cache.database_path()).unwrap();
+    let last_used = || -> i64 {
+        connection
+            .query_row("SELECT last_used FROM records", [], |row| row.get(0))
+            .unwrap()
+    };
+    let reused = [PathBuf::from("/repo/a.jar")];
+    let update = CacheUpdate {
+        reused: &reused,
+        ..CacheUpdate::default()
+    };
+    let now = i64::try_from(unix_ms()).unwrap();
+    let changes = cache.pending_changes(&connection, &update, now).unwrap();
+    assert_eq!(changes.touched.len(), 1);
+
+    // Another process records the use after this one decided that it is due.
+    connection
+        .execute("UPDATE records SET last_used = ?1", [now + 1])
+        .unwrap();
+    cache.touch(&connection, &changes.touched, now).unwrap();
+    assert_eq!(last_used(), now + 1);
+
+    age_entries(&cache, Duration::from_secs(2 * 3600));
+    cache.touch(&connection, &changes.touched, now).unwrap();
+    assert_eq!(last_used(), now, "a due use is still recorded");
+}
+
+#[test]
+fn a_concurrent_large_write_neither_blocks_nor_empties_a_reader() {
+    let directory = TempDir::new().unwrap();
+    let writer = cache(&directory, 1 << 30);
+    let reading = cache(&directory, 1 << 30);
+    let stored = raw_record(0, 4096);
+    write_records(&writer, std::slice::from_ref(&stored));
+    let large = [raw_record(1, 50 << 20)];
+
+    std::thread::scope(|scope| {
+        let write = scope.spawn(|| write_records(&writer, &large));
+        loop {
+            let finished = write.is_finished();
+            let reader = reading.reader().unwrap();
+            assert_eq!(
+                PersistedRecords::load(&reader, &stored.path),
+                Some(stored.payload.clone())
+            );
+            assert!(!reader.skips_persistence());
+            if finished {
+                break;
+            }
+        }
+        write.join().unwrap();
+    });
+}
+
+#[test]
+fn a_busy_database_makes_the_reader_skip_persistence_once() {
+    let directory = TempDir::new().unwrap();
+    let cache = PersistentIndexCache {
+        busy_timeout: Duration::from_millis(50),
+        ..cache(&directory, 1 << 20)
+    };
+    write_records(&cache, &[record("/repo/a.jar", 10)]);
+    let owner = Connection::open(cache.database_path()).unwrap();
+    owner
+        .execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             BEGIN EXCLUSIVE; UPDATE records SET created = 0; COMMIT;",
+        )
+        .unwrap();
+
+    let reader = cache.reader().unwrap();
+
+    assert!(reader.skips_persistence());
+    drop(owner);
+    assert_eq!(
+        PersistedRecords::load(&reader, Path::new("/repo/a.jar")),
+        None,
+        "no second wait in the same request"
+    );
+    assert_eq!(cache.recovery_epoch().unwrap(), 0, "busy is not damage");
+    assert!(stored(&cache, "/repo/a.jar").is_some());
+}
+
+#[test]
+fn a_held_recovery_lock_times_out_with_its_own_category() {
+    let directory = TempDir::new().unwrap();
+    let cache = PersistentIndexCache {
+        lock_timeout: Duration::from_millis(50),
+        ..cache(&directory, 1 << 20)
+    };
+    write_records(&cache, &[record("/repo/a.jar", 10)]);
+    let holder = File::open(cache.lock_path()).unwrap();
+    holder.lock().unwrap();
+
+    let error = cache.write(&CacheUpdate::default()).unwrap_err();
+
+    assert!(is_contended(&error), "{error:#}");
+    assert_eq!(
+        crate::log_safety::error_category(&error),
+        "cache_lock_timeout"
+    );
+    assert!(cache.reader().unwrap().skips_persistence());
+    drop(holder);
+    assert!(stored(&cache, "/repo/a.jar").is_some());
+}
+
+#[test]
+fn compaction_is_bounded_and_never_waits_for_another_writer() {
+    let directory = TempDir::new().unwrap();
+    let cache = cache(&directory, 1 << 30);
+    write_records(&cache, &[raw_record(0, 8 << 20)]);
+    let mut connection = Connection::open(cache.database_path()).unwrap();
+    connection
+        .execute_batch("DELETE FROM records; DELETE FROM payloads; DELETE FROM orphans;")
+        .unwrap();
+    let free = pragma(&connection, "freelist_count");
+    assert!(free > i64::from(VACUUM_PAGES), "{free}");
+
+    let writer = Connection::open(cache.database_path()).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let started = Instant::now();
+    tidy(&mut connection, true);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(pragma(&connection, "freelist_count"), free, "busy");
+    writer.execute_batch("ROLLBACK;").unwrap();
+
+    tidy(&mut connection, true);
+    let left = pragma(&connection, "freelist_count");
+    assert!(
+        left < free && left >= free - i64::from(VACUUM_PAGES),
+        "{free} free pages, {left} left"
+    );
 }

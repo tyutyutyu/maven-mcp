@@ -6048,11 +6048,11 @@ async fn missing_damaged_or_incompatible_caches_are_rebuilt_automatically() -> R
 
     // Downgrade: entries written by a newer version are not reused, and are kept for it.
     let connection = rusqlite::Connection::open(&database)?;
-    connection.execute("UPDATE entries SET tool = '99.0.0+newer'", [])?;
+    connection.execute("UPDATE records SET tool_version = '99.0.0+newer'", [])?;
     drop(connection);
     rebuilt(4).await?;
     let newer: i64 = rusqlite::Connection::open(&database)?.query_row(
-        "SELECT COUNT(*) FROM entries WHERE tool = '99.0.0+newer'",
+        "SELECT COUNT(*) FROM records WHERE tool_version = '99.0.0+newer'",
         [],
         |row| row.get(0),
     )?;
@@ -6109,20 +6109,28 @@ async fn concurrent_processes_and_an_interrupted_write_never_expose_a_partial_ca
     assert_eq!(found, every_class());
     assert_eq!(persisted_counters(&cache), (1, 3, 0));
 
-    // A process killed while its write transaction waits for the commit lock leaves only a
-    // journal, which rolls back: no partial entry becomes visible.
+    // A process killed inside its write transaction leaves only uncommitted log frames: no
+    // partial entry becomes visible. The trigger keeps the transaction open after the new
+    // record's metadata and payload are inserted.
     support::write_class_jar(
         &repository_jar(&project, "alpha"),
         &class_list(&["org/t/AlphaOne", "org/t/AlphaTwo"]),
     )?;
     support::settle_tree(&project)?;
-    let reader = rusqlite::Connection::open(&database)?;
-    reader.execute_batch("BEGIN; SELECT COUNT(*) FROM entries;")?;
+    let observer = rusqlite::Connection::open(&database)?;
+    observer.execute_batch(
+        "CREATE VIEW endless AS
+             WITH RECURSIVE steps(step) AS (SELECT 1 UNION ALL SELECT step + 1 FROM steps)
+             SELECT step FROM steps;
+         CREATE TRIGGER hang AFTER INSERT ON payloads
+         BEGIN
+             SELECT COUNT(*) FROM endless;
+         END;",
+    )?;
+    observer.busy_timeout(std::time::Duration::ZERO)?;
     let (writer, pid) = server.connect_with_limits(PERSISTED).await?;
     let interrupted = spawn_search(&writer, &project).await?;
-    let mut journal = database.clone().into_os_string();
-    journal.push("-journal");
-    wait_for_path(Path::new(&journal)).await?;
+    wait_for_write_lock(&observer).await?;
     std::process::Command::new("kill")
         .args(["-KILL", &pid.to_string()])
         .status()?;
@@ -6130,8 +6138,9 @@ async fn concurrent_processes_and_an_interrupted_write_never_expose_a_partial_ca
         interrupted.await?.is_err(),
         "the killed process did not answer"
     );
-    reader.execute_batch("COMMIT;")?;
-    drop(reader);
+    observer.busy_timeout(std::time::Duration::from_secs(5))?;
+    observer.execute_batch("DROP TRIGGER hang; DROP VIEW endless;")?;
+    drop(observer);
 
     let (found, cache) = search_in_new_process(&server, &project, "Alpha", PERSISTED).await?;
     assert_eq!(found, names(&["org.t.AlphaOne", "org.t.AlphaTwo"]));
@@ -6146,6 +6155,131 @@ async fn concurrent_processes_and_an_interrupted_write_never_expose_a_partial_ca
     Ok(())
 }
 
+/// Waits until another process holds the write lock of the database `observer` reads.
+async fn wait_for_write_lock(observer: &rusqlite::Connection) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while observer.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("no process started a write"))
+}
+
+#[tokio::test]
+async fn a_concurrent_large_write_only_makes_a_reader_skip_persistence() -> Result<()> {
+    let (server, project) = persisted_project().await?;
+    let database = server.index_cache_database();
+    search_in_new_process(&server, &project, "One", PERSISTED).await?;
+
+    // Another process is 50 MB into a write; the reused entries are due for a use update.
+    let writer = rusqlite::Connection::open(&database)?;
+    writer.execute("UPDATE records SET last_used = 0", [])?;
+    writer.execute_batch(
+        "BEGIN IMMEDIATE;
+         INSERT INTO records (id, kind, key, tool_version, bytes, last_used, created)
+             VALUES (1000, 'record', '/other.jar', 'other', 52428800, 0, 0);
+         INSERT INTO payloads (id, payload) VALUES (1000, zeroblob(52428800));",
+    )?;
+
+    let runtime = tempfile::tempdir()?;
+    let (client, pid, mut stderr) = server
+        .connect_with_stderr(&[
+            support::PERSISTENT_INDEX_CACHE,
+            ("MAVEN_MCP_RUNTIME_DIR", runtime.path().to_str().unwrap()),
+        ])
+        .await?;
+    let diagnostics = tokio::spawn(async move {
+        let mut text = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut text).await?;
+        Ok::<_, std::io::Error>(text)
+    });
+    assert_eq!(class_names(&client, &project, "One").await?, every_class());
+    let cache = runtime_status(runtime.path(), pid)?["cache"].clone();
+    client.cancel().await?;
+    let diagnostics = diagnostics.await??;
+    writer.execute_batch("COMMIT;")?;
+
+    assert_eq!(persisted_counters(&cache), (1, 3, 0), "nothing is rebuilt");
+    assert_eq!(support::controlled_classpath_runs(&project), 1);
+    assert_eq!(
+        diagnostics.matches("skipping persistence").count(),
+        1,
+        "{diagnostics}"
+    );
+    assert_eq!(integrity(&database)?, "ok");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_classpath_that_could_not_be_forgotten_is_not_reused() -> Result<()> {
+    let (server, project) = persisted_project().await?;
+    let database = server.index_cache_database();
+    search_in_new_process(&server, &project, "One", PERSISTED).await?;
+    let project_path = project.display().to_string();
+    let manifest_id = || -> Result<i64> {
+        Ok(rusqlite::Connection::open(&database)?.query_row(
+            "SELECT id FROM records WHERE kind = 'classpath'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+
+    for (tool, arguments) in [
+        (
+            "refresh_maven_project",
+            json!({ "project_path": project_path }),
+        ),
+        (
+            "run_maven",
+            json!({ "project_path": project_path, "arguments": ["-v"] }),
+        ),
+    ] {
+        let (client, _, mut stderr) = server.connect_with_stderr(PERSISTED).await?;
+        let diagnostics = tokio::spawn(async move {
+            let mut text = String::new();
+            tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut text).await?;
+            Ok::<_, std::io::Error>(text)
+        });
+        let runs = support::controlled_classpath_runs(&project);
+        assert_eq!(class_names(&client, &project, "One").await?, every_class());
+        assert_eq!(support::controlled_classpath_runs(&project), runs);
+        let stored = manifest_id()?;
+
+        // Another process is writing, so the stored classpath cannot be deleted.
+        let writer = rusqlite::Connection::open(&database)?;
+        writer.execute_batch("BEGIN IMMEDIATE;")?;
+        call(&client, tool, arguments).await?;
+        if tool == "refresh_maven_project" {
+            assert_eq!(support::controlled_classpath_runs(&project), runs + 1);
+        }
+        writer.execute_batch("COMMIT;")?;
+
+        assert_eq!(class_names(&client, &project, "One").await?, every_class());
+        assert_eq!(
+            support::controlled_classpath_runs(&project),
+            runs + 1,
+            "{tool} resolves the classpath through Maven"
+        );
+        if tool == "run_maven" {
+            assert_ne!(
+                manifest_id()?,
+                stored,
+                "the next build replaces the manifest it could not delete"
+            );
+        }
+        client.cancel().await?;
+        let diagnostics = diagnostics.await??;
+        assert_eq!(
+            diagnostics.matches("skipping persistence").count(),
+            1,
+            "{diagnostics}"
+        );
+    }
+    assert_eq!(integrity(&database)?, "ok");
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_persisted_cache_is_size_bounded_and_forgotten_by_maven_runs_and_refreshes()
 -> Result<()> {
@@ -6153,7 +6287,7 @@ async fn the_persisted_cache_is_size_bounded_and_forgotten_by_maven_runs_and_ref
     let database = server.index_cache_database();
     let stored_bytes = || -> Result<i64> {
         Ok(rusqlite::Connection::open(&database)?.query_row(
-            "SELECT COALESCE(SUM(bytes), 0) FROM entries",
+            "SELECT COALESCE(SUM(bytes), 0) FROM records",
             [],
             |row| row.get(0),
         )?)

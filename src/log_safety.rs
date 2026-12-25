@@ -27,8 +27,16 @@ fn cause_category(cause: &(dyn std::error::Error + 'static)) -> Option<&'static 
     if cause.is::<cafebabe::ParseError>() {
         return Some("class_format");
     }
-    if cause.is::<rusqlite::Error>() {
-        return Some("sqlite");
+    if cause.is::<crate::index_cache::CacheLockTimeout>() {
+        return Some("cache_lock_timeout");
+    }
+    if let Some(error) = cause.downcast_ref::<rusqlite::Error>() {
+        return Some(match error.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                "sqlite_busy"
+            }
+            _ => "sqlite",
+        });
     }
     if cause.is::<serde_json::Error>() {
         return Some("encoding");

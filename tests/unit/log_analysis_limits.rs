@@ -284,6 +284,23 @@ fn event_size_estimate_covers_text_and_maven_details() {
 #[test]
 fn a_giant_sqlite_value_is_skipped_without_loading_it() {
     const GIANT: i64 = 48 * 1024 * 1024;
+    // SQLite's memory statistics are process-wide, so the measurement runs in a test process
+    // of its own, away from every other test that uses SQLite.
+    const ISOLATED: &str = "MAVEN_MCP_TEST_ISOLATED_SQLITE_MEMORY";
+    if std::env::var_os(ISOLATED).is_none() {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&test, "--exact"])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && report.contains("1 passed"),
+            "{report}"
+        );
+        return;
+    }
     let root = TempDir::new().unwrap();
     let path = root.path().join("kilo.db");
     kilo_database(&path, 1, 2);

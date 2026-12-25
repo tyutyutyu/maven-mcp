@@ -30,7 +30,8 @@ use crate::index::{
 };
 use crate::index_cache::{
     CacheUpdate, ClasspathManifest, ContextSources, PersistentIndexCache, ResolutionInputs,
-    ResolutionSources, classpath_context, decode_payload, encode_payload, resolution_inputs,
+    ResolutionSources, classpath_context, decode_payload, encode_payload, is_contended,
+    log_persistence_skip, resolution_inputs,
 };
 use crate::log_safety::{elapsed_ms, error_category};
 use crate::project::{
@@ -605,6 +606,8 @@ struct ResolvedClasspath {
     inputs: Option<ResolutionInputs>,
     /// The persisted classpath context of the resolution; empty without an on-disk cache.
     context: String,
+    /// The on-disk cache was busy or locked, so this request leaves it alone.
+    skip_persistence: bool,
     /// The local repository root derived once from `paths`, or the error of a classpath that
     /// mixes repositories.
     repository_root: Result<Option<PathBuf>, MixedRepositories>,
@@ -1028,7 +1031,8 @@ impl MavenMcpServer {
     }
 
     /// The classpath of the project's current context: a valid on-disk manifest when one
-    /// exists, otherwise Maven's `dependency:build-classpath` output. The context reads the
+    /// exists and nothing invalidated it, otherwise Maven's `dependency:build-classpath`
+    /// output. The context reads the
     /// project's configuration files, so it is derived in the blocking manifest lookup;
     /// `ownership` moves through it like through every other blocking job.
     async fn resolve_classpath(
@@ -1037,7 +1041,10 @@ impl MavenMcpServer {
         snapshot: &RunnerSnapshot,
         ownership: OwnedMutexGuard<()>,
     ) -> Result<(ResolvedClasspath, OwnedMutexGuard<()>), ErrorData> {
-        let (persisted, context, ownership) = match self.index_cache.clone() {
+        let reusable = self
+            .lock_projects()
+            .is_ok_and(|projects| projects.may_reuse_persisted_classpath(root));
+        let (persisted, context, skip_persistence, ownership) = match self.index_cache.clone() {
             Some(cache) => {
                 let root = root.to_owned();
                 let config = self.config.clone();
@@ -1050,8 +1057,10 @@ impl MavenMcpServer {
                         reactor_poms: &reactor_poms(&runner),
                         installation: &runner.installation_configuration(),
                     });
-                    let classpath = cache
-                        .load_classpath(&context)
+                    let reader = reusable.then(|| cache.reader()).flatten();
+                    let classpath = reader
+                        .as_ref()
+                        .and_then(|reader| reader.load_classpath(&context))
                         .and_then(|payload| decode_payload::<ClasspathManifest>(&payload).ok())
                         .and_then(|manifest| {
                             let environment = &config.execution.child_environment;
@@ -1061,11 +1070,12 @@ impl MavenMcpServer {
                             let repository_root = repository_root_for(&paths, &root, &config);
                             (paths, inputs, repository_root)
                         });
-                    (classpath, context, ownership)
+                    let skip = reader.is_some_and(|reader| reader.skips_persistence());
+                    (classpath, context, skip, ownership)
                 })
                 .await?
             }
-            None => (None, String::new(), ownership),
+            None => (None, String::new(), false, ownership),
         };
         if let Some((paths, inputs, repository_root)) = persisted {
             return Ok((
@@ -1074,6 +1084,7 @@ impl MavenMcpServer {
                     persisted: true,
                     inputs: Some(inputs),
                     context,
+                    skip_persistence,
                     repository_root,
                 },
                 ownership,
@@ -1130,6 +1141,7 @@ impl MavenMcpServer {
                 persisted: false,
                 inputs,
                 context,
+                skip_persistence,
                 repository_root,
             },
             ownership,
@@ -1191,10 +1203,15 @@ impl MavenMcpServer {
         ownership: OwnedMutexGuard<()>,
     ) -> BuildOutcome {
         let started = Instant::now();
-        let (classpath, ownership) = match self.resolve_classpath(root, snapshot, ownership).await {
-            Ok(resolved) => resolved,
-            Err(error) => return BuildOutcome::Failed(error),
-        };
+        let leave_cache_alone = self
+            .lock_projects()
+            .is_ok_and(|mut projects| projects.take_leave_cache_alone(root));
+        let (mut classpath, ownership) =
+            match self.resolve_classpath(root, snapshot, ownership).await {
+                Ok(resolved) => resolved,
+                Err(error) => return BuildOutcome::Failed(error),
+            };
+        classpath.skip_persistence |= leave_cache_alone;
         let repository_root = match classpath.repository_root.clone() {
             Ok(repository_root) => repository_root,
             // The error's own text names both repository roots, which are host paths.
@@ -1269,7 +1286,11 @@ impl MavenMcpServer {
         let reuse_records = !self
             .lock_projects()
             .is_ok_and(|projects| projects.requires_full_rebuild(root));
-        let cache = self.index_cache.clone();
+        // A cache that was already contended is left alone, so the request waits only once.
+        let cache = self
+            .index_cache
+            .clone()
+            .filter(|_| !classpath.skip_persistence);
         let classpath_paths = classpath.paths.clone();
         let indexed_repository = repository_root.clone();
         // The reservation moves into the job: an abandoned build keeps counting against the
@@ -1297,10 +1318,18 @@ impl MavenMcpServer {
                 );
                 // Files that changed while Maven and the indexer ran describe a different project.
                 let changed = !fingerprint.is_current() || !artifacts.is_current();
-                (scoped, changed, artifacts, reservation, ownership)
+                let contended = reader.is_some_and(|reader| reader.skips_persistence());
+                (
+                    scoped,
+                    contended,
+                    changed,
+                    artifacts,
+                    reservation,
+                    ownership,
+                )
             })
             .await;
-        let (scoped, changed, artifacts, reservation, _ownership) = match built {
+        let (scoped, contended, changed, artifacts, reservation, _ownership) = match built {
             Ok(built) => built,
             Err(error) => return BuildOutcome::Failed(error),
         };
@@ -1367,16 +1396,18 @@ impl MavenMcpServer {
         match publication {
             Publication::Stale => BuildOutcome::Stale,
             Publication::Retained | Publication::Uncached => {
-                self.persist_build(PersistedBuild {
-                    root,
-                    generation,
-                    context: classpath.context,
-                    fingerprint: Arc::clone(&snapshot.fingerprint),
-                    classpath: classpath.paths,
-                    inputs: classpath.inputs,
-                    records: scoped.records,
-                })
-                .await;
+                if !(classpath.skip_persistence || contended) {
+                    self.persist_build(PersistedBuild {
+                        root,
+                        generation,
+                        context: classpath.context,
+                        fingerprint: Arc::clone(&snapshot.fingerprint),
+                        classpath: classpath.paths,
+                        inputs: classpath.inputs,
+                        records: scoped.records,
+                    })
+                    .await;
+                }
                 BuildOutcome::Built(index)
             }
         }
@@ -1385,12 +1416,19 @@ impl MavenMcpServer {
     /// Writes a published build's new records, its classpath manifest and the reuse of its
     /// cached records to the on-disk cache. A failure only loses the cached copy. The
     /// manifest is written only while every resolution input still has the stamp captured
-    /// with Maven's run. When Maven invalidated the project while the write ran, the manifest
-    /// is forgotten again.
+    /// with Maven's run. Classpaths that could not be forgotten earlier are deleted first,
+    /// else nothing is written. When Maven invalidated the project while the write ran, the
+    /// manifest is forgotten again.
     async fn persist_build(&self, build: PersistedBuild<'_>) {
         let Some(cache) = self.index_cache.clone() else {
             return;
         };
+        let stale = self
+            .lock_projects()
+            .is_ok_and(|projects| projects.has_stale_classpaths(build.root));
+        if stale && !self.forget_persisted_classpaths(build.root).await {
+            return;
+        }
         let config = self.config.clone();
         let written = self
             .blocking(move || {
@@ -1420,6 +1458,7 @@ impl MavenMcpServer {
             .await;
         match written {
             Ok(Ok(())) => {}
+            Ok(Err(error)) if is_contended(&error) => log_persistence_skip(&error),
             Ok(Err(error)) => {
                 tracing::warn!(
                     error_kind = %error_category(&error),
@@ -1438,28 +1477,41 @@ impl MavenMcpServer {
 
     /// Makes the next build of the project at `root` resolve its classpath through Maven, in
     /// this process and in every other process sharing the on-disk cache, whatever
-    /// environment the stored classpaths were resolved with.
-    async fn forget_persisted_classpaths(&self, root: &Path) {
+    /// environment the stored classpaths were resolved with. `false` when they could not be
+    /// deleted: this process then ignores them until a later write has deleted them.
+    async fn forget_persisted_classpaths(&self, root: &Path) -> bool {
         let Some(cache) = self.index_cache.clone() else {
-            return;
+            return true;
         };
-        let root = root.to_owned();
-        match self
-            .blocking(move || cache.forget_project_classpaths(&root))
+        let project = root.to_owned();
+        let forgotten = match self
+            .blocking(move || cache.forget_project_classpaths(&project))
             .await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => true,
+            Ok(Err(error)) if is_contended(&error) => {
+                log_persistence_skip(&error);
+                false
+            }
             Ok(Err(error)) => {
                 tracing::warn!(
                     error_kind = %error_category(&error),
                     "cannot forget a cached classpath"
                 );
+                false
             }
-            Err(_) => tracing::warn!(
-                error_kind = %"heavy_work",
-                "cannot forget a cached classpath"
-            ),
+            Err(_) => {
+                tracing::warn!(
+                    error_kind = %"heavy_work",
+                    "cannot forget a cached classpath"
+                );
+                false
+            }
+        };
+        if let Ok(mut projects) = self.lock_projects() {
+            projects.set_stale_classpaths(root, !forgotten);
         }
+        forgotten
     }
 
     /// Maven may have changed dependencies, sources, outputs or POMs: drop the project's
@@ -1487,7 +1539,9 @@ impl MavenMcpServer {
         }
         tracing::debug!(reason = %"refresh", "project cache invalidated");
         self.publish_runtime_status();
-        self.forget_persisted_classpaths(&root).await;
+        if !self.forget_persisted_classpaths(&root).await {
+            self.lock_projects()?.leave_cache_alone_once(&root);
+        }
         let index = self.index_for(project_path).await.map_err(|error| {
             ErrorData::new(
                 error.code,
