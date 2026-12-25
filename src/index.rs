@@ -110,23 +110,6 @@ impl JarRecord {
         &self.fact_strings[(id.0.get() - 1) as usize]
     }
 
-    /// The indexed binary name of `query`: the exact spelling when this JAR has it,
-    /// otherwise the first class in name order that differs only in letter case, matching
-    /// the lower-cased `class_locations` key.
-    fn canonical_class_name(&self, query: &str) -> Option<&str> {
-        if let Ok(position) = self
-            .classes
-            .binary_search_by(|name| name.as_str().cmp(query))
-        {
-            return Some(&self.classes[position]);
-        }
-        let query = query.to_lowercase();
-        self.classes
-            .iter()
-            .find(|name| name.to_lowercase() == query)
-            .map(String::as_str)
-    }
-
     /// The recorded `SourceFile` attribute of the indexed class `class_name`.
     fn source_file_of(&self, class_name: &str) -> Option<&str> {
         self.class_facts
@@ -661,6 +644,13 @@ struct IndexedTypeParent {
     relation: TypeRelation,
 }
 
+/// One class of one binary JAR: `jars[jar].classes[class]`.
+#[derive(Debug, Clone, Copy)]
+struct ClassEntry {
+    jar: usize,
+    class: usize,
+}
+
 /// Position of one child-to-parent fact: `jars[jar].class_facts[class].parents[parent]`.
 #[derive(Debug, Clone, Copy)]
 struct HierarchyEdge {
@@ -843,7 +833,11 @@ pub struct MavenIndex {
     /// Sources JAR per artifact, keyed by the binary classifier it documents
     /// (see [`documented_classifier`]).
     source_jars: HashMap<ArtifactKey, HashMap<Option<String>, usize>>,
-    class_locations: HashMap<String, Vec<usize>>,
+    /// Lower-cased class name to every binary JAR class with that name, ordered by exact
+    /// name, then JAR. Names that differ only in letter case share a key.
+    class_locations: HashMap<String, Vec<ClassEntry>>,
+    /// Exact class names among all `class_locations` entries.
+    unique_class_count: usize,
     /// ASCII-lowercased parent type name to its direct children in the deterministic search
     /// order (child name, JAR path, relation); see [`build_children_by_parent`].
     children_by_parent: HashMap<String, Vec<HierarchyEdge>>,
@@ -972,6 +966,7 @@ impl MavenIndex {
             jars: Vec::new(),
             source_jars: HashMap::new(),
             class_locations: HashMap::new(),
+            unique_class_count: 0,
             children_by_parent: HashMap::new(),
             artifacts: BTreeMap::new(),
             max_results,
@@ -1047,19 +1042,79 @@ impl MavenIndex {
                     .or_default()
                     .insert(documented, jar_index);
             } else {
-                for class_name in &record.classes {
+                // `classes` holds each name once, so no `(jar, name)` pair repeats.
+                for (class_index, class_name) in record.classes.iter().enumerate() {
                     index
                         .class_locations
                         .entry(class_name.to_lowercase())
                         .or_default()
-                        .push(jar_index);
+                        .push(ClassEntry {
+                            jar: jar_index,
+                            class: class_index,
+                        });
                 }
             }
             index.jars.push(record);
         }
+        index.order_class_locations();
         index.children_by_parent = build_children_by_parent(&index.jars);
 
         Ok((index, reuse))
+    }
+
+    fn order_class_locations(&mut self) {
+        let jars = &self.jars;
+        let name = |entry: &ClassEntry| jars[entry.jar].classes[entry.class].as_str();
+        self.unique_class_count = 0;
+        for entries in self.class_locations.values_mut() {
+            // Stable, so equal names keep their JAR order.
+            entries.sort_by(|left, right| name(left).cmp(name(right)));
+            self.unique_class_count += entries
+                .chunk_by(|left, right| name(left) == name(right))
+                .count();
+        }
+    }
+
+    fn class_name_of(&self, entry: ClassEntry) -> &str {
+        &self.jars[entry.jar].classes[entry.class]
+    }
+
+    /// The classes that a single-class tool acts on. Among the classes of the selected JARs
+    /// whose name equals `query` ignoring letter case, these are the ones spelled exactly
+    /// like `query`, otherwise all of them when they share one spelling.
+    fn resolve_class(
+        &self,
+        query: &str,
+        jar_selector: Option<&str>,
+        version: Option<&str>,
+    ) -> Result<Vec<(&JarRecord, &str)>, AmbiguousClassName> {
+        let mut classes = self
+            .class_locations
+            .get(&query.to_lowercase())
+            .into_iter()
+            .flatten()
+            .map(|entry| (&self.jars[entry.jar], self.class_name_of(*entry)))
+            .filter(|(jar, _)| {
+                jar_selector.is_none_or(|selector| matches_selector(jar, selector))
+                    && version.is_none_or(|expected| jar.key.version == expected)
+            })
+            .collect::<Vec<_>>();
+        if classes.iter().any(|(_, name)| *name == query) {
+            classes.retain(|(_, name)| *name == query);
+            return Ok(classes);
+        }
+        // The entries are ordered by name, so equal names are adjacent.
+        let mut candidates = classes.iter().map(|(_, name)| *name).collect::<Vec<_>>();
+        candidates.dedup();
+        if candidates.len() > 1 {
+            let omitted = candidates.len().saturating_sub(self.max_results);
+            candidates.truncate(self.max_results);
+            return Err(AmbiguousClassName {
+                candidates: candidates.into_iter().map(str::to_owned).collect(),
+                omitted,
+            });
+        }
+        Ok(classes)
     }
 
     pub fn stats(&self) -> IndexStats {
@@ -1072,7 +1127,7 @@ impl MavenIndex {
                 .filter(|jar| !jar.is_source())
                 .map(|jar| jar.classes.len())
                 .sum(),
-            unique_class_count: self.class_locations.len(),
+            unique_class_count: self.unique_class_count,
             artifact_count: self.artifacts.len(),
             skipped_classes: self.jars.iter().map(|jar| jar.skipped_classes).sum(),
             skipped_oversized_classes: self
@@ -1157,7 +1212,9 @@ impl MavenIndex {
         total += self
             .class_locations
             .iter()
-            .map(|(name, jars)| text(name) + jars.len() * size_of::<usize>() + NODE_OVERHEAD)
+            .map(|(name, entries)| {
+                text(name) + entries.len() * size_of::<ClassEntry>() + NODE_OVERHEAD
+            })
             .sum::<usize>();
         total += self
             .children_by_parent
@@ -1186,7 +1243,8 @@ impl MavenIndex {
     }
 
     pub fn search_classes(&self, query: &str, limit: Option<usize>) -> Vec<ClassLocation> {
-        let query = query.trim().to_lowercase();
+        let spelling = query.trim();
+        let query = spelling.to_lowercase();
         if query.is_empty() {
             return Vec::new();
         }
@@ -1206,17 +1264,14 @@ impl MavenIndex {
 
         let mut matches = Vec::new();
         for name in names {
-            for jar_index in &self.class_locations[name] {
-                let jar = &self.jars[*jar_index];
-                let class_name = jar
-                    .classes
-                    .iter()
-                    .find(|candidate| candidate.eq_ignore_ascii_case(name))
-                    .cloned()
-                    .unwrap_or_else(|| name.clone());
+            let entries = &self.class_locations[name];
+            let spelled_as_queried = |entry: &&ClassEntry| self.class_name_of(**entry) == spelling;
+            let exact = entries.iter().filter(spelled_as_queried);
+            let others = entries.iter().filter(|entry| !spelled_as_queried(entry));
+            for entry in exact.chain(others) {
                 matches.push(ClassLocation {
-                    class_name,
-                    jar: self.summary(jar),
+                    class_name: self.class_name_of(*entry).to_owned(),
+                    jar: self.summary(&self.jars[entry.jar]),
                 });
                 if matches.len() == limit {
                     return matches;
@@ -1339,21 +1394,9 @@ impl MavenIndex {
         budgets: &mut SourceBudgets,
     ) -> Result<Vec<SourceResult>> {
         let normalized = normalize_class_query(class_name);
-        let Some(locations) = self.class_locations.get(&normalized.to_lowercase()) else {
-            return Ok(Vec::new());
-        };
         let mut results = Vec::new();
-        for jar_index in locations {
-            let binary = &self.jars[*jar_index];
-            if jar_selector.is_some_and(|selector| !matches_selector(binary, selector))
-                || version.is_some_and(|expected| binary.key.version != expected)
-            {
-                continue;
-            }
+        for (binary, class_name) in self.resolve_class(&normalized, jar_selector, version)? {
             let Some(source_index) = self.source_jar_of(binary) else {
-                continue;
-            };
-            let Some(class_name) = binary.canonical_class_name(&normalized) else {
                 continue;
             };
             let source_jar = &self.jars[source_index];
@@ -1444,26 +1487,16 @@ impl MavenIndex {
         public_only: bool,
     ) -> Result<Vec<ClassDescription>> {
         let normalized = normalize_class_query(class_name);
-        let Some(locations) = self.class_locations.get(&normalized.to_lowercase()) else {
-            return Ok(Vec::new());
-        };
-
-        locations
-            .iter()
-            .filter_map(|jar_index| {
-                let jar = &self.jars[*jar_index];
-                if jar_selector.is_some_and(|selector| !matches_selector(jar, selector))
-                    || version.is_some_and(|expected| jar.key.version != expected)
-                {
-                    return None;
-                }
-                Some(read_class_description(
+        self.resolve_class(&normalized, jar_selector, version)?
+            .into_iter()
+            .map(|(jar, class_name)| {
+                read_class_description(
                     jar,
                     self.summary(jar),
-                    &normalized,
+                    class_name,
                     self.max_source_bytes,
                     public_only,
-                ))
+                )
             })
             .collect()
     }
@@ -1998,28 +2031,12 @@ impl MavenIndex {
         budgets: &mut SourceBudgets,
     ) -> Result<DeclarationSourceLookup> {
         let query = normalize_class_query(class_name);
-        let Some(locations) = self.class_locations.get(&query.to_lowercase()) else {
-            return Ok(DeclarationSourceLookup {
-                results: Vec::new(),
-                ambiguous_candidates: Vec::new(),
-                unresolved: Vec::new(),
-            });
-        };
         let member_name = member_name.map(normalize_member_name);
         let mut results = Vec::new();
         let mut ambiguous_candidates = BTreeSet::new();
         let mut unresolved = Vec::new();
-        for jar_index in locations {
-            let binary = &self.jars[*jar_index];
-            if jar_selector.is_some_and(|selector| !matches_selector(binary, selector))
-                || version.is_some_and(|expected| binary.key.version != expected)
-            {
-                continue;
-            }
+        for (binary, class_name) in self.resolve_class(&query, jar_selector, version)? {
             let Some(source_index) = self.source_jar_of(binary) else {
-                continue;
-            };
-            let Some(class_name) = binary.canonical_class_name(&query) else {
                 continue;
             };
             let candidates = declaration_candidates(
@@ -2300,7 +2317,7 @@ impl MavenIndex {
             .get(&class_name.to_lowercase())
             .into_iter()
             .flatten()
-            .map(|jar_index| self.jars[*jar_index].coordinate())
+            .map(|entry| self.jars[entry.jar].coordinate())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -2499,6 +2516,32 @@ impl std::fmt::Display for ArtifactOutsideRepository {
 }
 
 impl std::error::Error for ArtifactOutsideRepository {}
+
+/// A single-class lookup whose class name matches several names that differ only in letter
+/// case and spells none of them exactly.
+#[derive(Debug)]
+pub struct AmbiguousClassName {
+    /// The first matching names in name order, at most `MAX_RESULTS`.
+    candidates: Vec<String>,
+    omitted: usize,
+}
+
+impl std::fmt::Display for AmbiguousClassName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ambiguous class_name: several classes differ only in letter case; \
+             use one of these exact names: {}",
+            self.candidates.join(", ")
+        )?;
+        if self.omitted > 0 {
+            write!(f, " (and {} more)", self.omitted)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for AmbiguousClassName {}
 
 fn parse_exact_coordinate(coordinate: &str) -> Result<ArtifactKey> {
     let parts = coordinate.trim().split(':').collect::<Vec<_>>();

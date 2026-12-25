@@ -149,8 +149,11 @@ agent-specific development rules.
   `groupId:artifactId:version[:classifier]`.
 - Treat `-sources.jar` artifacts as source archives, not binary class JARs.
 - Deduplicate classes from multi-release JARs. Source lookup for inner classes
-  must resolve to the enclosing class source. Source lookup resolves the query to
-  the indexed binary name case-insensitively, then selects the sources JAR entry
+  must resolve to the enclosing class source. Single-class lookups resolve the
+  query to an indexed binary name: the exact spelling first, otherwise the only
+  spelling that matches case-insensitively, else an explicit ambiguity error (see
+  "Class names and letter case" in `README.md`). Class names that differ only in
+  letter case are separate classes. Source lookup then selects the sources JAR entry
   through the recorded classfile `SourceFile` attribute before the
   `{outer}.java`/`{outer}.kt` convention (see "Source entry resolution" in
   `README.md`).

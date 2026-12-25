@@ -1379,6 +1379,144 @@ fn class_search_is_case_insensitive_and_respects_result_limit() {
     assert!(index.search_classes("   ", None).is_empty());
 }
 
+/// One JAR with `a/B` and `a/b`, and with `a/Ab` and `a/aB`, whose lower-cased name `a.ab`
+/// spells neither of them, plus the sources of all four.
+fn case_colliding_fixture(max_results: usize) -> (TempDir, MavenIndex) {
+    let root = TempDir::new().unwrap();
+    let base = root.path().join("org/example/demo/1.0");
+    let names = ["a/Ab", "a/B", "a/aB", "a/b"];
+    let classes = names.map(|name| {
+        (
+            format!("{name}.class"),
+            member_class(name, &[], &[("run", "()V")]),
+        )
+    });
+    let sources = names.map(|name| {
+        let simple = name.trim_start_matches("a/");
+        (
+            format!("{name}.java"),
+            format!("package a;\npublic class {simple} {{ public void run() {{}} }}\n")
+                .into_bytes(),
+        )
+    });
+    write_jar(&base.join("demo-1.0.jar"), &borrowed_entries(&classes));
+    write_jar(
+        &base.join("demo-1.0-sources.jar"),
+        &borrowed_entries(&sources),
+    );
+    let index = build_index(&root, max_results, 64 * 1024);
+    (root, index)
+}
+
+fn found_class_names(index: &MavenIndex, query: &str) -> Vec<String> {
+    index
+        .search_classes(query, None)
+        .into_iter()
+        .map(|found| found.class_name)
+        .collect()
+}
+
+#[test]
+fn classes_that_differ_only_in_case_are_listed_and_counted_once_each() {
+    let (_root, index) = case_colliding_fixture(10);
+
+    assert_eq!(found_class_names(&index, "a.b"), ["a.b", "a.B"]);
+    assert_eq!(found_class_names(&index, "a.B"), ["a.B", "a.b"]);
+    assert_eq!(found_class_names(&index, "A.B"), ["a.B", "a.b"]);
+    assert_eq!(index.search_classes("a.B", Some(1))[0].class_name, "a.B");
+    assert_eq!(index.stats().class_count, 4);
+    assert_eq!(index.stats().unique_class_count, 4);
+}
+
+#[test]
+fn single_class_tools_address_each_case_colliding_class_by_its_exact_name() {
+    let (_root, index) = case_colliding_fixture(10);
+
+    for name in ["a.B", "a.b", "a.Ab", "a.aB"] {
+        let described = index.describe_class(name, None, None, true).unwrap();
+        assert_eq!(described.len(), 1, "{name}");
+        assert_eq!(described[0].class_name, name);
+
+        let sources = index.class_source(name, None, None).unwrap();
+        assert_eq!(sources.len(), 1, "{name}");
+        assert_eq!(sources[0].class_name, name);
+        assert_eq!(sources[0].entry, format!("{}.java", name.replace('.', "/")));
+
+        let declarations = index
+            .get_declaration_source(name, Some("run"), None, None, None)
+            .unwrap();
+        assert_eq!(declarations.results.len(), 1, "{name}");
+        assert_eq!(declarations.results[0].class_name, name);
+    }
+}
+
+#[test]
+fn single_class_tools_reject_a_name_that_matches_several_spellings() {
+    let (_root, index) = case_colliding_fixture(10);
+
+    for (query, candidates) in [("a.ab", "a.Ab, a.aB"), ("A.b", "a.B, a.b")] {
+        let errors = [
+            index.describe_class(query, None, None, true).unwrap_err(),
+            index.class_source(query, None, None).unwrap_err(),
+            index
+                .get_declaration_source(query, None, None, None, None)
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert!(error.is::<AmbiguousClassName>(), "{error:#}");
+            assert!(
+                error
+                    .to_string()
+                    .ends_with(&format!("exact names: {candidates}")),
+                "{error}"
+            );
+        }
+    }
+
+    let (_root, bounded) = case_colliding_fixture(1);
+    let error = bounded
+        .describe_class("a.ab", None, None, true)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .ends_with("exact names: a.Ab (and 1 more)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_selector_resolves_spellings_that_differ_between_artifacts() {
+    let root = TempDir::new().unwrap();
+    for (artifact, version, name) in [("first", "1.0", "a/Foo"), ("second", "2.0", "a/FOO")] {
+        let class = member_class(name, &[], &[]);
+        write_jar(
+            &root.path().join(format!(
+                "org/example/{artifact}/{version}/{artifact}-{version}.jar"
+            )),
+            &[(&format!("{name}.class"), &class)],
+        );
+    }
+    let index = build_index(&root, 10, 64 * 1024);
+    let described = |name: &str, jar: Option<&str>, version: Option<&str>| {
+        index.describe_class(name, jar, version, true).map(|found| {
+            found
+                .into_iter()
+                .map(|found| found.class_name)
+                .collect::<Vec<_>>()
+        })
+    };
+
+    assert_eq!(index.stats().unique_class_count, 2);
+    assert_eq!(described("a.FOO", None, None).unwrap(), ["a.FOO"]);
+    assert!(described("a.foo", None, None).is_err());
+    assert_eq!(
+        described("a.foo", Some("org.example:first:1.0"), None).unwrap(),
+        ["a.Foo"]
+    );
+    assert_eq!(described("a.foo", None, Some("2.0")).unwrap(), ["a.FOO"]);
+}
+
 #[test]
 fn jar_selection_supports_coordinate_filename_and_relative_path() {
     let (_root, index) = fixture();

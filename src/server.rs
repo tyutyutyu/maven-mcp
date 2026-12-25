@@ -21,12 +21,13 @@ use crate::build_info;
 use crate::config::Config;
 use crate::index::repository_root::{MixedRepositories, derive_repository_root};
 use crate::index::{
-    ArtifactApiDiff, ArtifactHealth, ArtifactOutsideRepository, ClassDescription, ClassList,
-    ClassLocation, ClassMemberMatch, ClassReference, ClassReferenceKind, DeclarationSourceLookup,
-    EntryMatch, IndexStats, JarContentSearch, JarEntryContent, JarSummary, MavenIndex,
-    PersistedRecords, PomDescriptorLookup, ProviderDescriptorKind, ProviderFact, ReactorLayout,
-    RecordReuse, ReferenceDirection, SourceResult, SourceSearch, TypeHierarchyMatch,
-    UnindexedClasspathEntry, UnindexedReason, validate_exact_coordinate,
+    AmbiguousClassName, ArtifactApiDiff, ArtifactHealth, ArtifactOutsideRepository,
+    ClassDescription, ClassList, ClassLocation, ClassMemberMatch, ClassReference,
+    ClassReferenceKind, DeclarationSourceLookup, EntryMatch, IndexStats, JarContentSearch,
+    JarEntryContent, JarSummary, MavenIndex, PersistedRecords, PomDescriptorLookup,
+    ProviderDescriptorKind, ProviderFact, ReactorLayout, RecordReuse, ReferenceDirection,
+    SourceResult, SourceSearch, TypeHierarchyMatch, UnindexedClasspathEntry, UnindexedReason,
+    validate_exact_coordinate,
 };
 use crate::index_cache::{
     CacheUpdate, ClasspathManifest, ContextSources, PersistentIndexCache, ResolutionInputs,
@@ -661,6 +662,15 @@ fn deferrable_tool_router(mut router: ToolRouter<MavenMcpServer>) -> ToolRouter<
 
 fn heavy_work_error(error: HeavyWorkError) -> ErrorData {
     ErrorData::internal_error(error.to_string(), None)
+}
+
+/// An ambiguous class name is the caller's to fix; anything else is a read failure.
+fn class_lookup_error(error: anyhow::Error) -> ErrorData {
+    if error.is::<AmbiguousClassName>() {
+        ErrorData::invalid_params(error.to_string(), None)
+    } else {
+        ErrorData::internal_error(error.to_string(), None)
+    }
 }
 
 fn artifact_lookup_error(error: anyhow::Error) -> ErrorData {
@@ -2027,7 +2037,7 @@ impl MavenMcpServer {
         .await?
         .map(Results::from)
         .map(Json)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+        .map_err(class_lookup_error)
     }
 
     #[tool(
@@ -2101,7 +2111,7 @@ impl MavenMcpServer {
         .await?
         .map(Results::from)
         .map(Json)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+        .map_err(class_lookup_error)
     }
 
     #[tool(
@@ -2300,7 +2310,7 @@ impl MavenMcpServer {
         })
         .await?
         .map(Json)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+        .map_err(class_lookup_error)
     }
 
     #[tool(
