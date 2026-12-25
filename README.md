@@ -250,7 +250,9 @@ The server exposes the following MCP tools:
   `.lastUpdated`, repository, and corrupt-JAR state of a local artifact without
   resolving the project classpath or exposing absolute paths. Each binary JAR
   that can be read within the archive limits reports
-  `skipped_oversized_classes`, its class files above `MAX_SOURCE_BYTES`.
+  `skipped_oversized_classes`, its class files above `MAX_SOURCE_BYTES`. A JAR
+  whose manifest exceeds a decompression limit fails the call with an error that
+  names the archive file.
 - `search_class_members` – searches classfile metadata by method, field, or
   annotation name, with an optional JAR filter.
 - `search_type_hierarchy` – finds direct or transitive implementations and
@@ -647,8 +649,9 @@ version:
   nanosecond modification time (for a class directory: of the directory and
   every entry below it), its Maven coordinate and the result-shaping limits
   (`MAX_SOURCE_BYTES`, `MAX_JAR_ENTRIES`, `MAX_XML_BYTES`) are unchanged. Reused
-  records are still charged against `MAX_INDEX_ENTRIES` and
-  `MAX_INDEX_NAME_BYTES`, so a limit fails the same way as for a fresh read.
+  records are still charged against `MAX_INDEX_ENTRIES`,
+  `MAX_INDEX_NAME_BYTES`, `MAX_JAR_INFLATED_BYTES` and
+  `MAX_INDEX_INFLATED_BYTES`, so a limit fails the same way as for a fresh read.
 - one **classpath** per project context, keyed by the canonical project root,
   the classpath scope, `MAVEN_EXECUTABLE`, `MAVEN_EXECUTION_REPO_PATH`,
   `MAVEN_EXECUTION_NETWORK`, the Java selection (inherited or `--jenv` with its
@@ -734,7 +737,7 @@ Location and lifecycle:
 
 - Directory: `MAVEN_MCP_CACHE_DIR` when set (must be absolute), otherwise
   `$XDG_CACHE_HOME/maven-mcp/index` or `~/.cache/maven-mcp/index`. The directory
-  is made `0700` and the SQLite database `index-v6.sqlite3` is `0600`; it contains
+  is made `0700` and the SQLite database `index-v7.sqlite3` is `0600`; it contains
   local paths, class and entry names and the names (never the values) of the
   variables the model POMs reference, never source content. The file name carries
   the cache format, so an older or newer binary with another format never reads it.
@@ -752,7 +755,7 @@ Location and lifecycle:
   deleted and rebuilt automatically, and a damaged or mismatching entry is a miss
   that is rebuilt; none of these is ever served as a result. Rebuilding a damaged
   database is serialized between processes by an exclusive lock on the private
-  `index-v6.sqlite3.lock` file, which counts the rebuilds: a process deletes the
+  `index-v7.sqlite3.lock` file, which counts the rebuilds: a process deletes the
   database only when no other process rebuilt it since its own diagnosis, and
   creates the new schema before releasing the lock, so concurrent recoveries never
   delete each other's new database or its journal. A failed cache write only loses
@@ -2308,6 +2311,9 @@ Surefire and Failsafe reports follow the report-error contract in
 | `MAX_JAR_ENTRIES` | `200000` | Maximum entries in one archive. Range 1–1000000. Checked before ZIP metadata allocation; exceeding it fails the requesting tool call with an MCP error. |
 | `MAX_INDEX_ENTRIES` | `20000000` | Range 1–20000000. Counts every central-directory entry, including directories. Reserved before loading records; exceeding it fails the requesting tool call with an MCP error during project-index construction. |
 | `MAX_INDEX_NAME_BYTES` | `2147483648` | Range 1–2147483648. Counts names of files and directories before ZIP metadata allocation; exceeding it fails project-index construction with an MCP error. |
+| `MAX_JAR_INFLATED_BYTES` | `2147483648` | Range 1–1099511627776. Maximum bytes actually decompressed from one archive (or read from one class directory) while it is indexed, or by one tool call that reads its entries. Only entries that are read count. Exceeding it fails project-index construction or the tool call with an MCP error that names the archive file and this variable. |
+| `MAX_INDEX_INFLATED_BYTES` | `8589934592` | Range 1–1099511627776. Maximum bytes actually decompressed from all archives together during one project-index build or one `compare_artifact_api` call. Exceeding it fails the call with an MCP error that names the archive file being read and this variable. |
+| Declared entry size | the archive's own (fixed) | An entry that decompresses past the size its archive declares fails project-index construction or the tool call with an MCP error that names the archive file. |
 | Entry name bytes | `4096` (fixed) | Maximum bytes in each archive entry name, including directories; checked before ZIP metadata allocation. |
 | Central directory bytes | `67108864` (fixed) | Maximum central-directory size per JAR, including extra fields and comments; checked before ZIP metadata allocation. |
 | XML nesting / elements | `128` / `200000` (fixed) | Structural preflight before XML deserialization. |

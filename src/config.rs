@@ -24,6 +24,10 @@ pub const DEFAULT_MAX_JAR_ENTRIES: usize = 200_000;
 pub const DEFAULT_MAX_INDEX_ENTRIES: usize = 20_000_000;
 pub const DEFAULT_MAX_INDEX_NAME_BYTES: usize = 2_147_483_648;
 pub const DEFAULT_MAX_INDEX_CACHE_BYTES: usize = 1_073_741_824;
+pub const DEFAULT_MAX_JAR_INFLATED_BYTES: usize = 2_147_483_648;
+pub const DEFAULT_MAX_INDEX_INFLATED_BYTES: usize = 8_589_934_592;
+/// Upper bound of `MAX_JAR_INFLATED_BYTES` and `MAX_INDEX_INFLATED_BYTES`.
+pub const MAX_CONFIGURABLE_INFLATED_BYTES: usize = 1_099_511_627_776;
 /// Conservative default below the size at which MCP hosts such as VS Code Copilot move a tool
 /// result into host-side storage the model may not be able to read back.
 pub const DEFAULT_MAX_MCP_RESPONSE_BYTES: usize = 12_288;
@@ -34,6 +38,8 @@ static MAX_XML_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_XML_BYTES);
 static MAX_JAR_ENTRIES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_JAR_ENTRIES);
 static MAX_INDEX_ENTRIES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_INDEX_ENTRIES);
 static MAX_INDEX_NAME_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_INDEX_NAME_BYTES);
+static MAX_JAR_INFLATED_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_JAR_INFLATED_BYTES);
+static MAX_INDEX_INFLATED_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_INDEX_INFLATED_BYTES);
 
 pub fn max_xml_bytes() -> usize {
     MAX_XML_BYTES.load(Ordering::Relaxed)
@@ -49,6 +55,19 @@ pub fn max_index_entries() -> usize {
 
 pub fn max_index_name_bytes() -> usize {
     MAX_INDEX_NAME_BYTES.load(Ordering::Relaxed)
+}
+
+pub fn max_jar_inflated_bytes() -> u64 {
+    u64::try_from(MAX_JAR_INFLATED_BYTES.load(Ordering::Relaxed)).unwrap_or(u64::MAX)
+}
+
+pub fn max_index_inflated_bytes() -> u64 {
+    u64::try_from(MAX_INDEX_INFLATED_BYTES.load(Ordering::Relaxed)).unwrap_or(u64::MAX)
+}
+
+pub fn set_inflation_limits(jar: usize, index: usize) {
+    MAX_JAR_INFLATED_BYTES.store(jar, Ordering::Relaxed);
+    MAX_INDEX_INFLATED_BYTES.store(index, Ordering::Relaxed);
 }
 
 pub fn set_resource_limits(xml: usize, jar: usize, index: usize, names: usize) {
@@ -409,6 +428,18 @@ impl Config {
                 DEFAULT_MAX_INDEX_NAME_BYTES,
             )?,
         );
+        set_inflation_limits(
+            resource_env(
+                "MAX_JAR_INFLATED_BYTES",
+                DEFAULT_MAX_JAR_INFLATED_BYTES,
+                MAX_CONFIGURABLE_INFLATED_BYTES,
+            )?,
+            resource_env(
+                "MAX_INDEX_INFLATED_BYTES",
+                DEFAULT_MAX_INDEX_INFLATED_BYTES,
+                MAX_CONFIGURABLE_INFLATED_BYTES,
+            )?,
+        );
         Ok(Self {
             max_results: positive_env("MAX_RESULTS", DEFAULT_MAX_RESULTS)?,
             max_source_bytes: positive_env("MAX_SOURCE_BYTES", DEFAULT_MAX_SOURCE_BYTES)?,
@@ -439,7 +470,7 @@ impl Config {
 /// Variables that configure only this server's own limits, logging, cache, stats and child
 /// environment. No Maven or jenv child receives them, so they cannot change a Maven result and
 /// never take part in the persisted classpath identity.
-pub const SERVER_ONLY_ENVIRONMENT: [&str; 22] = [
+pub const SERVER_ONLY_ENVIRONMENT: [&str; 24] = [
     "MAX_RESULTS",
     "MAX_SOURCE_BYTES",
     "MAX_PROJECT_INDEXES",
@@ -451,6 +482,8 @@ pub const SERVER_ONLY_ENVIRONMENT: [&str; 22] = [
     "MAX_INDEX_ENTRIES",
     "MAX_INDEX_NAME_BYTES",
     "MAX_INDEX_CACHE_BYTES",
+    "MAX_JAR_INFLATED_BYTES",
+    "MAX_INDEX_INFLATED_BYTES",
     "MAX_MAVEN_OUTPUT_BYTES",
     "MAX_MCP_RESPONSE_BYTES",
     "MAX_MCP_RESULT_CACHE_BYTES",

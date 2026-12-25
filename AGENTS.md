@@ -38,6 +38,9 @@ agent-specific development rules.
   classpath entries (configured root, innermost `repository` directory shared by all entries,
   else the common ancestor of the group directories) and rejects a classpath that mixes
   repositories.
+- `src/index/bounded_read.rs`: the archive resource-limit error and the counting reader
+  through which every archive entry is read, so no read inflates more than the budgets
+  allow, whatever sizes the archive declares.
 - `src/index/persisted.rs`: the persistable, stamp-validated form of one indexed JAR or
   class directory.
 - `src/index_cache.rs`: the versioned, user-private on-disk index cache (SQLite): records,
@@ -149,6 +152,9 @@ agent-specific development rules.
   as a missing result.
 - `MAX_SOURCE_BYTES` limits source size, and responses must preserve whether
   content was truncated.
+- Every archive entry is read through `BoundedEntryReader` with a `take(limit + 1)`
+  bound. An archive limit is never a skipped class or JAR: it fails the build or the
+  tool call with an error that names the archive file.
 - Tool handlers return `server::Json<T>` (not rmcp's wrapper), so serialization is
   bounded by `MAX_MCP_RESULT_CACHE_BYTES` before any buffer is built. A complete
   `tools/call` result above `MAX_MCP_RESPONSE_BYTES` is stored in memory for the
@@ -189,6 +195,10 @@ Java-selection flag are:
   entries, including directories, counted during project-index construction.
 - `MAX_INDEX_NAME_BYTES`, default: `2147483648`; range 1-2147483648. Bytes of
   file and directory names counted during project-index construction.
+- `MAX_JAR_INFLATED_BYTES`, default: `2147483648`; range 1-1099511627776. Bytes
+  decompressed from one archive by its indexing or by one tool call.
+- `MAX_INDEX_INFLATED_BYTES`, default: `8589934592`; range 1-1099511627776. Bytes
+  decompressed from all archives by one project-index build or API comparison.
 - `MAX_MAVEN_OUTPUT_BYTES`, default: `1048576`; must be a positive integer.
   Separate limit for Maven stdout and stderr.
 - `MAVEN_TIMEOUT_SECONDS`, default: `300`; must be a positive integer. Maximum

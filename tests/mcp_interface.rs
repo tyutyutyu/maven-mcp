@@ -3175,6 +3175,8 @@ async fn resource_limits_are_visible_to_stdio_clients() -> Result<()> {
         ("MAX_JAR_ENTRIES", "1"),
         ("MAX_INDEX_ENTRIES", "1"),
         ("MAX_INDEX_NAME_BYTES", "1"),
+        ("MAX_JAR_INFLATED_BYTES", "1"),
+        ("MAX_INDEX_INFLATED_BYTES", "1"),
     ] {
         let (client, _) = server.connect_with_limits(&[(name, value)]).await?;
         let error = client
@@ -3425,6 +3427,8 @@ fn resource_limit_configuration_rejects_unbounded_values() {
         "MAX_JAR_ENTRIES",
         "MAX_INDEX_ENTRIES",
         "MAX_INDEX_NAME_BYTES",
+        "MAX_JAR_INFLATED_BYTES",
+        "MAX_INDEX_INFLATED_BYTES",
     ] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_maven-mcp"))
             .env(name, usize::MAX.to_string())

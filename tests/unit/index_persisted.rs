@@ -363,20 +363,36 @@ fn reused_records_are_charged_against_the_index_wide_budget() {
     let charge = PreflightCharge {
         entries: 3,
         name_bytes: 30,
+        inflated_bytes: 300,
     };
     let budget = |entries, names, jar_entries| ArchiveBudget {
         entries,
         names,
         jar_entries,
+        inflated: 300,
+        jar_inflated: 300,
     };
+    let path = Path::new("demo-1.0.jar");
     let limit = |result: Result<()>| result.unwrap_err().to_string();
 
     let mut fits = budget(3, 30, 3);
-    charge.charge(&mut fits).unwrap();
-    assert_eq!((fits.entries, fits.names), (0, 0));
-    assert!(limit(charge.charge(&mut budget(3, 30, 2))).contains("MAX_JAR_ENTRIES"));
-    assert!(limit(charge.charge(&mut budget(2, 30, 3))).contains("MAX_INDEX_ENTRIES"));
-    assert!(limit(charge.charge(&mut budget(3, 29, 3))).contains("MAX_INDEX_NAME_BYTES"));
+    charge.charge(path, &mut fits).unwrap();
+    assert_eq!((fits.entries, fits.names, fits.inflated), (0, 0, 0));
+    assert!(limit(charge.charge(path, &mut budget(3, 30, 2))).contains("MAX_JAR_ENTRIES"));
+    assert!(limit(charge.charge(path, &mut budget(2, 30, 3))).contains("MAX_INDEX_ENTRIES"));
+    assert!(limit(charge.charge(path, &mut budget(3, 29, 3))).contains("MAX_INDEX_NAME_BYTES"));
+    let mut small_archive = budget(3, 30, 3);
+    small_archive.jar_inflated = 299;
+    assert_eq!(
+        limit(charge.charge(path, &mut small_archive)),
+        "archive/index resource limit exceeded: MAX_JAR_INFLATED_BYTES in demo-1.0.jar"
+    );
+    let mut small_build = budget(3, 30, 3);
+    small_build.inflated = 299;
+    assert_eq!(
+        limit(charge.charge(path, &mut small_build)),
+        "archive/index resource limit exceeded: MAX_INDEX_INFLATED_BYTES in demo-1.0.jar"
+    );
 }
 
 #[test]

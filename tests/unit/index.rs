@@ -70,6 +70,7 @@ fn archive_preflight_enforces_entry_and_name_boundaries_including_directories() 
         entries: 2,
         names: 5,
         jar_entries: 2,
+        ..ArchiveBudget::configured()
     };
     let mut exact = budget();
     preflight_archive(&path, &mut exact).unwrap();
@@ -108,6 +109,7 @@ fn archive_preflight_enforces_entry_and_name_boundaries_including_directories() 
         entries: 4,
         names: 10,
         jar_entries: 2,
+        ..ArchiveBudget::configured()
     };
     preflight_archive(&path, &mut total).unwrap();
     preflight_archive(&path, &mut total).unwrap();
@@ -121,6 +123,7 @@ fn archive_preflight_enforces_entry_and_name_boundaries_including_directories() 
         entries: 10,
         names: 9,
         jar_entries: 2,
+        ..ArchiveBudget::configured()
     };
     preflight_archive(&path, &mut total_names).unwrap();
     assert!(
@@ -171,7 +174,11 @@ fn archive_preflight_supports_zip64_and_bounds_central_directory_bytes() {
     bytes.extend(end);
     std::fs::write(&path, &bytes).unwrap();
     preflight_archive(&path, &mut ArchiveBudget::configured()).unwrap();
-    assert_eq!(read_jar_index(&path).unwrap().entries, ["a", "b"]);
+    let mut archive = ClassArchive::open(&path).unwrap();
+    assert_eq!(
+        read_jar_index_from(&mut archive).unwrap().entries,
+        ["a", "b"]
+    );
     let size_offset = zip64_offset as usize + 40;
     bytes[size_offset..size_offset + 8]
         .copy_from_slice(&(MAX_CENTRAL_DIRECTORY_BYTES + 1).to_le_bytes());
@@ -199,6 +206,7 @@ fn archive_preflight_rejects_many_tiny_entries_and_forged_counts() {
         entries: 10_000,
         names: 100_000,
         jar_entries: 10_000,
+        ..ArchiveBudget::configured()
     };
     preflight_archive(&path, &mut budget()).unwrap();
     assert!(
@@ -797,7 +805,7 @@ fn searches_class_members_and_annotations_deterministically_with_limits() {
     }
     let index = build_index(&root, 10, 64 * 1024);
 
-    let methods = index.search_class_members("GREET", None, None);
+    let methods = index.search_class_members("GREET", None, None).unwrap();
     assert_eq!(methods.len(), 4);
     assert_eq!(methods[0].kind, ClassMemberMatchKind::Method);
     assert_eq!(methods[0].jar.artifact_id, "first");
@@ -814,17 +822,26 @@ fn searches_class_members_and_annotations_deterministically_with_limits() {
             "(Ljava/lang/String;)Ljava/lang/String;"
         ])
     );
-    let fields = index.search_class_members("value", Some("first-1.0.jar"), None);
+    let fields = index
+        .search_class_members("value", Some("first-1.0.jar"), None)
+        .unwrap();
     assert_eq!(fields.len(), 1);
     assert_eq!(fields[0].kind, ClassMemberMatchKind::Field);
-    let annotations = index.search_class_members("deprecated", None, Some(2));
+    let annotations = index
+        .search_class_members("deprecated", None, Some(2))
+        .unwrap();
     assert_eq!(annotations.len(), 2);
     assert!(
         annotations
             .iter()
             .all(|item| item.kind == ClassMemberMatchKind::Annotation)
     );
-    assert!(index.search_class_members("missing", None, None).is_empty());
+    assert!(
+        index
+            .search_class_members("missing", None, None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -847,7 +864,7 @@ fn searches_members_with_inherited_name_collisions() {
         Some("org.example.Base")
     );
 
-    let matches = index.search_class_members("greet", None, None);
+    let matches = index.search_class_members("greet", None, None).unwrap();
     assert_eq!(matches.len(), 4);
     assert_eq!(
         matches
@@ -1134,6 +1151,7 @@ fn exact_version_comparison_reads_jars_under_the_shared_archive_budget() {
         entries: 100,
         names: 10_000,
         jar_entries,
+        ..ArchiveBudget::configured()
     };
 
     let api = public_class_api(root.path(), &path, key(), &mut budget(100), 64 * 1024).unwrap();
@@ -3560,6 +3578,7 @@ fn all_classfile_tools_use_the_same_multi_release_variant() {
     let members = |query: &str| {
         index
             .search_class_members(query, Some("org.example:demo:1.0"), None)
+            .unwrap()
             .len()
     };
     assert_eq!(members("late7"), 2);
@@ -4227,7 +4246,9 @@ fn member_search_and_api_comparison_open_each_jar_once_with_unchanged_results() 
     let index = build_index(&root, 10_000, 64 * 1024);
 
     let before = archive_opens();
-    let found = index.search_class_members("greet", None, Some(10_000));
+    let found = index
+        .search_class_members("greet", None, Some(10_000))
+        .unwrap();
     // One open per binary JAR that has classes, not one per class.
     assert_eq!(archive_opens() - before, 2);
     assert!(found.len() >= 2 * CLASSES);
@@ -4238,9 +4259,17 @@ fn member_search_and_api_comparison_open_each_jar_once_with_unchanged_results() 
     }));
 
     let before = archive_opens();
-    index.search_class_members("value", Some("org.example:demo:1.0"), Some(5));
+    index
+        .search_class_members("value", Some("org.example:demo:1.0"), Some(5))
+        .unwrap();
     assert_eq!(archive_opens() - before, 1);
-    assert_eq!(index.search_class_members("late7", None, None).len(), 2);
+    assert_eq!(
+        index
+            .search_class_members("late7", None, None)
+            .unwrap()
+            .len(),
+        2
+    );
 
     let before = archive_opens();
     let diff = MavenIndex::compare_artifact_api_at(
@@ -4296,7 +4325,7 @@ fn member_search_skips_bad_entries_and_keeps_reading_the_same_archive() {
     let index = build_index(&root, 10_000, good.len() + 64);
 
     let before = archive_opens();
-    let found = index.search_class_members("greet", None, None);
+    let found = index.search_class_members("greet", None, None).unwrap();
     assert_eq!(archive_opens() - before, 1);
     let classes = found
         .iter()
@@ -4373,7 +4402,7 @@ fn unopenable_archive_is_skipped_by_member_search_and_fails_the_api_comparison()
     )
     .unwrap();
 
-    let found = index.search_class_members("greet", None, None);
+    let found = index.search_class_members("greet", None, None).unwrap();
     assert_eq!(found.len(), 2);
     assert!(
         found
@@ -5917,4 +5946,263 @@ fn oversized_classes_are_counted_by_the_index_and_the_artifact_diagnosis() {
             .iter()
             .all(|file| file.skipped_oversized_classes.is_none())
     );
+}
+
+/// One raw deflate stream that expands to `mebibytes` MiB of zero bytes.
+fn zero_stream(mebibytes: usize) -> Vec<u8> {
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&vec![0; 1 << 20]).unwrap();
+    encoder.flush().unwrap();
+    // A flushed block ends on a byte boundary, so it can be repeated; `03 00` ends the stream.
+    let mut stream = encoder.get_ref().repeat(mebibytes);
+    stream.extend([0x03, 0x00]);
+    stream
+}
+
+/// A deflated JAR whose central directory points every name at one local header and its
+/// stream, with the CRC and uncompressed size declared as given.
+fn write_crafted_jar(path: &Path, names: &[String], stream: &[u8], crc: u32, declared: u32) {
+    let compressed = u32::try_from(stream.len()).unwrap();
+    // Version needed, flags, method, time, date, CRC and both sizes, shared by both headers.
+    let mut common = Vec::new();
+    for value in [20, 0, 8, 0, 0x21] {
+        common.extend(u16::to_le_bytes(value));
+    }
+    for value in [crc, compressed, declared] {
+        common.extend(u32::to_le_bytes(value));
+    }
+    let name_length = |name: &str| u16::try_from(name.len()).unwrap();
+
+    let mut jar = Vec::new();
+    jar.extend(u32::to_le_bytes(0x0403_4b50));
+    jar.extend(&common);
+    jar.extend(u16::to_le_bytes(name_length(&names[0])));
+    jar.extend(u16::to_le_bytes(0));
+    jar.extend(names[0].as_bytes());
+    jar.extend(stream);
+    let directory_offset = jar.len();
+    for name in names {
+        jar.extend(u32::to_le_bytes(0x0201_4b50));
+        jar.extend(u16::to_le_bytes(20));
+        jar.extend(&common);
+        jar.extend(u16::to_le_bytes(name_length(name)));
+        // Extra, comment, disk, both attributes and the local header offset are zero.
+        jar.extend([0; 16]);
+        jar.extend(name.as_bytes());
+    }
+    let directory_size = jar.len() - directory_offset;
+    jar.extend(u32::to_le_bytes(0x0605_4b50));
+    let count = u16::try_from(names.len()).unwrap();
+    for value in [0, 0, count, count] {
+        jar.extend(u16::to_le_bytes(value));
+    }
+    jar.extend(u32::to_le_bytes(u32::try_from(directory_size).unwrap()));
+    jar.extend(u32::to_le_bytes(u32::try_from(directory_offset).unwrap()));
+    jar.extend(u16::to_le_bytes(0));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, jar).unwrap();
+}
+
+/// `count` class entry names that all point at one honestly declared stream of `size` bytes.
+fn write_shared_stream_jar(path: &Path, count: usize, size: usize) {
+    write_jar(path, &[("x", &vec![0; size])]);
+    let mut archive = ZipArchive::new(File::open(path).unwrap()).unwrap();
+    let mut entry = archive.by_index_raw(0).unwrap();
+    let compressed = entry.compressed_size();
+    let mut stream = Vec::new();
+    entry
+        .by_ref()
+        .take(compressed + 1)
+        .read_to_end(&mut stream)
+        .unwrap();
+    assert_eq!(stream.len() as u64, compressed);
+    let crc = entry.crc32();
+    let names = (0..count)
+        .map(|number| format!("org/example/C{number:04}.class"))
+        .collect::<Vec<_>>();
+    write_crafted_jar(path, &names, &stream, crc, u32::try_from(size).unwrap());
+}
+
+fn demo_identity() -> JarIdentity {
+    JarIdentity {
+        key: parse_exact_coordinate("org.example:demo:1.0").unwrap(),
+        classifier: None,
+        relative_path: "org/example/demo/1.0/demo-1.0.jar".to_owned(),
+    }
+}
+
+const FORGED_SIZE_ERROR: &str =
+    "archive/index resource limit exceeded: declared uncompressed entry size in demo-1.0.jar";
+
+#[test]
+fn a_forged_declared_size_stops_the_build_without_inflating_the_entry() {
+    let root = TempDir::new().unwrap();
+    let jar = root.path().join("org/example/demo/1.0/demo-1.0.jar");
+    write_crafted_jar(
+        &jar,
+        &["org/example/Big.class".to_owned()],
+        &zero_stream(500),
+        0,
+        100,
+    );
+
+    let error = MavenIndex::build(root.path(), 10, 1 << 20).unwrap_err();
+    assert!(error.is::<ArchiveLimit>(), "{error:#}");
+    assert_eq!(error.to_string(), FORGED_SIZE_ERROR);
+
+    let mut archive = ClassArchive::open(&jar).unwrap();
+    let mut bytes = Vec::new();
+    let error = archive
+        .indexed_entry("org/example/Big.class")
+        .unwrap()
+        .read_bounded(1 << 30, &mut bytes)
+        .unwrap_err();
+    assert_eq!(error.to_string(), FORGED_SIZE_ERROR);
+    assert!(bytes.len() <= 100 && bytes.capacity() < 1 << 20);
+}
+
+#[test]
+fn a_forged_declared_size_fails_entry_reads_with_the_archive_name() {
+    let root = TempDir::new().unwrap();
+    let jar = root.path().join("org/example/demo/1.0/demo-1.0.jar");
+    write_crafted_jar(&jar, &["big.txt".to_owned()], &zero_stream(200), 0, 100);
+    let index = build_index(&root, 10, 1 << 20);
+
+    let entry = index.jar_entry("demo-1.0.jar", "big.txt").unwrap_err();
+    assert_eq!(entry.to_string(), FORGED_SIZE_ERROR);
+    let content = index.search_jar_content("needle", None, None).unwrap_err();
+    assert_eq!(content.to_string(), FORGED_SIZE_ERROR);
+}
+
+#[test]
+fn diagnosing_a_forged_manifest_fails_with_the_archive_name() {
+    let root = TempDir::new().unwrap();
+    let jar = root.path().join("org/example/demo/1.0/demo-1.0.jar");
+    write_crafted_jar(
+        &jar,
+        &["META-INF/MANIFEST.MF".to_owned()],
+        &zero_stream(1),
+        0,
+        100,
+    );
+
+    let error =
+        MavenIndex::artifact_health_at(root.path(), "org.example:demo:1.0", 1 << 20).unwrap_err();
+    assert!(error.is::<ArchiveLimit>(), "{error:#}");
+    assert_eq!(error.to_string(), FORGED_SIZE_ERROR);
+}
+
+#[test]
+fn classifier_jars_sharing_a_sources_jar_share_its_budget_in_one_call() {
+    let root = TempDir::new().unwrap();
+    let base = root.path().join("org/example/demo/1.0");
+    let class = source_file_class("org/example/Success", "Result.kt");
+    for file_name in [
+        "demo-1.0.jar",
+        "demo-1.0-jakarta.jar",
+        "demo-1.0-native.jar",
+    ] {
+        write_jar(
+            &base.join(file_name),
+            &[("org/example/Success.class", &class)],
+        );
+    }
+    write_jar(
+        &base.join("demo-1.0-sources.jar"),
+        &[("org/example/Result.kt", RESULT_KT.as_bytes())],
+    );
+    let index = build_index(&root, 10, 64 * 1024);
+    let total = 3 * RESULT_KT.len() as u64;
+    let exceeded =
+        "archive/index resource limit exceeded: MAX_JAR_INFLATED_BYTES in demo-1.0-sources.jar";
+    let sources = |limit| {
+        index.class_source_within(
+            "org.example.Success",
+            None,
+            None,
+            &mut SourceBudgets::new(limit),
+        )
+    };
+    let declarations = |limit| {
+        index.declaration_source_within(
+            "org.example.Success",
+            None,
+            None,
+            None,
+            None,
+            &mut SourceBudgets::new(limit),
+        )
+    };
+
+    assert_eq!(sources(total).unwrap().len(), 3);
+    assert_eq!(sources(total - 1).unwrap_err().to_string(), exceeded);
+    assert_eq!(declarations(total).unwrap().results.len(), 3);
+    assert_eq!(declarations(total - 1).unwrap_err().to_string(), exceeded);
+}
+
+#[test]
+fn entries_sharing_one_stream_are_limited_per_archive_and_per_build() {
+    const ENTRIES: usize = 100;
+    const SIZE: usize = 64 * 1024;
+    let total = (ENTRIES * SIZE) as u64;
+    let root = TempDir::new().unwrap();
+    let jar = root.path().join("org/example/demo/1.0/demo-1.0.jar");
+    write_shared_stream_jar(&jar, ENTRIES, SIZE);
+    let load = |budget: &mut ArchiveBudget| load_jar_record(&jar, demo_identity(), SIZE, budget);
+    let budget = |jar_inflated, inflated| ArchiveBudget {
+        jar_inflated,
+        inflated,
+        ..ArchiveBudget::configured()
+    };
+
+    let mut exact = budget(total, total);
+    let record = load(&mut exact).unwrap().unwrap();
+    // The entries are zero bytes, not class files, but each one was inflated.
+    assert_eq!(record.skipped_classes, ENTRIES);
+    assert_eq!(exact.inflated, 0);
+
+    let error = load(&mut budget(total - 1, total)).unwrap_err();
+    assert!(error.is::<ArchiveLimit>(), "{error:#}");
+    assert_eq!(
+        error.to_string(),
+        "archive/index resource limit exceeded: MAX_JAR_INFLATED_BYTES in demo-1.0.jar"
+    );
+
+    // The second archive of a build finds one byte less than it needs.
+    let mut build = budget(total, 2 * total - 1);
+    load(&mut build).unwrap();
+    assert_eq!(
+        load(&mut build).unwrap_err().to_string(),
+        "archive/index resource limit exceeded: MAX_INDEX_INFLATED_BYTES in demo-1.0.jar"
+    );
+
+    let api = public_class_api(
+        root.path(),
+        &jar,
+        demo_identity().key,
+        &mut budget(SIZE as u64 - 1, total),
+        SIZE,
+    );
+    assert!(api.unwrap_err().is::<ArchiveLimit>());
+}
+
+#[test]
+fn entry_reads_of_one_open_archive_share_its_budget() {
+    let root = TempDir::new().unwrap();
+    let jar = root.path().join("demo-1.0.jar");
+    write_jar(&jar, &[("a", b"1234"), ("b", b"5678")]);
+    let mut archive = ClassArchive::open(&jar).unwrap();
+    archive.inflated = InflateBudget::new(&jar, 7, u64::MAX);
+    let mut read = |name| {
+        let mut bytes = Vec::new();
+        archive
+            .indexed_entry(name)
+            .unwrap()
+            .read_bounded(16, &mut bytes)
+            .map(|()| bytes)
+    };
+
+    assert_eq!(read("a").unwrap(), b"1234");
+    assert!(read("b").unwrap_err().is::<ArchiveLimit>());
 }
