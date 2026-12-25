@@ -9,8 +9,26 @@ becomes the GitHub Release notes.
 
 ## [Unreleased]
 
+### Security
+
+- Redaction also covers private-key blocks, Stripe, Slack, Google API, npm and
+  GitLab tokens, incoming webhook URLs, and values that follow a flag such as
+  `--password`, `--token` or `--secret` after a space. `maven-agent-log` covers
+  the same token formats.
+- Maven output that is cut to its end no longer starts within a line, which could
+  show a secret value whose key was cut off.
+
+### Fixed
+
+- The project root, execution repository and home directory are replaced only at
+  path-component boundaries, so a home of `/home/u` no longer changes
+  `/home/user2`, and a `HOME` of `/` or another single component is not replaced.
+
 ### Changed
 
+- The `tail` output of a successful run and the truncated output of a failed run
+  contain only whole lines, so they can be shorter than the byte limit, or empty
+  when the last line alone exceeds it.
 - An archive entry that decompresses past the size its archive declares is now an
   explicit error naming the archive file, also during project-index construction,
   instead of a skipped class. `search_class_members` fails on an archive limit

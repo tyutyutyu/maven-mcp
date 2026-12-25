@@ -29,7 +29,9 @@ use walkdir::WalkDir;
 use crate::config::{
     ChildEnvironment, JavaEnvironment, MavenExecutionConfig, ProjectExecutionConfig,
 };
-use crate::redaction::{redact_properties, redact_sensitive_values};
+use crate::redaction::{
+    redact_cut_start, redact_properties, redact_sensitive_values, replace_home_path, replace_path,
+};
 
 mod argument_policy;
 mod coverage_selection;
@@ -179,7 +181,7 @@ pub const MAVEN_OUTPUT_TAIL_BYTES: usize = 4096;
 #[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[schemars(
-    description = "How much raw Maven output to return: none (omit stdout and stderr), tail (default: the last 4096 bytes of each stream of a successful run; a build_failure, timeout or runner_error run keeps its full bounded output) or full (the full bounded output)"
+    description = "How much raw Maven output to return: none (omit stdout and stderr), tail (default: the whole lines within the last 4096 bytes of each stream of a successful run; a build_failure, timeout or runner_error run keeps its full bounded output) or full (the full bounded output)"
 )]
 pub enum MavenOutputMode {
     #[serde(rename = "none")]
@@ -189,15 +191,23 @@ pub enum MavenOutputMode {
     Full,
 }
 
-/// Keeps the last `keep` bytes of `text`, cut at a character boundary; whether text was dropped.
+/// Where the whole lines of a tail start, given the byte before the tail as `bytes[0]`: after
+/// the first newline, or at the end when the tail is only a part of one line. A tail that
+/// started within a line could show a secret value whose key was cut off.
+fn whole_lines_start(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(bytes.len(), |newline| newline + 1)
+}
+
+/// Keeps the whole lines within the last `keep` bytes of `text`; whether text was dropped.
 fn shorten_to_tail(text: &mut String, keep: usize) -> bool {
     if text.len() <= keep {
         return false;
     }
-    let mut start = text.len() - keep;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
+    let before = text.len() - keep - 1;
+    let start = before + whole_lines_start(&text.as_bytes()[before..]);
     text.drain(..start);
     true
 }
@@ -259,8 +269,17 @@ impl MavenRunResult {
         if let Some(tail) = tails.stderr.filter(|_| keep > 0) {
             self.stderr = tail;
         }
-        self.stdout_truncated |= shorten_to_tail(&mut self.stdout, keep);
-        self.stderr_truncated |= shorten_to_tail(&mut self.stderr, keep);
+        for (stream, truncated) in [
+            (&mut self.stdout, &mut self.stdout_truncated),
+            (&mut self.stderr, &mut self.stderr_truncated),
+        ] {
+            if shorten_to_tail(stream, keep) {
+                *truncated = true;
+                let (redacted, count) = redact_sensitive_values(stream);
+                *stream = redacted;
+                self.redaction_count += count;
+            }
+        }
     }
 }
 
@@ -2017,10 +2036,8 @@ impl MavenRunner {
             stdout: self.redacted_tail(&stdout, failed),
             stderr: self.redacted_tail(&stderr, failed),
         };
-        let stdout = stdout.into_bytes(failed);
-        let stderr = stderr.into_bytes(failed);
-        let (stdout_text, stdout_redactions) = self.redact(&stdout);
-        let (stderr_text, stderr_redactions) = self.redact(&stderr);
+        let (stdout_text, stdout_redactions) = self.redact_output(stdout, failed);
+        let (stderr_text, stderr_redactions) = self.redact_output(stderr, failed);
         Ok(ExecutedMaven {
             result: MavenRunResult {
                 status,
@@ -2203,15 +2220,15 @@ impl MavenRunner {
     fn redact_text(&self, text: &str) -> (String, usize) {
         let (mut output, mut count) = redact_sensitive_values(text);
         if let Some(repository) = &self.execution_repository {
-            count += replace_all(
+            count += replace_path(
                 &mut output,
                 &repository.to_string_lossy(),
                 "<MAVEN_REPOSITORY>",
             );
         }
-        count += replace_all(&mut output, &self.root.to_string_lossy(), "<PROJECT_ROOT>");
+        count += replace_path(&mut output, &self.root.to_string_lossy(), "<PROJECT_ROOT>");
         if let Some(home) = std::env::var_os("HOME") {
-            count += replace_all(&mut output, &home.to_string_lossy(), "<HOME>");
+            count += replace_home_path(&mut output, &home.to_string_lossy());
         }
         (output, count)
     }
@@ -2226,8 +2243,24 @@ impl MavenRunner {
         if failed || !output.truncated {
             return None;
         }
-        let bytes: Vec<u8> = output.tail.iter().copied().collect();
-        Some(self.redact(&bytes).0)
+        Some(self.redact_tail(&output.whole_lines_tail()).0)
+    }
+
+    /// The redacted captured output of one stream: the tail of a failed run that exceeded the
+    /// capture limit, else the captured prefix.
+    fn redact_output(&self, output: BoundedOutput, failed: bool) -> (String, usize) {
+        if failed && output.truncated {
+            self.redact_tail(&output.whole_lines_tail())
+        } else {
+            self.redact(&output.bytes)
+        }
+    }
+
+    /// Like [`Self::redact`], for output whose start was cut off.
+    fn redact_tail(&self, bytes: &[u8]) -> (String, usize) {
+        let (text, cut) = redact_cut_start(&String::from_utf8_lossy(bytes));
+        let (text, count) = self.redact_text(&text);
+        (text, cut + count)
     }
 
     fn runner_error(&self, started: Instant, message: String) -> MavenRunResult {
@@ -2841,17 +2874,18 @@ fn canonicalize_directory(path: &Path, name: &str) -> Result<PathBuf> {
 #[derive(Default)]
 struct BoundedOutput {
     bytes: Vec<u8>,
+    /// One byte more than the limit, which tells whether the tail starts a line.
     tail: VecDeque<u8>,
     truncated: bool,
 }
 
 impl BoundedOutput {
-    fn into_bytes(self, prefer_tail: bool) -> Vec<u8> {
-        if prefer_tail && self.truncated {
-            self.tail.into_iter().collect()
-        } else {
-            self.bytes
-        }
+    /// The whole lines at the end of a stream that exceeded the capture limit.
+    fn whole_lines_tail(&self) -> Vec<u8> {
+        let mut bytes: Vec<u8> = self.tail.iter().copied().collect();
+        let start = whole_lines_start(&bytes);
+        bytes.drain(..start);
+        bytes
     }
 }
 
@@ -2867,9 +2901,10 @@ where
     let Some(mut reader) = reader else {
         return Ok(BoundedOutput::default());
     };
+    let tail_limit = limit.saturating_add(1);
     let mut output = BoundedOutput {
         bytes: Vec::with_capacity(limit),
-        tail: VecDeque::with_capacity(limit),
+        tail: VecDeque::with_capacity(tail_limit),
         truncated: false,
     };
     let mut buffer = [0_u8; 8192];
@@ -2879,13 +2914,13 @@ where
             break;
         }
         observe(&buffer[..read]);
-        if read >= limit {
+        if read >= tail_limit {
             output.tail.clear();
             output
                 .tail
-                .extend(buffer[read - limit..read].iter().copied());
+                .extend(buffer[read - tail_limit..read].iter().copied());
         } else {
-            let excess = (output.tail.len() + read).saturating_sub(limit);
+            let excess = (output.tail.len() + read).saturating_sub(tail_limit);
             output.tail.drain(..excess);
             output.tail.extend(buffer[..read].iter().copied());
         }
@@ -2952,17 +2987,6 @@ impl Drop for ProcessGroupGuard {
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn replace_all(output: &mut String, value: &str, replacement: &str) -> usize {
-    if value.is_empty() {
-        return 0;
-    }
-    let count = output.matches(value).count();
-    if count > 0 {
-        *output = output.replace(value, replacement);
-    }
-    count
 }
 
 fn parse_reactor_summary(output: &str) -> Vec<ReactorModuleResult> {

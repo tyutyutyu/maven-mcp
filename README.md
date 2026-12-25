@@ -2100,7 +2100,7 @@ raw Maven `stdout` and `stderr`:
 
 | `output` | Result |
 | --- | --- |
-| `tail` (default) | A successful run returns the last 4096 bytes of each stream (cut at a character boundary). A `build_failure`, `timeout` or `runner_error` run keeps its full output, bounded by `MAX_MAVEN_OUTPUT_BYTES`. |
+| `tail` (default) | A successful run returns the whole lines within the last 4096 bytes of each stream; it is empty when the last line alone is longer. A `build_failure`, `timeout` or `runner_error` run keeps its full output, bounded by `MAX_MAVEN_OUTPUT_BYTES`. |
 | `full` | The full bounded output of every run, as before. |
 | `none` | Empty `stdout` and `stderr` for every run, including failures. |
 
@@ -2151,22 +2151,48 @@ line, with any case and spacing) with `<redacted>`. It also replaces values afte
 key that contains `password`, `passwd`, `passphrase`, `secret`, `token`,
 `credential`, `api key`, `access key` or `private key`. The key forms are
 `key=value`, `key: value`, quoted JSON and XML elements. URL user information
-becomes `<credentials>`, and self-identifying GitHub, `sk-`, AWS access-key and
-JWT tokens become `<redacted>`. Property values whose names contain one of those
+becomes `<credentials>`. These formats also become `<redacted>`:
+
+| Format | Matched by |
+| --- | --- |
+| Private-key block (PEM or PGP) | `-----BEGIN ... PRIVATE KEY-----` through the `END` marker, as one block; without an `END` marker, the key lines that follow |
+| GitHub token | `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_` |
+| `sk-` API key | `sk-` |
+| Stripe secret key | `sk_live_`, `sk_test_` |
+| Slack token | `xoxa-`, `xoxb-`, `xoxp-`, `xoxr-`, `xoxs-` |
+| Google API key | `AIza` |
+| npm token | `npm_` |
+| GitLab personal access token | `glpat-` |
+| AWS access key ID | `AKIA` |
+| JSON Web Token | `eyJ`, three dot-separated parts |
+| Command-line flag followed by a space | the value after a flag that ends in one of the words above, such as `--password <value>`, `--token <value>`, `--client-secret <value>` or `--api-key <value>`, and after `-p` when a password or passphrase flag stands earlier on the same line |
+| Incoming webhook URL | the part after the host and fixed path of Slack (`hooks.slack.com`), Discord and Microsoft Teams webhooks |
+
+Property values whose names contain one of those
 words are masked completely; other property values only lose embedded
 credentials, so values such as `java.version` stay intact. In Maven output and
 test diagnostics, the project root, execution repository and home directory
-become `<PROJECT_ROOT>`, `<MAVEN_REPOSITORY>` and `<HOME>`. `redaction_count`
+become `<PROJECT_ROOT>`, `<MAVEN_REPOSITORY>` and `<HOME>`. A path is replaced
+only as whole path components, so a home of `/home/u` leaves `/home/user2`
+unchanged, and a `HOME` with fewer than two components, such as `/` or `/root`,
+is not replaced. `redaction_count`
 reports the number of actual replacements. Matching runs on the original UTF-8
 text, so arbitrary Unicode output cannot crash a request. Long test failure
 messages and stack traces are redacted before they are truncated.
+
+Output that is cut to its end (a run beyond `MAX_MAVEN_OUTPUT_BYTES` or the
+`tail` selector) keeps only whole lines, so it never starts after the key of a
+value, and it is redacted again after the cut. Where the cut removed the start of
+a private-key block or of a sensitive XML element, the rest of it is redacted
+too.
 
 Requested content is returned verbatim: `get_class_source`,
 `get_declaration_source`, `get_jar_entry` and the other artifact tools do not
 rewrite source code or archive entries. Redaction is pattern-based. It does not
 recognize a secret without a recognizable key, header or token format, a secret
 split across lines, or custom header names. Values next to a sensitive word may
-be redacted even when they are not secrets.
+be redacted even when they are not secrets, such as the word after `--token` in
+prose.
 
 Diagnostics go only to stderr. MCP errors name archives by file name instead of
 their absolute host path; log events do not name them at all. `RUST_LOG` can
