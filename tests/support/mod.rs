@@ -382,6 +382,16 @@ pub fn install_environment_dumping_wrapper(project: &Path) -> Result<()> {
     )
 }
 
+/// Moves `project/relative` into `outside` and leaves a symlink to it at its old path, so that
+/// only a guard against the link keeps the content from being used.
+pub fn move_behind_outward_symlink(project: &Path, relative: &str, outside: &Path) -> Result<()> {
+    let path = project.join(relative);
+    let target = outside.join(path.file_name().context("linked entry name")?);
+    std::fs::rename(&path, &target)?;
+    std::os::unix::fs::symlink(target, path)?;
+    Ok(())
+}
+
 /// Names a local file as the wrapper's distribution, so that the wrapper needs no download.
 fn write_wrapper_properties(root: &Path) -> Result<()> {
     let distribution = root.join(".mvn/wrapper/maven.zip");
