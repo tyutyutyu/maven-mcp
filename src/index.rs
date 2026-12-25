@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     num::NonZeroU32,
@@ -26,9 +26,15 @@ mod declaration_source;
 mod persisted;
 pub(crate) mod repository_root;
 
+use crate::blocking::Cancelled;
 use bounded_read::{ArchiveLimit, BoundedEntryReader, InflateBudget};
 use declaration_source::{SliceOutcome, SourceLanguage, SourceOutline};
 pub use persisted::{PersistableRecord, PersistedRecords, SETTLED_AGE, is_settled, was_settled_at};
+
+/// How many classes or hierarchy edges a search over the in-memory facts visits between two
+/// cancellation checkpoints; one unit costs a few comparisons. A search that reads class
+/// files checks before every one.
+const SCAN_CHECKPOINT_INTERVAL: usize = 256;
 
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 struct ArtifactKey {
@@ -136,7 +142,7 @@ impl JarRecord {
     }
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct JarSummary {
     pub coordinate: String,
     pub group_id: String,
@@ -359,7 +365,7 @@ pub struct ArtifactHealth {
     pub repository_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq, Ord, PartialOrd)]
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 #[schemars(description = "Kind of a matching class member: method, field or annotation")]
 pub enum ClassMemberMatchKind {
@@ -648,6 +654,108 @@ struct HierarchyEdge {
     jar: usize,
     class: usize,
     parent: usize,
+}
+
+/// One step of a hierarchy walk: a type and the node it was reached from.
+struct HierarchyNode<'a> {
+    name: &'a str,
+    previous: Option<usize>,
+}
+
+/// The type names from the root of the walk down to `nodes[node]`, starting with that node.
+fn hierarchy_ancestry<'a, 'n>(
+    nodes: &'n [HierarchyNode<'a>],
+    node: usize,
+) -> impl Iterator<Item = &'a str> + 'n {
+    std::iter::successors(Some(&nodes[node]), |node| {
+        node.previous.map(|previous| &nodes[previous])
+    })
+    .map(|node| node.name)
+}
+
+/// A member match without its JAR summary. The derived order is the result order;
+/// `sequence`, the position in the scan, is unique and keeps equal matches in scan order.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct MemberCandidate<'a> {
+    coordinate: &'a str,
+    class_name: String,
+    kind: ClassMemberMatchKind,
+    name: String,
+    signature: String,
+    sequence: usize,
+    /// Index of the matching JAR in the scanned list.
+    jar: usize,
+}
+
+/// The first `limit` member matches in result order among those offered so far. A max-heap
+/// keeps them, so a scan retains no more candidates however many members match.
+struct FirstMemberMatches<'a> {
+    limit: usize,
+    offered: usize,
+    kept: BinaryHeap<MemberCandidate<'a>>,
+}
+
+impl<'a> FirstMemberMatches<'a> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            offered: 0,
+            kept: BinaryHeap::new(),
+        }
+    }
+
+    /// Copies the strings of a match only if it is among the first `limit` so far.
+    fn offer(
+        &mut self,
+        (coordinate, jar): (&'a str, usize),
+        class_name: &str,
+        kind: ClassMemberMatchKind,
+        name: &str,
+        signature: &str,
+    ) {
+        self.offered += 1;
+        if self.kept.len() >= self.limit {
+            // An equal match stays behind the one that was scanned first.
+            let precedes_last = self.kept.peek().is_some_and(|last| {
+                (coordinate, class_name, kind, name, signature)
+                    < (
+                        last.coordinate,
+                        last.class_name.as_str(),
+                        last.kind,
+                        last.name.as_str(),
+                        last.signature.as_str(),
+                    )
+            });
+            if !precedes_last {
+                return;
+            }
+            self.kept.pop();
+        }
+        self.kept.push(MemberCandidate {
+            coordinate,
+            class_name: class_name.to_owned(),
+            kind,
+            name: name.to_owned(),
+            signature: signature.to_owned(),
+            sequence: self.offered,
+            jar,
+        });
+        #[cfg(test)]
+        MEMBER_CANDIDATES_PEAK.with(|peak| peak.set(peak.get().max(self.kept.len())));
+    }
+
+    fn into_ordered(self) -> Vec<MemberCandidate<'a>> {
+        self.kept.into_sorted_vec()
+    }
+}
+
+/// Position of one reference fact: `jars[jar].class_facts[class].references[reference]`.
+/// The derived order is the order in which the facts are scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ReferencePosition {
+    jar: usize,
+    class: usize,
+    reference: usize,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
@@ -1433,13 +1541,15 @@ impl MavenIndex {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let limit = self.limit(limit);
-        let mut matches = Vec::new();
-        for jar in self
+        let jars = self
             .selected_jars(jar_selector)
             .into_iter()
             .filter(|jar| !jar.is_source())
-        {
+            .collect::<Vec<_>>();
+        let coordinates = jars.iter().map(|jar| jar.coordinate()).collect::<Vec<_>>();
+        let mut matches = FirstMemberMatches::new(self.limit(limit));
+        for (position, &jar) in jars.iter().enumerate() {
+            crate::blocking::checkpoint()?;
             if jar.classes.is_empty() {
                 continue;
             }
@@ -1454,11 +1564,14 @@ impl MavenIndex {
                     continue;
                 }
             };
+            let scanned_jar = (coordinates[position].as_str(), position);
             for class_name in &jar.classes {
+                crate::blocking::checkpoint()?;
+                note_scanned_unit();
                 let description = match read_class_description_from(
                     &mut archive,
                     jar,
-                    self.summary(jar),
+                    JarSummary::default(),
                     class_name,
                     self.max_source_bytes,
                     false,
@@ -1474,27 +1587,23 @@ impl MavenIndex {
                         continue;
                     }
                 };
-                collect_member_matches(&description, &query, &mut matches);
+                collect_member_matches(&description, &query, &mut |kind, name, signature| {
+                    matches.offer(scanned_jar, &description.class_name, kind, name, signature);
+                });
             }
         }
-        matches.sort_by(|left, right| {
-            (
-                &left.jar.coordinate,
-                &left.class_name,
-                &left.kind,
-                &left.name,
-                &left.signature,
-            )
-                .cmp(&(
-                    &right.jar.coordinate,
-                    &right.class_name,
-                    &right.kind,
-                    &right.name,
-                    &right.signature,
-                ))
-        });
-        matches.truncate(limit);
-        Ok(matches)
+        crate::blocking::checkpoint()?;
+        Ok(matches
+            .into_ordered()
+            .into_iter()
+            .map(|found| ClassMemberMatch {
+                class_name: found.class_name,
+                kind: found.kind,
+                name: found.name,
+                signature: found.signature,
+                jar: self.summary(jars[found.jar]),
+            })
+            .collect())
     }
 
     /// Compares the public and protected class API of two exact binary JAR versions read
@@ -1689,61 +1798,83 @@ impl MavenIndex {
         transitive: bool,
         jar_selector: Option<&str>,
         limit: Option<usize>,
-    ) -> Vec<TypeHierarchyMatch> {
+    ) -> Result<Vec<TypeHierarchyMatch>, Cancelled> {
         let root = normalize_class_query(type_name);
         if root.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let limit = self.limit(limit);
-        let mut queue = VecDeque::from([(root.clone(), vec![root.clone()], 0usize)]);
-        let mut visited_edges = BTreeSet::new();
-        let mut matches = Vec::new();
-        while let Some((parent, path, depth)) = queue.pop_front() {
-            for edge in self.children_of(&parent) {
-                #[cfg(test)]
-                HIERARCHY_EDGES_EXAMINED.with(|examined| examined.set(examined.get() + 1));
+        let selected = self
+            .jars
+            .iter()
+            .map(|jar| jar_selector.is_none_or(|selector| matches_selector(jar, selector)))
+            .collect::<Vec<_>>();
+        // Breadth first; `nodes` is both the queue and the parent links of the paths.
+        let mut nodes = vec![HierarchyNode {
+            name: &root,
+            previous: None,
+        }];
+        let mut next = 0;
+        let mut examined = 0usize;
+        let mut walked_parents = HashSet::new();
+        let mut hits = Vec::new();
+        'walk: while let Some(parent) = nodes.get(next).map(|node| node.name) {
+            if next.is_multiple_of(SCAN_CHECKPOINT_INTERVAL) {
+                crate::blocking::checkpoint()?;
+            }
+            // A parent that another path reached before adds no edge.
+            let children = self
+                .children_by_parent
+                .get_key_value(&parent.to_ascii_lowercase())
+                .filter(|(name, _)| walked_parents.insert(name.as_str()));
+            for edge in children.into_iter().flat_map(|(_, edges)| edges) {
+                if examined.is_multiple_of(SCAN_CHECKPOINT_INTERVAL) {
+                    crate::blocking::checkpoint()?;
+                }
+                examined += 1;
+                note_scanned_unit();
                 let jar = &self.jars[edge.jar];
                 let class = &jar.class_facts[edge.class];
-                let fact = &class.parents[edge.parent];
                 let child = jar.fact_string(class.source_class);
-                let fact_parent = jar.fact_string(fact.parent);
-                let edge_key = (
-                    child.to_lowercase(),
-                    fact_parent.to_lowercase(),
-                    jar.coordinate(),
-                );
-                if !visited_edges.insert(edge_key) || path.iter().any(|node| node == child) {
+                if hierarchy_ancestry(&nodes, next).any(|node| node == child) {
                     continue;
                 }
-                let mut child_path = path.clone();
-                child_path.push(child.to_owned());
-                if jar_selector.is_none_or(|selector| matches_selector(jar, selector)) {
-                    matches.push(TypeHierarchyMatch {
-                        type_name: child.to_owned(),
-                        jar: self.summary(jar),
-                        relation: fact.relation,
-                        depth: depth + 1,
-                        path: child_path.clone(),
-                    });
-                    if matches.len() == limit {
-                        return matches;
-                    }
+                if !selected[edge.jar] && !transitive {
+                    continue;
                 }
-                if transitive {
-                    queue.push_back((child.to_owned(), child_path, depth + 1));
+                nodes.push(HierarchyNode {
+                    name: child,
+                    previous: Some(next),
+                });
+                if selected[edge.jar] {
+                    hits.push((*edge, nodes.len() - 1));
+                    if hits.len() == limit {
+                        break 'walk;
+                    }
                 }
             }
             if !transitive {
                 break;
             }
+            next += 1;
         }
-        matches
-    }
-
-    fn children_of(&self, parent: &str) -> &[HierarchyEdge] {
-        self.children_by_parent
-            .get(&parent.to_ascii_lowercase())
-            .map_or(&[], Vec::as_slice)
+        Ok(hits
+            .into_iter()
+            .map(|(edge, node)| {
+                let jar = &self.jars[edge.jar];
+                let mut path = hierarchy_ancestry(&nodes, node)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                path.reverse();
+                TypeHierarchyMatch {
+                    type_name: nodes[node].name.to_owned(),
+                    jar: self.summary(jar),
+                    relation: jar.class_facts[edge.class].parents[edge.parent].relation,
+                    depth: path.len() - 1,
+                    path,
+                }
+            })
+            .collect())
     }
 
     pub fn search_source(
@@ -1988,83 +2119,111 @@ impl MavenIndex {
         descriptor: Option<&str>,
         jar_selector: Option<&str>,
         limit: Option<usize>,
-    ) -> Vec<ClassReference> {
+    ) -> Result<Vec<ClassReference>, Cancelled> {
         let class_name = normalize_class_query(class_name);
         if class_name.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let mut results = self
-            .jars
-            .iter()
-            .filter(|jar| {
-                !jar.is_source()
-                    && jar_selector.is_none_or(|selector| matches_selector(jar, selector))
-            })
-            .flat_map(|jar| {
-                jar.class_facts.iter().flat_map(|class| {
-                    class
-                        .references
-                        .iter()
-                        .filter(|reference| match direction {
-                            ReferenceDirection::Inbound => jar
+        let limit = self.limit(limit);
+        let mut hits = Vec::new();
+        for (jar_index, jar) in self.jars.iter().enumerate().filter(|(_, jar)| {
+            !jar.is_source() && jar_selector.is_none_or(|selector| matches_selector(jar, selector))
+        }) {
+            for (class_index, class) in jar.class_facts.iter().enumerate() {
+                if class_index.is_multiple_of(SCAN_CHECKPOINT_INTERVAL) {
+                    crate::blocking::checkpoint()?;
+                }
+                note_scanned_unit();
+                if direction == ReferenceDirection::Outbound
+                    && !jar
+                        .fact_string(class.source_class)
+                        .eq_ignore_ascii_case(&class_name)
+                {
+                    continue;
+                }
+                let matching = class
+                    .references
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, reference)| {
+                        (direction == ReferenceDirection::Outbound
+                            || jar
                                 .fact_string(reference.target_owner)
-                                .eq_ignore_ascii_case(&class_name),
-                            ReferenceDirection::Outbound => jar
-                                .fact_string(class.source_class)
-                                .eq_ignore_ascii_case(&class_name),
-                        })
-                        .filter(|reference| kind.is_none_or(|expected| reference.kind == expected))
-                        .filter(|reference| {
-                            member_name.is_none_or(|expected| {
+                                .eq_ignore_ascii_case(&class_name))
+                            && kind.is_none_or(|expected| reference.kind == expected)
+                            && member_name.is_none_or(|expected| {
                                 reference
                                     .target_name
                                     .is_some_and(|name| jar.fact_string(name) == expected)
                             })
-                        })
-                        .filter(|reference| {
-                            descriptor.is_none_or(|expected| {
+                            && descriptor.is_none_or(|expected| {
                                 reference
                                     .target_descriptor
                                     .is_some_and(|value| jar.fact_string(value) == expected)
                             })
-                        })
-                        .map(|reference| ClassReference {
-                            source_class: jar.fact_string(class.source_class).to_owned(),
-                            source_jar: self.summary(jar),
-                            target_owner: jar.fact_string(reference.target_owner).to_owned(),
-                            target_name: reference
-                                .target_name
-                                .map(|value| jar.fact_string(value).to_owned()),
-                            target_descriptor: reference
-                                .target_descriptor
-                                .map(|value| jar.fact_string(value).to_owned()),
-                            kind: reference.kind,
-                            target_artifacts: self
-                                .target_artifacts(jar.fact_string(reference.target_owner)),
-                        })
-                })
-            })
+                    });
+                hits.extend(matching.map(|(reference_index, _)| ReferencePosition {
+                    jar: jar_index,
+                    class: class_index,
+                    reference: reference_index,
+                }));
+            }
+        }
+        crate::blocking::checkpoint()?;
+
+        let coordinates = self
+            .jars
+            .iter()
+            .map(JarRecord::coordinate)
             .collect::<Vec<_>>();
-        results.sort_by(|left, right| {
+        let sort_key = |position: &ReferencePosition| {
+            let jar = &self.jars[position.jar];
+            let class = &jar.class_facts[position.class];
+            let reference = &class.references[position.reference];
             (
-                &left.source_jar.coordinate,
-                &left.source_class,
-                &left.target_owner,
-                left.kind,
-                &left.target_name,
-                &left.target_descriptor,
+                coordinates[position.jar].as_str(),
+                jar.fact_string(class.source_class),
+                jar.fact_string(reference.target_owner),
+                reference.kind,
+                reference.target_name.map(|name| jar.fact_string(name)),
+                reference
+                    .target_descriptor
+                    .map(|value| jar.fact_string(value)),
             )
-                .cmp(&(
-                    &right.source_jar.coordinate,
-                    &right.source_class,
-                    &right.target_owner,
-                    right.kind,
-                    &right.target_name,
-                    &right.target_descriptor,
-                ))
-        });
-        results.truncate(self.limit(limit));
-        results
+        };
+        // The position breaks ties, so the order is total and equal keys keep scan order.
+        let order = |left: &ReferencePosition, right: &ReferencePosition| {
+            sort_key(left)
+                .cmp(&sort_key(right))
+                .then_with(|| left.cmp(right))
+        };
+        if hits.len() > limit {
+            hits.select_nth_unstable_by(limit, order);
+            hits.truncate(limit);
+        }
+        hits.sort_unstable_by(order);
+        Ok(hits
+            .into_iter()
+            .map(|position| {
+                let jar = &self.jars[position.jar];
+                let class = &jar.class_facts[position.class];
+                let reference = &class.references[position.reference];
+                let target_owner = jar.fact_string(reference.target_owner);
+                ClassReference {
+                    source_class: jar.fact_string(class.source_class).to_owned(),
+                    source_jar: self.summary(jar),
+                    target_owner: target_owner.to_owned(),
+                    target_name: reference
+                        .target_name
+                        .map(|value| jar.fact_string(value).to_owned()),
+                    target_descriptor: reference
+                        .target_descriptor
+                        .map(|value| jar.fact_string(value).to_owned()),
+                    kind: reference.kind,
+                    target_artifacts: self.target_artifacts(target_owner),
+                }
+            })
+            .collect())
     }
 
     pub fn search_providers(
@@ -2184,6 +2343,8 @@ impl MavenIndex {
     }
 
     fn summary(&self, jar: &JarRecord) -> JarSummary {
+        #[cfg(test)]
+        SUMMARIES_BUILT.with(|built| built.set(built.get() + 1));
         jar.summary()
     }
 }
@@ -3577,7 +3738,8 @@ fn preflight_archive(path: &Path, budget: &mut ArchiveBudget) -> Result<()> {
 
 /// Groups every child-to-parent fact by its ASCII-lowercased parent name. Each group is sorted
 /// by child name, JAR path, and relation (stable, so equal keys keep JAR and class order),
-/// which is the order a hierarchy search reports children in.
+/// which is the order a hierarchy search reports children in. A group holds one fact per child
+/// name, compared without letter case, and artifact coordinate: the first in that order.
 fn build_children_by_parent(jars: &[JarRecord]) -> HashMap<String, Vec<HierarchyEdge>> {
     let mut children: HashMap<String, Vec<HierarchyEdge>> = HashMap::new();
     for (jar_index, jar) in jars.iter().enumerate() {
@@ -3605,6 +3767,14 @@ fn build_children_by_parent(jars: &[JarRecord]) -> HashMap<String, Vec<Hierarchy
     };
     for edges in children.values_mut() {
         edges.sort_by_key(sort_key);
+        if edges.len() > 1 {
+            let mut reported = HashSet::new();
+            edges.retain(|edge| {
+                let jar = &jars[edge.jar];
+                let child = jar.fact_string(jar.class_facts[edge.class].source_class);
+                reported.insert((child.to_lowercase(), &jar.key, jar.classifier.as_deref()))
+            });
+        }
     }
     children
 }
@@ -3630,8 +3800,35 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// Number of hierarchy edges a search examined on this thread, for scan-free regressions.
-    static HIERARCHY_EDGES_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Number of units (class files, class facts or hierarchy edges) the full-scan searches
+    /// visited on this thread, for scan-free and cancellation regressions.
+    static SCANNED_UNITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The job to cancel once [`SCANNED_UNITS`] reaches the given count.
+    static CANCEL_AT_UNIT: std::cell::RefCell<Option<(usize, tokio_util::sync::CancellationToken)>> =
+        const { std::cell::RefCell::new(None) };
+    /// Number of result JAR summaries built on this thread, for materialization regressions.
+    static SUMMARIES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most candidates a member search retained on this thread, for retention
+    /// regressions.
+    static MEMBER_CANDIDATES_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks one unit of a full-scan search as visited; does nothing outside unit tests.
+fn note_scanned_unit() {
+    #[cfg(test)]
+    {
+        let visited = SCANNED_UNITS.with(|units| {
+            units.set(units.get() + 1);
+            units.get()
+        });
+        CANCEL_AT_UNIT.with(|cancel| {
+            if let Some((unit, token)) = cancel.borrow().as_ref()
+                && visited == *unit
+            {
+                token.cancel();
+            }
+        });
+    }
 }
 
 enum ArchiveEntry<'a> {
@@ -4598,10 +4795,12 @@ fn is_checksum_file(file_name: &str) -> bool {
         .any(|suffix| file_name.ends_with(suffix))
 }
 
+/// Calls `found` with the kind, name and signature of every member and annotation of
+/// `description` that matches `query`.
 fn collect_member_matches(
     description: &ClassDescription,
     query: &str,
-    matches: &mut Vec<ClassMemberMatch>,
+    found: &mut impl FnMut(ClassMemberMatchKind, &str, &str),
 ) {
     for method in description
         .constructors
@@ -4609,68 +4808,45 @@ fn collect_member_matches(
         .chain(description.methods.iter())
     {
         if method.name.to_lowercase().contains(query) {
-            matches.push(ClassMemberMatch {
-                class_name: description.class_name.clone(),
-                kind: ClassMemberMatchKind::Method,
-                name: method.name.clone(),
-                signature: method.descriptor.clone(),
-                jar: description.jar.clone(),
-            });
+            found(
+                ClassMemberMatchKind::Method,
+                &method.name,
+                &method.descriptor,
+            );
         }
         collect_annotation_matches(
-            description,
             &method.annotations,
             &format!("method:{}{}", method.name, method.descriptor),
             query,
-            matches,
+            found,
         );
     }
     for field in &description.fields {
         if field.name.to_lowercase().contains(query) {
-            matches.push(ClassMemberMatch {
-                class_name: description.class_name.clone(),
-                kind: ClassMemberMatchKind::Field,
-                name: field.name.clone(),
-                signature: field.descriptor.clone(),
-                jar: description.jar.clone(),
-            });
+            found(ClassMemberMatchKind::Field, &field.name, &field.descriptor);
         }
         collect_annotation_matches(
-            description,
             &field.annotations,
             &format!("field:{}:{}", field.name, field.descriptor),
             query,
-            matches,
+            found,
         );
     }
-    collect_annotation_matches(
-        description,
-        &description.annotations,
-        "class",
-        query,
-        matches,
-    );
+    collect_annotation_matches(&description.annotations, "class", query, found);
 }
 
 fn collect_annotation_matches(
-    description: &ClassDescription,
     annotations: &[String],
     target: &str,
     query: &str,
-    matches: &mut Vec<ClassMemberMatch>,
+    found: &mut impl FnMut(ClassMemberMatchKind, &str, &str),
 ) {
-    matches.extend(
-        annotations
-            .iter()
-            .filter(|annotation| annotation.to_lowercase().contains(query))
-            .map(|annotation| ClassMemberMatch {
-                class_name: description.class_name.clone(),
-                kind: ClassMemberMatchKind::Annotation,
-                name: annotation.clone(),
-                signature: target.to_owned(),
-                jar: description.jar.clone(),
-            }),
-    );
+    for annotation in annotations
+        .iter()
+        .filter(|annotation| annotation.to_lowercase().contains(query))
+    {
+        found(ClassMemberMatchKind::Annotation, annotation, target);
+    }
 }
 
 fn is_api_visibility(visibility: &str) -> bool {

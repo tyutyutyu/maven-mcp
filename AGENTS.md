@@ -134,6 +134,8 @@ agent-specific development rules.
   explicit error. Reactor outputs (JARs and class directories below a module
   `target`) are indexed under the module coordinate, and evicted runners or
   indexes still held by requests stay counted in the memory budget.
+- A search that scans a whole index calls `blocking::checkpoint()` in its loops
+  and builds result DTOs (`JarSummary` included) only for the results it returns.
 - Maven coordinates use the format
   `groupId:artifactId:version[:classifier]`.
 - Treat `-sources.jar` artifacts as source archives, not binary class JARs.
@@ -183,7 +185,8 @@ Java-selection flag are:
 - `MAX_PROJECT_INDEX_BYTES`, default: `1073741824`; must be a positive integer.
   Budget for estimated retained memory of runners, indexes, and running builds.
 - `MAX_HEAVY_JOBS`, default: `2`; must be a positive integer. Maximum number of
-  blocking index, archive and file jobs that run at the same time.
+  heavy index, archive and file jobs that run at the same time. Cache validation
+  and the `search_classes` name lookup run on a separate fixed pool.
 - `MAX_QUEUED_HEAVY_JOBS`, default: `16`; must be a positive integer. Further heavy
   jobs that wait for a running slot; beyond it new jobs fail with an "overloaded"
   MCP error.

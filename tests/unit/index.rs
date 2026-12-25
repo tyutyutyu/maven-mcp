@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::Write;
 
 use tempfile::TempDir;
@@ -1868,20 +1869,25 @@ fn searches_direct_and_transitive_type_hierarchy_deterministically() {
     );
     let index = build_index(&root, 10, 64 * 1024);
 
-    let direct = index.search_type_hierarchy("org.example.Service", false, None, None);
+    let direct = index
+        .search_type_hierarchy("org.example.Service", false, None, None)
+        .unwrap();
     assert_eq!(direct.len(), 1);
     assert_eq!(direct[0].relation, TypeRelation::Implements);
     assert_eq!(
         direct[0].path,
         vec!["org.example.Service", "org.example.Implementation"]
     );
-    let transitive = index.search_type_hierarchy("org.example.Service", true, None, None);
+    let transitive = index
+        .search_type_hierarchy("org.example.Service", true, None, None)
+        .unwrap();
     assert_eq!(transitive.len(), 2);
     assert_eq!(transitive[1].type_name, "org.example.Child");
     assert_eq!(transitive[1].depth, 2);
     assert!(
         index
             .search_type_hierarchy("org.example.Missing", true, None, None)
+            .unwrap()
             .is_empty()
     );
 }
@@ -3142,27 +3148,31 @@ fn indexes_and_filters_constant_pool_references() {
         "repeated reference strings must use one compact ID per JAR"
     );
 
-    let inbound = index.search_class_references(
-        "org.example.Target",
-        ReferenceDirection::Inbound,
-        Some(ClassReferenceKind::Method),
-        Some("call"),
-        Some("()V"),
-        None,
-        None,
-    );
+    let inbound = index
+        .search_class_references(
+            "org.example.Target",
+            ReferenceDirection::Inbound,
+            Some(ClassReferenceKind::Method),
+            Some("call"),
+            Some("()V"),
+            None,
+            None,
+        )
+        .unwrap();
     assert_eq!(inbound.len(), 1);
     assert_eq!(inbound[0].source_class, "org.example.Caller");
     assert_eq!(inbound[0].target_artifacts, vec!["org.example:demo:1.0"]);
-    let outbound = index.search_class_references(
-        "org.example.Caller",
-        ReferenceDirection::Outbound,
-        None,
-        None,
-        None,
-        None,
-        None,
-    );
+    let outbound = index
+        .search_class_references(
+            "org.example.Caller",
+            ReferenceDirection::Outbound,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
     assert!(outbound.iter().any(|reference| {
         reference.kind == ClassReferenceKind::Class
             && reference.target_owner == "org.example.Target"
@@ -3570,6 +3580,7 @@ fn all_classfile_tools_use_the_same_multi_release_variant() {
     let hierarchy = |parent: &str| {
         index
             .search_type_hierarchy(parent, false, Some("org.example:demo:1.0"), None)
+            .unwrap()
             .len()
     };
     assert_eq!(hierarchy("java.lang.Number"), 1);
@@ -3585,15 +3596,17 @@ fn all_classfile_tools_use_the_same_multi_release_variant() {
     assert_eq!(members("mid11"), 0);
     assert_eq!(members("greet"), 0);
 
-    let outbound = index.search_class_references(
-        "org.example.Shape",
-        ReferenceDirection::Outbound,
-        Some(ClassReferenceKind::Class),
-        None,
-        None,
-        Some("org.example:demo:1.0"),
-        None,
-    );
+    let outbound = index
+        .search_class_references(
+            "org.example.Shape",
+            ReferenceDirection::Outbound,
+            Some(ClassReferenceKind::Class),
+            None,
+            None,
+            Some("org.example:demo:1.0"),
+            None,
+        )
+        .unwrap();
     let targets = outbound
         .iter()
         .map(|reference| reference.target_owner.as_str())
@@ -3653,12 +3666,14 @@ fn versioned_entries_without_manifest_flag_are_ignored_deterministically() {
     assert_eq!(
         index
             .search_type_hierarchy("java.lang.Object", false, None, None)
+            .unwrap()
             .len(),
         1
     );
     assert!(
         index
             .search_type_hierarchy("java.lang.Number", false, None, None)
+            .unwrap()
             .is_empty()
     );
     assert!(
@@ -3706,6 +3721,7 @@ fn cr_only_multi_release_manifest_selects_the_highest_versioned_variant() {
     assert_eq!(
         index
             .search_type_hierarchy("java.lang.Number", false, None, None)
+            .unwrap()
             .len(),
         1
     );
@@ -3751,6 +3767,7 @@ fn flagged_jar_without_base_entry_uses_highest_versioned_entry() {
     assert_eq!(
         index
             .search_type_hierarchy("java.lang.Number", false, None, None)
+            .unwrap()
             .len(),
         1
     );
@@ -4120,7 +4137,13 @@ fn cancelled_searches_stop_at_their_entry_checkpoint() {
     let root = TempDir::new().unwrap();
     write_jar(
         &root.path().join("org/example/demo/1.0/demo-1.0.jar"),
-        &[("config.properties", b"needle=1")],
+        &[
+            ("config.properties", b"needle=1"),
+            (
+                "org/example/Demo.class",
+                &inspection_class("org/example/Demo"),
+            ),
+        ],
     );
     write_jar(
         &root
@@ -4145,6 +4168,22 @@ fn cancelled_searches_stop_at_their_entry_checkpoint() {
             .len(),
         1
     );
+    let members = || index.search_class_members("e", None, None);
+    let hierarchy = || index.search_type_hierarchy("java.lang.Object", true, None, None);
+    let references = || {
+        index.search_class_references(
+            "java.lang.Object",
+            ReferenceDirection::Inbound,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    assert!(!members().unwrap().is_empty());
+    assert!(!hierarchy().unwrap().is_empty());
+    assert!(!references().unwrap().is_empty());
 
     let token = tokio_util::sync::CancellationToken::new();
     token.cancel();
@@ -4154,14 +4193,230 @@ fn cancelled_searches_stop_at_their_entry_checkpoint() {
             index
                 .search_source("needle", false, None, 0, None)
                 .unwrap_err(),
+            members().unwrap_err(),
         ] {
             assert!(error.is::<crate::blocking::Cancelled>(), "{error:#}");
         }
+        assert_eq!(hierarchy().unwrap_err(), crate::blocking::Cancelled);
+        assert_eq!(references().unwrap_err(), crate::blocking::Cancelled);
     });
+}
+
+#[test]
+fn type_hierarchy_reports_one_child_per_name_and_coordinate_without_letter_case() {
+    let root = TempDir::new().unwrap();
+    write_hierarchy_jar(
+        &root,
+        "cased",
+        &[
+            ("org/example/Child", "org/example/Base", &[]),
+            ("org/example/child", "org/example/BASE", &[]),
+        ],
+    );
+    let index = build_index(&root, 10, 64 * 1024);
+    let found = index
+        .search_type_hierarchy("org.example.Base", true, None, None)
+        .unwrap();
+    assert_eq!(
+        found
+            .iter()
+            .map(|found| found.type_name.as_str())
+            .collect::<Vec<_>>(),
+        ["org.example.Child"]
+    );
+}
+
+/// Two JARs that each hold more subclasses of `java.lang.Object` than one checkpoint interval.
+fn many_classes_index() -> (TempDir, MavenIndex) {
+    let root = TempDir::new().unwrap();
+    for artifact in ["first", "second"] {
+        let names = (0..SCAN_CHECKPOINT_INTERVAL + 50)
+            .map(|class| format!("org/example/{artifact}/Generated{class:04}"))
+            .collect::<Vec<_>>();
+        let classes = names
+            .iter()
+            .map(|name| (name.as_str(), "java/lang/Object", &[][..]))
+            .collect::<Vec<_>>();
+        write_hierarchy_jar(&root, artifact, &classes);
+    }
+    let index = build_index(&root, 100, 64 * 1024);
+    (root, index)
+}
+
+/// Runs `search` in a job that is cancelled when it visits its `unit`th unit and returns how
+/// many units it visited in all, together with its result.
+fn cancel_at_unit<T>(unit: usize, search: impl FnOnce() -> T) -> (usize, T) {
+    let token = tokio_util::sync::CancellationToken::new();
+    let before = scanned_units();
+    CANCEL_AT_UNIT.with(|cancel| *cancel.borrow_mut() = Some((before + unit, token.clone())));
+    let result = crate::blocking::scope(&token, search);
+    CANCEL_AT_UNIT.with(|cancel| cancel.borrow_mut().take());
+    (scanned_units() - before, result)
+}
+
+#[test]
+fn running_searches_stop_within_one_checkpoint_interval_after_cancellation() {
+    const CANCELLED_AT: usize = 10;
+    let (_root, index) = many_classes_index();
+
+    // Every class file that the member search reads is one interval.
+    let (visited, members) = cancel_at_unit(CANCELLED_AT, || {
+        index.search_class_members("missing", None, None)
+    });
+    assert!(members.unwrap_err().is::<crate::blocking::Cancelled>());
+    assert_eq!(visited, CANCELLED_AT);
+
+    let (visited, hierarchy) = cancel_at_unit(CANCELLED_AT, || {
+        index.search_type_hierarchy(
+            "java.lang.Object",
+            true,
+            Some("org.example:absent:1.0"),
+            None,
+        )
+    });
+    assert_eq!(hierarchy.unwrap_err(), crate::blocking::Cancelled);
+    assert_eq!(visited, SCAN_CHECKPOINT_INTERVAL);
+
+    let (visited, references) = cancel_at_unit(CANCELLED_AT, || {
+        index.search_class_references(
+            "java.lang.Object",
+            ReferenceDirection::Inbound,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    });
+    assert_eq!(references.unwrap_err(), crate::blocking::Cancelled);
+    assert_eq!(visited, SCAN_CHECKPOINT_INTERVAL);
+}
+
+#[test]
+fn full_scan_searches_materialize_only_the_returned_results() {
+    let (_root, index) = many_classes_index();
+    let built = || SUMMARIES_BUILT.with(std::cell::Cell::get);
+
+    let before = built();
+    let references = index
+        .search_class_references(
+            "java.lang.Object",
+            ReferenceDirection::Inbound,
+            None,
+            None,
+            None,
+            None,
+            Some(3),
+        )
+        .unwrap();
+    assert_eq!(built() - before, 3);
+    assert_eq!(
+        references
+            .iter()
+            .map(|found| found.source_class.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "org.example.first.Generated0000",
+            "org.example.first.Generated0001",
+            "org.example.first.Generated0002",
+        ]
+    );
+
+    let before = built();
+    let hierarchy = index
+        .search_type_hierarchy("java.lang.Object", true, None, Some(3))
+        .unwrap();
+    assert_eq!((hierarchy.len(), built() - before), (3, 3));
+
+    let root = TempDir::new().unwrap();
+    write_jar(
+        &root.path().join("org/example/demo/1.0/demo-1.0.jar"),
+        &[(
+            "org/example/Demo.class",
+            &inspection_class("org/example/Demo"),
+        )],
+    );
+    let index = build_index(&root, 100, 64 * 1024);
+    assert!(index.search_class_members("e", None, None).unwrap().len() > 2);
+    let before = built();
+    let members = index.search_class_members("e", None, Some(2)).unwrap();
+    assert_eq!((members.len(), built() - before), (2, 2));
+    assert!(
+        members
+            .iter()
+            .all(|found| found.jar.coordinate == "org.example:demo:1.0")
+    );
+}
+
+/// Two JARs with `classes` inspection classes each. The coordinate of the second one sorts
+/// first, so the member search finds the first results last.
+fn many_members_index(classes: usize) -> (TempDir, MavenIndex) {
+    let root = TempDir::new().unwrap();
+    let generated = many_class_entries(classes);
+    for artifact in ["demo", "demo-extra"] {
+        write_jar(
+            &root
+                .path()
+                .join(format!("org/example/{artifact}/1.0/{artifact}-1.0.jar")),
+            &borrowed_entries(&generated),
+        );
+    }
+    let index = build_index(&root, 10_000, 64 * 1024);
+    (root, index)
+}
+
+#[test]
+fn member_search_retains_no_more_candidates_than_the_limit() {
+    const CLASSES: usize = 40;
+    let (_root, index) = many_members_index(CLASSES);
+    let all = index.search_class_members("e", None, None).unwrap();
+    assert!(all.len() > 4 * CLASSES && all.len() < 10_000);
+    assert_eq!(all, reference_member_matches(&index, "e"));
+    assert_eq!(all[0].jar.artifact_id, "demo-extra");
+
+    for limit in [1, 2, 7, 50] {
+        MEMBER_CANDIDATES_PEAK.with(|peak| peak.set(0));
+        let limited = index.search_class_members("e", None, Some(limit)).unwrap();
+        assert_eq!(limited, all[..limit]);
+        assert_eq!(MEMBER_CANDIDATES_PEAK.with(std::cell::Cell::get), limit);
+    }
+}
+
+#[test]
+fn member_search_cancelled_at_its_last_class_returns_no_result() {
+    const CLASSES: usize = 40;
+    let (_root, index) = many_members_index(CLASSES);
+    let built = SUMMARIES_BUILT.with(std::cell::Cell::get);
+
+    let (visited, members) = cancel_at_unit(2 * CLASSES, || {
+        index.search_class_members("e", None, Some(3))
+    });
+
+    assert_eq!(visited, 2 * CLASSES);
+    assert!(members.unwrap_err().is::<crate::blocking::Cancelled>());
+    assert_eq!(MEMBER_CANDIDATES_PEAK.with(std::cell::Cell::get), 3);
+    assert_eq!(SUMMARIES_BUILT.with(std::cell::Cell::get), built);
 }
 
 fn archive_opens() -> usize {
     ARCHIVE_OPENS.with(std::cell::Cell::get)
+}
+
+/// Appends every member match of `description`, in the order the member search scans them.
+fn push_member_matches(
+    description: &ClassDescription,
+    query: &str,
+    matches: &mut Vec<ClassMemberMatch>,
+) {
+    collect_member_matches(description, query, &mut |kind, name, signature| {
+        matches.push(ClassMemberMatch {
+            class_name: description.class_name.clone(),
+            kind,
+            name: name.to_owned(),
+            signature: signature.to_owned(),
+            jar: description.jar.clone(),
+        });
+    });
 }
 
 /// Member matches computed class by class, each class through its own archive open.
@@ -4177,7 +4432,7 @@ fn reference_member_matches(index: &MavenIndex, query: &str) -> Vec<ClassMemberM
                 false,
             )
             .unwrap();
-            collect_member_matches(&description, query, &mut matches);
+            push_member_matches(&description, query, &mut matches);
         }
     }
     matches.sort_by(|left, right| {
@@ -4369,7 +4624,7 @@ fn reference_member_matches_skipping_errors(
                 index.max_source_bytes,
                 false,
             ) {
-                collect_member_matches(&description, query, &mut matches);
+                push_member_matches(&description, query, &mut matches);
             }
         }
     }
@@ -4421,8 +4676,8 @@ fn unopenable_archive_is_skipped_by_member_search_and_fails_the_api_comparison()
     assert!(error.to_string().contains("invalid ZIP/JAR"), "{error:#}");
 }
 
-fn hierarchy_edges_examined() -> usize {
-    HIERARCHY_EDGES_EXAMINED.with(std::cell::Cell::get)
+fn scanned_units() -> usize {
+    SCANNED_UNITS.with(std::cell::Cell::get)
 }
 
 /// The descendant search as it was before the reverse index: every queue step rescans all
@@ -4539,13 +4794,17 @@ fn assert_hierarchy_matches_reference(
     for transitive in [false, true] {
         for limit in [None, Some(1), Some(2), Some(7)] {
             assert_eq!(
-                index.search_type_hierarchy(type_name, transitive, jar_selector, limit),
+                index
+                    .search_type_hierarchy(type_name, transitive, jar_selector, limit)
+                    .unwrap(),
                 reference_type_hierarchy(index, type_name, transitive, jar_selector, limit),
                 "{type_name} transitive={transitive} limit={limit:?}"
             );
         }
     }
-    index.search_type_hierarchy(type_name, true, jar_selector, None)
+    index
+        .search_type_hierarchy(type_name, true, jar_selector, None)
+        .unwrap()
 }
 
 #[test]
@@ -4615,10 +4874,14 @@ fn indexed_hierarchy_search_matches_the_scan_on_a_deep_graph() {
     assert_eq!(last.path.len(), 81);
     assert_eq!(last.path[0], "org.example.DeepRoot");
     assert_eq!(last.path[80], "org.example.Deep79");
-    let direct = index.search_type_hierarchy("org.example.DeepRoot", false, None, None);
+    let direct = index
+        .search_type_hierarchy("org.example.DeepRoot", false, None, None)
+        .unwrap();
     assert_eq!(direct.len(), 1);
     // The result limit still applies to a transitive walk.
-    let limited = index.search_type_hierarchy("org.example.DeepRoot", true, None, Some(5));
+    let limited = index
+        .search_type_hierarchy("org.example.DeepRoot", true, None, Some(5))
+        .unwrap();
     assert_eq!(limited, all[..5]);
 }
 
@@ -4762,9 +5025,11 @@ fn hierarchy_search_visits_only_reachable_edges_instead_of_rescanning_facts() {
         .sum::<usize>();
     assert_eq!(total_facts, CHAIN + UNRELATED);
 
-    let before = hierarchy_edges_examined();
-    let found = index.search_type_hierarchy("org.example.ChainRoot", true, None, None);
-    let examined = hierarchy_edges_examined() - before;
+    let before = scanned_units();
+    let found = index
+        .search_type_hierarchy("org.example.ChainRoot", true, None, None)
+        .unwrap();
+    let examined = scanned_units() - before;
 
     assert_eq!(found.len(), CHAIN);
     // One examination per reachable edge. The scanning search read `total_facts` facts for each
@@ -4772,13 +5037,14 @@ fn hierarchy_search_visits_only_reachable_edges_instead_of_rescanning_facts() {
     assert_eq!(examined, CHAIN);
     assert!(examined * 100 < total_facts * (CHAIN + 1));
 
-    let before = hierarchy_edges_examined();
+    let before = scanned_units();
     assert!(
         index
             .search_type_hierarchy("org.example.Missing", true, None, None)
+            .unwrap()
             .is_empty()
     );
-    assert_eq!(hierarchy_edges_examined(), before);
+    assert_eq!(scanned_units(), before);
 }
 
 #[test]
@@ -4872,8 +5138,11 @@ fn measure_indexed_versus_scanning_hierarchy_search() {
     let (scan_time, scanned) = time(&|| {
         reference_type_hierarchy(&index, "org.example.T00Root", true, None, Some(100_000))
     });
-    let (indexed_time, indexed) =
-        time(&|| index.search_type_hierarchy("org.example.T00Root", true, None, Some(100_000)));
+    let (indexed_time, indexed) = time(&|| {
+        index
+            .search_type_hierarchy("org.example.T00Root", true, None, Some(100_000))
+            .unwrap()
+    });
 
     assert_eq!(indexed, scanned);
     assert_eq!(indexed.len(), DEPTH * WIDTH);
@@ -5588,6 +5857,7 @@ fn unreadable_class_files_are_counted_as_skipped_and_the_rest_stay_indexed() {
     assert_eq!(index.stats().class_count, 5);
     let children = index
         .search_type_hierarchy("org.example.Base", false, None, None)
+        .unwrap()
         .into_iter()
         .map(|found| found.type_name)
         .collect::<Vec<_>>();
