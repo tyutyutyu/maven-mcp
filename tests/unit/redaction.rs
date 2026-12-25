@@ -221,3 +221,271 @@ fn masks_sensitive_property_values_without_touching_other_properties() {
     assert!(is_sensitive_name("X-API-Key"));
     assert!(!is_sensitive_name("maven.compiler.release"));
 }
+
+/// Synthetic values in the listed token formats, assembled so that no literal looks real.
+fn planted_tokens() -> Vec<String> {
+    let body = "0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut tokens = vec![
+        format!("sk_live_{body}"),
+        format!("sk_test_{body}"),
+        format!("AIza{body}"),
+        format!("AIza{body}-"),
+        format!("npm_{body}"),
+        format!("glpat-{body}"),
+        format!("glpat-{body}-"),
+        format!("glpat-{body}.01.abc"),
+    ];
+    tokens.extend(
+        "abprs"
+            .chars()
+            .map(|kind| format!("xox{kind}-12345-{body}")),
+    );
+    tokens
+}
+
+fn pem(label: &str) -> String {
+    format!(
+        "-----BEGIN {label}-----\nProc-Type: 4,ENCRYPTED\n\n{MARKER}{MARKER}\n{MARKER}\n-----END {label}-----"
+    )
+}
+
+/// Every secret form as `(text, secret)`; the secret must not survive redaction.
+fn planted_lines() -> Vec<(String, String)> {
+    let mut lines = Vec::new();
+    for token in planted_tokens() {
+        lines.push((format!("use {token} now"), token));
+    }
+    for label in [
+        "PRIVATE KEY",
+        "RSA PRIVATE KEY",
+        "EC PRIVATE KEY",
+        "OPENSSH PRIVATE KEY",
+        "ENCRYPTED PRIVATE KEY",
+        "PGP PRIVATE KEY BLOCK",
+    ] {
+        lines.push((pem(label), MARKER.to_owned()));
+    }
+    for header in [
+        "Authorization: ",
+        "Authorization: \"",
+        "Proxy-Authorization: Bearer ",
+    ] {
+        lines.push((format!("{header}{}", pem("PRIVATE KEY")), MARKER.to_owned()));
+    }
+    for flag in [
+        "--password ",
+        "--token ",
+        "--secret  ",
+        "--client-secret\t",
+        "--api-key ",
+        "-storepass-password ",
+        "--password \"two words ",
+        "--password '",
+        "--password -p ",
+        "--password-stdin -u ci -p ",
+        "--password=x -p ",
+        "--credential ",
+        "--credentials ",
+        "--password-stdin -p first -p ",
+        "--password-stdin -p first -u ci -p '",
+    ] {
+        lines.push((format!("run {flag}{MARKER} now"), MARKER.to_owned()));
+    }
+    for url in [
+        "https://hooks.slack.com/services/T000/B000/",
+        "https://discord.com/api/webhooks/1234/",
+        "https://example.webhook.office.com/webhookb2/abc@def/IncomingWebhook/",
+    ] {
+        lines.push((format!("POST {url}{MARKER} failed"), MARKER.to_owned()));
+    }
+    lines
+}
+
+#[test]
+fn planted_secrets_never_survive_and_redaction_is_idempotent() {
+    let lines = planted_lines();
+    let together = lines
+        .iter()
+        .map(|(line, _)| format!("[INFO] {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (output, _) = redact_sensitive_values(&together);
+    for (input, secret) in &lines {
+        assert!(!output.contains(secret.as_str()), "{input} -> {output}");
+        for text in [input.clone(), format!("[ERROR] ({input})\nnext line")] {
+            let (once, count) = redact_sensitive_values(&text);
+            assert!(!once.contains(secret.as_str()), "{text} -> {once}");
+            assert!(count >= 1, "{text}");
+            assert_eq!(redact_sensitive_values(&once), (once.clone(), 0), "{text}");
+        }
+    }
+    assert_eq!(redact_sensitive_values(&output), (output.clone(), 0));
+}
+
+#[test]
+fn private_key_blocks_are_replaced_whole() {
+    let key = pem("RSA PRIVATE KEY");
+    for (input, expected) in [
+        (format!("before\n{key}\nafter"), "before\n<redacted>\nafter"),
+        (format!("private_key: {key}"), "private_key: <redacted>"),
+        (
+            format!("-----BEGIN PRIVATE KEY-----\\n{MARKER}\\n-----END PRIVATE KEY----- x"),
+            "<redacted> x",
+        ),
+        // Output that was cut before the end marker.
+        (
+            "-----BEGIN PRIVATE KEY-----\nsyntheticreviewline\n[INFO] syntheticreviewline\nsyn"
+                .to_owned(),
+            "<redacted>",
+        ),
+        // A message that only quotes the marker does not hide the lines after it.
+        (
+            "no -----BEGIN PRIVATE KEY----- found\n[INFO] BUILD FAILURE".to_owned(),
+            "no <redacted> found\n[INFO] BUILD FAILURE",
+        ),
+    ] {
+        assert_eq!(
+            redact_sensitive_values(&input),
+            (expected.to_owned(), 1),
+            "{input}"
+        );
+    }
+    let certificate = "-----BEGIN CERTIFICATE-----\nMIIsynthetic\n-----END CERTIFICATE-----";
+    assert_eq!(redact_sensitive_values(certificate).1, 0);
+}
+
+#[test]
+fn a_private_key_in_an_authorization_header_leaves_no_key_lines() {
+    let line = "syntheticreviewline";
+    for input in [
+        format!("Authorization: {}", pem("PRIVATE KEY")),
+        format!("Authorization: -----BEGIN PRIVATE KEY-----\n{line}\n{line}"),
+    ] {
+        let (output, _) = redact_sensitive_values(&input);
+        assert_eq!(output, "Authorization: <redacted>", "{input}");
+        assert_eq!(redact_sensitive_values(&output), (output.clone(), 0));
+    }
+    let (output, _) = redacted("Authorization: \"Bearer synthetic-review-value\"");
+    assert_eq!(output, "Authorization: \"<redacted>");
+    assert_eq!(redact_sensitive_values(&output), (output.clone(), 0));
+}
+
+#[test]
+fn every_short_password_flag_after_a_password_flag_is_redacted() {
+    for (input, expected, count) in [
+        (
+            "--password-stdin -p first -p second\nmvn -p profile",
+            "--password-stdin -p <redacted> -p <redacted>\nmvn -p profile",
+            2,
+        ),
+        (
+            "mvn -p profile --password-stdin (ci -p first) -p second",
+            "mvn -p profile --password-stdin (ci -p <redacted>) -p <redacted>",
+            2,
+        ),
+    ] {
+        let output = redact_sensitive_values(input);
+        assert_eq!(output, (expected.to_owned(), count), "{input}");
+        assert_eq!(redact_sensitive_values(&output.0), (output.0.clone(), 0));
+    }
+}
+
+#[test]
+fn flags_without_a_secret_keep_their_values() {
+    for input in [
+        "mvn -p profile verify",
+        "mvn -P release -pl core --password-file /run/key",
+        "login --password --verbose",
+        "- token expired",
+        "see npm_config_registry and the xox- prefix",
+    ] {
+        assert_eq!(redact_sensitive_values(input), (input.to_owned(), 0));
+    }
+    assert_eq!(
+        redact_sensitive_values("[--token synthetic-review-value] next").0,
+        "[--token <redacted>] next"
+    );
+    let (output, _) = redacted("--token password: synthetic-review-value");
+    assert_eq!(output, "--token <redacted> <redacted>");
+}
+
+#[test]
+fn a_cut_start_hides_the_rest_of_a_multi_line_secret() {
+    for (input, expected) in [
+        (
+            format!("{MARKER}\n-----END PRIVATE KEY-----\nrest"),
+            "<redacted>\nrest",
+        ),
+        (
+            format!("{MARKER}\n</db.password>\nrest"),
+            "<redacted></db.password>\nrest",
+        ),
+    ] {
+        let (output, count) = redact_cut_start(&input);
+        assert_eq!((output.as_str(), count), (expected, 1), "{input}");
+        assert_eq!(redact_cut_start(&output), (output.clone(), 0));
+    }
+    for input in [
+        "rest </name>".to_owned(),
+        format!("{}\nrest", pem("PRIVATE KEY")),
+    ] {
+        assert_eq!(redact_cut_start(&input), (input.clone(), 0));
+    }
+}
+
+fn replaced(text: &str, home: &str) -> (String, usize) {
+    let mut output = text.to_owned();
+    let count = replace_home_path(&mut output, home);
+    (output, count)
+}
+
+#[test]
+fn a_home_with_fewer_than_two_components_leaves_output_intact() {
+    let text = "/home/user2/a.java:1 file:///root/x and / alone";
+    for home in ["", "/", "//", "/root", "/root/"] {
+        assert_eq!(replaced(text, home), (text.to_owned(), 0), "{home:?}");
+    }
+}
+
+#[test]
+fn the_home_directory_is_replaced_only_at_path_component_boundaries() {
+    for home in ["/home/u", "/home/u/"] {
+        for unrelated in [
+            "/home/user2/a",
+            "/home/u-old",
+            "/home/u.bak",
+            "/home/u@corp",
+            "/home/u./file",
+            "/home/u../file",
+            "/home/u#2/file",
+            "/home/u!other/file",
+            "/home/u(2)/file",
+            "/home/u=old",
+            "user@/home/u",
+            "/mnt/home/u",
+            "./home/u",
+        ] {
+            assert_eq!(
+                replaced(unrelated, home),
+                (unrelated.to_owned(), 0),
+                "{home} {unrelated}"
+            );
+        }
+        for (input, expected) in [
+            ("/home/u", "<HOME>"),
+            ("in /home/u.", "in <HOME>."),
+            ("(/home/u.) [/home/u]; next", "(<HOME>.) [<HOME>]; next"),
+            ("<dir>/home/u</dir>", "<dir><HOME></dir>"),
+            ("\"/home/u\\n\"", "\"<HOME>\\n\""),
+            ("javac @/home/u/args", "javac @<HOME>/args"),
+            ("@/home/u/args '@/home/u'", "@<HOME>/args '@<HOME>'"),
+            ("/home/u/.m2 /home/u:/home/u", "<HOME>/.m2 <HOME>:<HOME>"),
+            ("-Dx=/home/u, '/home/u'", "-Dx=<HOME>, '<HOME>'"),
+            ("-s/home/u/settings.xml", "-s<HOME>/settings.xml"),
+            ("\u{1b}[1m/home/u\u{1b}[m", "\u{1b}[1m<HOME>\u{1b}[m"),
+            ("jar:file:///home/u/a.jar!/", "jar:file://<HOME>/a.jar!/"),
+        ] {
+            assert_eq!(replaced(input, home).0, expected, "{home} {input}");
+        }
+    }
+}

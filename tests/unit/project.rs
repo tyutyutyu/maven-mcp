@@ -872,7 +872,7 @@ async fn enforces_timeout_and_output_limits() {
     assert!(timed_out.timed_out);
 
     let (_root, mut output_config) = wrapper_project(
-        "#!/bin/sh\nprintf 'abcdefghijklmnopqrstuvwxyz'\nprintf 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' >&2\nexit 1\n",
+        "#!/bin/sh\nprintf 'abcdefghijklmnopqr\\nstuvwxyz'\nprintf 'ABCDEFGHIJKLMNOPQR\\nSTUVWXYZ' >&2\nexit 1\n",
     );
     output_config.max_output_bytes = 8;
     let output_runner = MavenRunner::discover(&output_config).unwrap();
@@ -896,7 +896,7 @@ async fn enforces_timeout_and_output_limits() {
 #[tokio::test]
 async fn the_default_tail_of_a_successful_run_beyond_the_capture_limit_is_the_end_of_the_stream() {
     let (_root, mut config) = wrapper_project(
-        "#!/bin/sh\nprintf 'abcdefghijklmnopqrstuvwxyz'\nprintf 'ABCDEFGHIJKLMNOPQRSTUVWXYZ-final-line' >&2\nexit 0\n",
+        "#!/bin/sh\nprintf 'abcdefghijklmnopqr\\nstuvwxyz'\nprintf 'ABCDEFGHIJKLMNOPQRSTUVWXYZ-fi\\nnal-line' >&2\nexit 0\n",
     );
     config.max_output_bytes = 8;
     let runner = MavenRunner::discover(&config).unwrap();
@@ -2913,14 +2913,15 @@ fn run_with_output(status: MavenRunStatus, stdout: &str, stderr: &str) -> MavenR
 }
 
 #[test]
-fn the_default_output_keeps_a_character_aligned_tail_of_a_successful_run() {
-    let long = format!("start{}end", "ő".repeat(MAVEN_OUTPUT_TAIL_BYTES));
+fn the_default_output_keeps_the_whole_lines_at_the_end_of_a_successful_run() {
+    let long = format!("start\n{}end", "őőő\n".repeat(MAVEN_OUTPUT_TAIL_BYTES));
     let mut run = run_with_output(MavenRunStatus::Success, &long, "short");
 
     run.apply_output(MavenOutputMode::default());
 
     assert!(run.stdout.len() <= MAVEN_OUTPUT_TAIL_BYTES);
-    assert!(run.stdout.len() >= MAVEN_OUTPUT_TAIL_BYTES - 1);
+    assert!(run.stdout.len() > MAVEN_OUTPUT_TAIL_BYTES - "őőő\n".len());
+    assert!(run.stdout.starts_with("őőő\n"), "starts a line");
     assert!(run.stdout.ends_with("end"));
     assert!(long.ends_with(&run.stdout));
     assert!(run.stdout_truncated, "a shortened stream is reported");
@@ -3473,4 +3474,58 @@ fn stack_frames_resolve_only_source_files_inside_the_project() {
             line: 4,
         }
     );
+}
+
+#[tokio::test]
+async fn a_truncated_tail_never_starts_inside_a_key_value_pair() {
+    // The last 24 bytes of each stream start within the value, after its key.
+    const SCRIPT: &str = "printf 'first line\\npassword=synthetic-secret-value-0123\\nlast line\\n'\nprintf 'first line\\ntoken: synthetic-secret-value-0123\\nlast line\\n' >&2";
+    for exit in [0, 1] {
+        let (_root, mut config) = wrapper_project(&format!("#!/bin/sh\n{SCRIPT}\nexit {exit}\n"));
+        config.max_output_bytes = 24;
+        let mut run = MavenRunner::discover(&config)
+            .unwrap()
+            .run_arguments(&[])
+            .await
+            .unwrap();
+        run.apply_output(MavenOutputMode::Tail);
+
+        assert_eq!(run.stdout, "last line\n", "exit {exit}");
+        assert_eq!(run.stderr, "last line\n", "exit {exit}");
+        assert!(run.stdout_truncated && run.stderr_truncated);
+    }
+}
+
+#[tokio::test]
+async fn a_truncated_tail_hides_the_rest_of_a_private_key_whose_start_was_cut() {
+    let (_root, mut config) = wrapper_project(
+        "#!/bin/sh\nprintf -- '-----BEGIN PRIVATE KEY-----\\nsyntheticsecretline\\nsyntheticsecretline\\n-----END PRIVATE KEY-----\\nlast line\\n'\nexit 1\n",
+    );
+    config.max_output_bytes = 64;
+    let run = MavenRunner::discover(&config)
+        .unwrap()
+        .run_arguments(&[])
+        .await
+        .unwrap();
+
+    assert_eq!(run.stdout, "<redacted>\nlast line\n");
+    assert_eq!(run.redaction_count, 1);
+}
+
+#[test]
+fn the_selector_cuts_at_a_line_boundary_and_redacts_the_tail_again() {
+    let kept = "--password synthetic-secret-value\n";
+    let filler = "x".repeat(MAVEN_OUTPUT_TAIL_BYTES - kept.len() - 1);
+    let mut run = run_with_output(
+        MavenRunStatus::Success,
+        &format!("cut\n{filler}\n{kept}"),
+        &"y".repeat(MAVEN_OUTPUT_TAIL_BYTES + 1),
+    );
+
+    run.apply_output(MavenOutputMode::Tail);
+
+    assert_eq!(run.stdout, format!("{filler}\n--password <redacted>\n"));
+    assert_eq!(run.redaction_count, 1);
+    assert_eq!(run.stderr, "", "a part of one line is not returned");
+    assert!(run.stdout_truncated && run.stderr_truncated);
 }

@@ -7188,7 +7188,7 @@ async fn the_documented_paging_example_matches_the_real_marker_and_pages() -> Re
 const LARGE_OUTPUT_MAVEN: &str = r#"
 for arg in "$@"; do case "$arg" in -Dtest=*) test_class=${arg#-Dtest=} ;; esac; done
 mkdir -p target/surefire-reports
-head -c 204800 /dev/zero | tr '\0' 'x'
+yes xxxx | head -c 204800
 echo
 failures=0
 failure=''
@@ -7427,11 +7427,8 @@ async fn every_maven_backed_tool_accepts_the_output_selector() -> Result<()> {
 async fn run_maven_applies_the_selector_to_its_own_result() -> Result<()> {
     let server = TestServer::start_with_project().await?;
     let project = server.project_path().unwrap().to_owned();
-    support::MavenReportGate::new(
-        &project,
-        "head -c 10000 /dev/zero | tr '\\0' 'y'\nexit \"${FAIL:-0}\"",
-    )?
-    .release()?;
+    support::MavenReportGate::new(&project, "yes yyy | head -c 10000\nexit \"${FAIL:-0}\"")?
+        .release()?;
     let client = server
         .connect_with_response_limit(UNPAGED_RESPONSE_BYTES, LARGE_MAVEN_OUTPUT)
         .await?;

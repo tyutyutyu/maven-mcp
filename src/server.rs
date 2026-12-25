@@ -400,7 +400,7 @@ pub struct MavenArgumentsRequest {
     )]
     arguments: Vec<String>,
     #[schemars(
-        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+        description = "Raw Maven output to return: none, tail (default: the whole lines within the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
     )]
     #[serde(default)]
     output: MavenOutputMode,
@@ -420,7 +420,7 @@ pub struct MavenLifecycleRequest {
     #[serde(default)]
     also_make: bool,
     #[schemars(
-        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+        description = "Raw Maven output to return: none, tail (default: the whole lines within the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
     )]
     #[serde(default)]
     output: MavenOutputMode,
@@ -451,7 +451,7 @@ pub struct FocusedTestRequest {
     #[serde(default)]
     also_make: bool,
     #[schemars(
-        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+        description = "Raw Maven output to return: none, tail (default: the whole lines within the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
     )]
     #[serde(default)]
     output: MavenOutputMode,
@@ -466,7 +466,7 @@ pub struct ProjectModuleRequest {
     #[schemars(description = "Optional exact selector from inspect_maven_project.modules")]
     module: Option<String>,
     #[schemars(
-        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+        description = "Raw Maven output to return: none, tail (default: the whole lines within the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
     )]
     #[serde(default)]
     output: MavenOutputMode,
@@ -487,7 +487,7 @@ pub struct DependencyTreeRequest {
     )]
     coordinate_filter: Option<String>,
     #[schemars(
-        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+        description = "Raw Maven output to return: none, tail (default: the whole lines within the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
     )]
     #[serde(default)]
     output: MavenOutputMode,
@@ -508,7 +508,7 @@ pub struct DependencyResolutionRequest {
     )]
     coordinate_filter: Option<String>,
     #[schemars(
-        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+        description = "Raw Maven output to return: none, tail (default: the whole lines within the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
     )]
     #[serde(default)]
     output: MavenOutputMode,
@@ -525,7 +525,7 @@ pub struct MavenClasspathRequest {
     #[schemars(description = "Build or test classpath")]
     kind: ClasspathKind,
     #[schemars(
-        description = "Raw Maven output to return: none, tail (default: the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
+        description = "Raw Maven output to return: none, tail (default: the whole lines within the last 4096 bytes of each stream of a successful run; failures, timeouts and runner errors keep their full bounded output) or full"
     )]
     #[serde(default)]
     output: MavenOutputMode,
