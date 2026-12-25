@@ -737,15 +737,33 @@ Location and lifecycle:
 
 - Directory: `MAVEN_MCP_CACHE_DIR` when set (must be absolute), otherwise
   `$XDG_CACHE_HOME/maven-mcp/index` or `~/.cache/maven-mcp/index`. The directory
-  is made `0700` and the SQLite database `index-v7.sqlite3` is `0600`; it contains
+  is made `0700` and the SQLite database `index-v8.sqlite3` is `0600`; it contains
   local paths, class and entry names and the names (never the values) of the
   variables the model POMs reference, never source content. The file name carries
   the cache format, so an older or newer binary with another format never reads it.
+- File system: the database uses SQLite's write-ahead log, so
+  `index-v8.sqlite3-wal` and `-shm` files can appear beside it. Keep the directory
+  on a local file system; network file systems whose locking or shared memory is
+  unreliable are not supported.
 - Disable with `MAVEN_MCP_INDEX_CACHE=false`; every process then starts cold, as
   before. With no known location (neither variable nor `HOME`) the cache is off.
 - Size: `MAX_INDEX_CACHE_BYTES` (default 1 GiB) bounds the stored entry bytes;
   after each write the least recently used entries are evicted. A budget smaller
-  than an entry keeps nothing and only costs the cache's benefit.
+  than an entry keeps nothing and only costs the cache's benefit. The use of an
+  entry is recorded at most once per hour, so a warm start of an unchanged project
+  writes little or nothing. The data of evicted or forgotten entries is freed in
+  small steps after the write, and by a later write when the database is busy. The
+  database file gives freed space back gradually, at most 1024 pages (4 MiB) per
+  write, so it can stay larger than the stored entries for a while.
+- Sharing: processes do not block each other's reads. When another process keeps
+  the database busy for more than 5 seconds, or holds its lock file for more than
+  10 seconds, the request leaves the cache alone: it logs one warning ending in
+  `skipping persistence` (`error_kind` `sqlite_busy` or `cache_lock_timeout`),
+  builds what it could not read from the archives or through Maven, and stores
+  nothing. When a `refresh_maven_project` or a Maven run cannot delete the
+  project's stored classpaths, that server process does not reuse them: its next
+  build asks Maven, and it deletes them before it writes to the cache again. Other
+  processes can reuse them until then.
 - Deletion: the cache is derived data. Delete the directory at any time, also
   while servers run; the next build recreates it.
 - Integrity: each build's entries are written in one SQLite transaction, so a
@@ -755,7 +773,7 @@ Location and lifecycle:
   deleted and rebuilt automatically, and a damaged or mismatching entry is a miss
   that is rebuilt; none of these is ever served as a result. Rebuilding a damaged
   database is serialized between processes by an exclusive lock on the private
-  `index-v7.sqlite3.lock` file, which counts the rebuilds: a process deletes the
+  `index-v8.sqlite3.lock` file, which counts the rebuilds: a process deletes the
   database only when no other process rebuilt it since its own diagnosis, and
   creates the new schema before releasing the lock, so concurrent recoveries never
   delete each other's new database or its journal. A failed cache write only loses

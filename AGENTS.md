@@ -44,7 +44,8 @@ agent-specific development rules.
 - `src/index/persisted.rs`: the persistable, stamp-validated form of one indexed JAR or
   class directory.
 - `src/index_cache.rs`: the versioned, user-private on-disk index cache (SQLite): records,
-  per-project classpath manifests, atomic writes, rebuild on damage, and the byte budget.
+  per-project classpath manifests, entry metadata apart from payloads, atomic writes,
+  rebuild on damage, the byte budget, and skipping a busy or locked cache.
 - `src/project_cache.rs`: per-project runner and index cache: file fingerprints,
   generations, single-flight index builds, and the shared memory budget.
 - `src/server.rs`: MCP request/output types, tool definitions, and handlers.

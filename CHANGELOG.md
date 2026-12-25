@@ -35,8 +35,16 @@ becomes the GitHub Release notes.
   instead of leaving the affected classes out of its results, and
   `diagnose_artifact` fails when a JAR manifest exceeds a decompression limit
   instead of omitting `skipped_oversized_classes`.
-- The persistent index cache uses a new format (`index-v7.sqlite3`), so the first
+- The persistent index cache uses a new format (`index-v8.sqlite3`), so the first
   project index after the upgrade is built from the archives.
+- The persistent index cache keeps entry metadata apart from the stored data and
+  uses SQLite's write-ahead log: the cost of recording use and evicting no longer
+  grows with the size of the stored data, a process writing to the cache does not
+  block another one reading it, and the use of an entry is recorded at most once
+  per hour. A cache that stays busy or locked is skipped for that request with a
+  warning instead of being waited for without limit; a refresh or a Maven run that
+  finds it busy still makes that process resolve the classpath through Maven again.
+  The database file shrinks gradually after eviction.
 - `describe_class` takes the `visibility` and `modifiers` of a nested class from
   its `InnerClasses` attribute, so a `protected` or `private` nested class is no
   longer reported as `public` or `package_private`, and a static one is marked

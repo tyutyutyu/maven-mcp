@@ -288,6 +288,12 @@ struct ProjectState {
     in_flight: Option<InFlight>,
     /// Set by an explicit refresh: the next published build must not reuse on-disk records.
     full_rebuild: bool,
+    /// Set while on-disk classpaths that a Maven run or a refresh invalidated could not be
+    /// deleted: no build reuses them, and they are deleted before the next write.
+    stale_classpaths: bool,
+    /// Set when a refresh found the on-disk cache in use: the build it starts leaves the
+    /// cache alone instead of waiting for it again.
+    leave_cache_alone: bool,
     last_used_tick: u64,
     last_used_unix_ms: u128,
 }
@@ -441,6 +447,41 @@ impl ProjectCache {
         self.states
             .get(root)
             .is_some_and(|state| state.full_rebuild)
+    }
+
+    /// Whether a build may take the project's classpath from the on-disk cache.
+    pub fn may_reuse_persisted_classpath(&self, root: &Path) -> bool {
+        self.states
+            .get(root)
+            .is_none_or(|state| !(state.full_rebuild || state.stale_classpaths))
+    }
+
+    /// Records whether the project's invalidated on-disk classpaths are still stored.
+    pub fn set_stale_classpaths(&mut self, root: &Path, stale: bool) {
+        let generation = self.fresh_generation();
+        self.states
+            .entry(root.to_owned())
+            .or_insert_with(|| ProjectState::new(generation))
+            .stale_classpaths = stale;
+    }
+
+    pub fn has_stale_classpaths(&self, root: &Path) -> bool {
+        self.states
+            .get(root)
+            .is_some_and(|state| state.stale_classpaths)
+    }
+
+    /// Makes the project's next build neither read nor write the on-disk cache.
+    pub fn leave_cache_alone_once(&mut self, root: &Path) {
+        if let Some(state) = self.states.get_mut(root) {
+            state.leave_cache_alone = true;
+        }
+    }
+
+    pub fn take_leave_cache_alone(&mut self, root: &Path) -> bool {
+        self.states
+            .get_mut(root)
+            .is_some_and(|state| std::mem::take(&mut state.leave_cache_alone))
     }
 
     /// Clears [`Self::require_full_rebuild`] after a build of `generation` was published.
@@ -820,6 +861,7 @@ impl ProjectCache {
         self.states.retain(|_, state| {
             state.runner.is_some()
                 || state.index.is_some()
+                || state.stale_classpaths
                 || state.in_flight.as_ref().is_some_and(InFlight::is_live)
         });
     }
@@ -860,6 +902,8 @@ impl ProjectState {
             index: None,
             in_flight: None,
             full_rebuild: false,
+            stale_classpaths: false,
+            leave_cache_alone: false,
             last_used_tick: 0,
             last_used_unix_ms: unix_ms(),
         }
