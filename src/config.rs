@@ -19,6 +19,10 @@ pub const DEFAULT_MAX_PROJECT_INDEXES: usize = 4;
 pub const DEFAULT_MAX_PROJECT_INDEX_BYTES: usize = 1_073_741_824;
 pub const DEFAULT_MAX_HEAVY_JOBS: usize = 2;
 pub const DEFAULT_MAX_QUEUED_HEAVY_JOBS: usize = 16;
+/// Upper bound of the default `MAX_INDEX_WORKERS`, which follows the available parallelism.
+pub const DEFAULT_MAX_INDEX_WORKERS_CAP: usize = 4;
+/// Upper bound of `MAX_INDEX_WORKERS`.
+pub const MAX_CONFIGURABLE_INDEX_WORKERS: usize = 64;
 pub const DEFAULT_MAX_XML_BYTES: usize = 16_777_216;
 pub const DEFAULT_MAX_JAR_ENTRIES: usize = 200_000;
 pub const DEFAULT_MAX_INDEX_ENTRIES: usize = 20_000_000;
@@ -40,6 +44,22 @@ static MAX_INDEX_ENTRIES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_INDEX_ENTRI
 static MAX_INDEX_NAME_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_INDEX_NAME_BYTES);
 static MAX_JAR_INFLATED_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_JAR_INFLATED_BYTES);
 static MAX_INDEX_INFLATED_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_INDEX_INFLATED_BYTES);
+/// Zero until configured, which stands for [`default_index_workers`].
+static MAX_INDEX_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn default_index_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(DEFAULT_MAX_INDEX_WORKERS_CAP)
+}
+
+/// Threads that one project-index build may read archives with.
+pub fn max_index_workers() -> usize {
+    match MAX_INDEX_WORKERS.load(Ordering::Relaxed) {
+        0 => default_index_workers(),
+        workers => workers,
+    }
+}
 
 pub fn max_xml_bytes() -> usize {
     MAX_XML_BYTES.load(Ordering::Relaxed)
@@ -392,6 +412,8 @@ pub struct Config {
     pub max_heavy_jobs: usize,
     /// Heavy jobs that may wait for a running slot; further jobs are rejected.
     pub max_queued_heavy_jobs: usize,
+    /// Threads that one project-index build, itself one heavy job, may use.
+    pub max_index_workers: usize,
     /// Largest complete serialized `tools/call` result; larger results become pageable.
     pub max_mcp_response_bytes: usize,
     /// Aggregate retained bytes of every stored oversized result, and the serialization
@@ -440,6 +462,12 @@ impl Config {
                 MAX_CONFIGURABLE_INFLATED_BYTES,
             )?,
         );
+        let max_index_workers = resource_env(
+            "MAX_INDEX_WORKERS",
+            default_index_workers(),
+            MAX_CONFIGURABLE_INDEX_WORKERS,
+        )?;
+        MAX_INDEX_WORKERS.store(max_index_workers, Ordering::Relaxed);
         Ok(Self {
             max_results: positive_env("MAX_RESULTS", DEFAULT_MAX_RESULTS)?,
             max_source_bytes: positive_env("MAX_SOURCE_BYTES", DEFAULT_MAX_SOURCE_BYTES)?,
@@ -453,6 +481,7 @@ impl Config {
                 "MAX_QUEUED_HEAVY_JOBS",
                 DEFAULT_MAX_QUEUED_HEAVY_JOBS,
             )?,
+            max_index_workers,
             max_mcp_response_bytes: positive_env(
                 "MAX_MCP_RESPONSE_BYTES",
                 DEFAULT_MAX_MCP_RESPONSE_BYTES,
@@ -470,13 +499,14 @@ impl Config {
 /// Variables that configure only this server's own limits, logging, cache, stats and child
 /// environment. No Maven or jenv child receives them, so they cannot change a Maven result and
 /// never take part in the persisted classpath identity.
-pub const SERVER_ONLY_ENVIRONMENT: [&str; 24] = [
+pub const SERVER_ONLY_ENVIRONMENT: [&str; 25] = [
     "MAX_RESULTS",
     "MAX_SOURCE_BYTES",
     "MAX_PROJECT_INDEXES",
     "MAX_PROJECT_INDEX_BYTES",
     "MAX_HEAVY_JOBS",
     "MAX_QUEUED_HEAVY_JOBS",
+    "MAX_INDEX_WORKERS",
     "MAX_XML_BYTES",
     "MAX_JAR_ENTRIES",
     "MAX_INDEX_ENTRIES",

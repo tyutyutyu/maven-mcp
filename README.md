@@ -886,7 +886,9 @@ occupies the async runtime that answers `initialize`, `tools/list` and the light
 project inspection tools. At most `MAX_HEAVY_JOBS` jobs run and
 `MAX_QUEUED_HEAVY_JOBS` more wait for a slot; a job that finds both full fails at
 once with an "overloaded" MCP error naming both variables instead of growing a
-queue, and the request can be retried. Short work does not use these slots: the
+queue, and the request can be retried. A project-index build is one heavy job
+that reads its JARs on up to `MAX_INDEX_WORKERS` threads; cancelling it stops
+every one of them. Short work does not use these slots: the
 validation of a cached index against its classpath artifacts and the in-memory
 class name lookup of `search_classes` run on a separate pool of four threads, so
 `search_classes` on a cached index answers while long scans and builds occupy
@@ -2360,7 +2362,7 @@ Surefire and Failsafe reports follow the report-error contract in
 | `MAX_INDEX_ENTRIES` | `20000000` | Range 1–20000000. Counts every central-directory entry, including directories. Reserved before loading records; exceeding it fails the requesting tool call with an MCP error during project-index construction. |
 | `MAX_INDEX_NAME_BYTES` | `2147483648` | Range 1–2147483648. Counts names of files and directories before ZIP metadata allocation; exceeding it fails project-index construction with an MCP error. |
 | `MAX_JAR_INFLATED_BYTES` | `2147483648` | Range 1–1099511627776. Maximum bytes actually decompressed from one archive (or read from one class directory) while it is indexed, or by one tool call that reads its entries. Only entries that are read count. Exceeding it fails project-index construction or the tool call with an MCP error that names the archive file and this variable. |
-| `MAX_INDEX_INFLATED_BYTES` | `8589934592` | Range 1–1099511627776. Maximum bytes actually decompressed from all archives together during one project-index build or one `compare_artifact_api` call. Exceeding it fails the call with an MCP error that names the archive file being read and this variable. |
+| `MAX_INDEX_INFLATED_BYTES` | `8589934592` | Range 1–1099511627776. Maximum bytes actually decompressed from all archives together during one project-index build or one `compare_artifact_api` call. Exceeding it fails the call with an MCP error that names the archive file being read and this variable; with several index workers, the named file can differ between runs. |
 | Declared entry size | the archive's own (fixed) | An entry that decompresses past the size its archive declares fails project-index construction or the tool call with an MCP error that names the archive file. |
 | Entry name bytes | `4096` (fixed) | Maximum bytes in each archive entry name, including directories; checked before ZIP metadata allocation. |
 | Central directory bytes | `67108864` (fixed) | Maximum central-directory size per JAR, including extra fields and comments; checked before ZIP metadata allocation. |
@@ -2370,6 +2372,7 @@ Surefire and Failsafe reports follow the report-error contract in
 | `MAX_PROJECT_INDEX_BYTES` | `1073741824` | Budget for the estimated retained memory of cached runners, indexes and running index builds together. Exceeding it evicts least recently used idle entries; a build that cannot fit fails with an error naming this variable. |
 | `MAX_HEAVY_JOBS` | `2` | Maximum number of heavy index, archive and file jobs that run at the same time. Cache validation and `search_classes` lookups on a cached index do not count. |
 | `MAX_QUEUED_HEAVY_JOBS` | `16` | Maximum number of further heavy jobs waiting for a running slot. When running and queued slots are all taken, new jobs fail immediately with an "overloaded" MCP error. |
+| `MAX_INDEX_WORKERS` | available CPU cores, at most `4` | Range 1–64. Threads that one project-index build reads JARs with, one JAR per thread. A build is one heavy job, so at most `MAX_HEAVY_JOBS` × `MAX_INDEX_WORKERS` threads index at once; `1` indexes one JAR at a time. The resulting index does not depend on the value. Each further thread raises the peak memory of a build by what one JAR needs while it is read (its central directory, its ZIP metadata and one class file of up to `MAX_SOURCE_BYTES`). An upper bound of that, taken from the next largest files on the classpath, is reserved from what is free of `MAX_PROJECT_INDEX_BYTES` while the build runs; a build uses only as many further threads as fit, down to one in all, and evicts nothing for them. |
 | `MAX_MCP_RESPONSE_BYTES` | `12288` | Positive byte limit of one complete serialized `tools/call` result. A larger result is returned as a `deferred_result` marker and read with `read_tool_result_page`; see [Oversized results and paging](#oversized-results-and-paging). Startup fails when the value cannot hold a marker or a one-character page. |
 | `MAX_MCP_RESULT_CACHE_BYTES` | `67108864` | Positive byte budget of the in-memory store of oversized results (at most 16, each expiring 300 seconds after it was stored or last read, at most 1800 seconds after it was stored), and the largest serialized result. A result above it fails with an MCP error naming this variable. |
 | `MAVEN_TRUSTED_PROJECT_DIRECTORIES` | none | Required for Maven-backed project operations. Platform path-list of existing absolute directory trees; a canonical `project_path` must be equal to or nested below one entry. |

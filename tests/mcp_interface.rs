@@ -3193,6 +3193,24 @@ async fn resource_limits_are_visible_to_stdio_clients() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn the_index_worker_count_does_not_change_the_index() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let arguments = json!({"project_path": server.project_path().unwrap().display().to_string()});
+
+    let (client, _) = server.connect_with_pid().await?;
+    let parallel = call(&client, "index_stats", arguments.clone()).await?;
+    client.cancel().await?;
+    let (client, _) = server
+        .connect_with_limits(&[("MAX_INDEX_WORKERS", "1")])
+        .await?;
+    let serial = call(&client, "index_stats", arguments).await?;
+    client.cancel().await?;
+
+    assert_eq!(parallel, serial);
+    Ok(())
+}
+
 const OVERLOADS_JAVA: &str = r#"package org.example;
 
 public class Overloads {

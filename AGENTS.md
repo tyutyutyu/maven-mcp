@@ -38,9 +38,14 @@ agent-specific development rules.
   classpath entries (configured root, innermost `repository` directory shared by all entries,
   else the common ancestor of the group directories) and rejects a classpath that mixes
   repositories.
+- `src/index/archive_scan.rs`: the archive preflight, which loads a JAR's central
+  directory once, bounds it, and serves the loaded bytes to the ZIP reader.
+- `src/index/index_workers.rs`: the bounded threads of one index build, with results
+  in item order.
 - `src/index/bounded_read.rs`: the archive resource-limit error and the counting reader
-  through which every archive entry is read, so no read inflates more than the budgets
-  allow, whatever sizes the archive declares.
+  through which every archive entry is read, so a read beyond the budgets fails, whatever
+  sizes the archive declares. Index workers share the build total, which they can overshoot
+  by at most one read in progress each before the build fails.
 - `src/index/persisted.rs`: the persistable, stamp-validated form of one indexed JAR or
   class directory.
 - `src/index_cache.rs`: the versioned, user-private on-disk index cache (SQLite): records,
@@ -134,6 +139,10 @@ agent-specific development rules.
   explicit error. Reactor outputs (JARs and class directories below a module
   `target`) are indexed under the module coordinate, and evicted runners or
   indexes still held by requests stay counted in the memory budget.
+- An index build hands its cancellation token to its index workers explicitly
+  (`blocking::current_token()`): code on a worker thread must not rely on
+  `blocking::checkpoint()`, which observes nothing there. What the workers build is
+  merged in path order, so the index never depends on `MAX_INDEX_WORKERS`.
 - A search that scans a whole index calls `blocking::checkpoint()` in its loops
   and builds result DTOs (`JarSummary` included) only for the results it returns.
 - Maven coordinates use the format
@@ -190,6 +199,10 @@ Java-selection flag are:
 - `MAX_QUEUED_HEAVY_JOBS`, default: `16`; must be a positive integer. Further heavy
   jobs that wait for a running slot; beyond it new jobs fail with an "overloaded"
   MCP error.
+- `MAX_INDEX_WORKERS`, default: the available parallelism, at most `4`; range
+  1-64. Threads of one project-index build, which is one heavy job. Each thread
+  beyond the first needs its buffers to fit into the free part of
+  `MAX_PROJECT_INDEX_BYTES`.
 - `MAX_XML_BYTES`, default: `16777216`; range 1-67108864. Largest POM, effective
   POM, JaCoCo or Surefire XML file; larger files fail the request, except test
   reports, which are listed in `report_errors`.

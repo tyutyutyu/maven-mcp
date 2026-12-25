@@ -143,6 +143,7 @@ fn log_configuration_summary(config: &Config) {
         max_project_index_bytes = config.max_project_index_bytes,
         max_heavy_jobs = config.max_heavy_jobs,
         max_queued_heavy_jobs = config.max_queued_heavy_jobs,
+        max_index_workers = config.max_index_workers,
         max_mcp_response_bytes = config.max_mcp_response_bytes,
         max_mcp_result_cache_bytes = config.max_mcp_result_cache_bytes,
         trusted_directories = config.execution.trusted_project_directories.len(),

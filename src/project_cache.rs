@@ -120,7 +120,12 @@ impl ProjectFingerprint {
 
     /// Sum of the sizes of the stamped files that exist.
     pub fn file_bytes(&self) -> u64 {
-        self.stamps.values().flatten().map(|stamp| stamp.len).sum()
+        self.file_lengths().sum()
+    }
+
+    /// The size of each stamped file that exists.
+    pub fn file_lengths(&self) -> impl Iterator<Item = u64> {
+        self.stamps.values().flatten().map(|stamp| stamp.len)
     }
 
     fn estimated_bytes(&self) -> u64 {
@@ -590,9 +595,30 @@ impl ProjectCache {
                 });
             }
         }
+        Ok(self.hold(bytes))
+    }
+
+    /// Reserves as many of the leading `parts` as fit into what is free of the budget, without
+    /// evicting anything, and returns how many that are. A build uses it for what only speeds
+    /// it up, and does without the parts that do not fit.
+    pub fn reserve_spare(&mut self, parts: &[u64]) -> (usize, Arc<Reservation>) {
+        self.prune();
+        let free = self.limits.max_bytes.saturating_sub(self.retained_bytes());
+        let (mut count, mut bytes) = (0, 0u64);
+        for &part in parts {
+            if part > free - bytes {
+                break;
+            }
+            bytes += part;
+            count += 1;
+        }
+        (count, self.hold(bytes))
+    }
+
+    fn hold(&mut self, bytes: u64) -> Arc<Reservation> {
         let reservation = Arc::new(Reservation { bytes });
         self.reservations.push(Arc::downgrade(&reservation));
-        Ok(reservation)
+        reservation
     }
 
     /// Publishes a finished build unless its generation was invalidated meanwhile. The

@@ -1249,7 +1249,9 @@ impl MavenMcpServer {
         let stamped_repository = repository_root.clone();
         let stamped_root = root.to_owned();
         let stamped_modules = modules.clone();
-        let (artifacts, ownership) = match self
+        let (workers, max_source_bytes) =
+            (self.config.max_index_workers, self.config.max_source_bytes);
+        let (artifacts, worker_bytes, ownership) = match self
             .blocking(move || {
                 let reactor = ReactorLayout {
                     root: &stamped_root,
@@ -1265,14 +1267,19 @@ impl MavenMcpServer {
                                 path,
                             ))
                     }));
-                (artifacts, ownership)
+                let worker_bytes = crate::index::extra_worker_bytes(
+                    artifacts.file_lengths(),
+                    workers,
+                    max_source_bytes,
+                );
+                (artifacts, worker_bytes, ownership)
             })
             .await
         {
             Ok(captured) => captured,
             Err(error) => return BuildOutcome::Failed(error),
         };
-        let reservation = {
+        let (reservation, (extra_workers, worker_reservation)) = {
             let Ok(mut projects) = self.lock_projects() else {
                 return BuildOutcome::Failed(ErrorData::internal_error(
                     "project cache is poisoned",
@@ -1281,8 +1288,10 @@ impl MavenMcpServer {
             };
             // Until the index exists, charge one byte per classpath JAR byte: local measurements
             // found finished indexes at 0.7-0.9 bytes per JAR byte.
+            // The buffers of further index workers come from what is then still free, so a
+            // nearly full budget slows a build down instead of rejecting it.
             match projects.reserve(root, generation, artifacts.file_bytes()) {
-                Ok(reservation) => reservation,
+                Ok(reservation) => (reservation, projects.reserve_spare(&worker_bytes)),
                 Err(ReserveError::Stale) => return BuildOutcome::Stale,
                 Err(ReserveError::OverBudget { needed, limit }) => {
                     return BuildOutcome::Failed(ErrorData::invalid_params(
@@ -1296,8 +1305,7 @@ impl MavenMcpServer {
         };
         let project_root = root.to_owned();
         let fingerprint = Arc::clone(&snapshot.fingerprint);
-        let (max_results, max_source_bytes) =
-            (self.config.max_results, self.config.max_source_bytes);
+        let max_results = self.config.max_results;
         let reuse_records = !self
             .lock_projects()
             .is_ok_and(|projects| projects.requires_full_rebuild(root));
@@ -1330,7 +1338,10 @@ impl MavenMcpServer {
                     max_results,
                     max_source_bytes,
                     persisted,
+                    1 + extra_workers,
                 );
+                // The workers have ended, and their buffers with them.
+                drop(worker_reservation);
                 // Files that changed while Maven and the indexer ran describe a different project.
                 let changed = !fingerprint.is_current() || !artifacts.is_current();
                 let contended = reader.is_some_and(|reader| reader.skips_persistence());

@@ -1,9 +1,14 @@
 //! Resource limit violations of archive processing, and the counting reader that bounds what
-//! an archive entry read may inflate, whatever sizes the archive declares.
+//! an archive entry read may inflate, whatever sizes the archive declares. A total that threads
+//! share can be overshot by the reads they have in progress; exceeding it still fails.
 
 use std::{
     io::{self, Read},
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::Result;
@@ -39,18 +44,32 @@ impl std::fmt::Display for ArchiveLimit {
 
 impl std::error::Error for ArchiveLimit {}
 
+/// Takes `amount` from a limit that threads share; `false`, taking nothing, when less is left.
+/// (`AtomicU64::try_update` is newer than the MSRV.)
+pub(super) fn take(remaining: &AtomicU64, amount: u64) -> bool {
+    let mut left = remaining.load(Ordering::Relaxed);
+    while let Some(rest) = left.checked_sub(amount) {
+        match remaining.compare_exchange_weak(left, rest, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(current) => left = current,
+        }
+    }
+    false
+}
+
 /// The bytes that the entry reads of one archive may still inflate, within what is left of
-/// the total of its index build or API comparison.
+/// the total of its index build or API comparison. The archives of one build share that
+/// total, also across threads.
 #[derive(Debug)]
 pub(super) struct InflateBudget {
     archive: String,
     jar_limit: u64,
     jar_remaining: u64,
-    total_remaining: u64,
+    total_remaining: Arc<AtomicU64>,
 }
 
 impl InflateBudget {
-    pub(super) fn new(path: &Path, jar_limit: u64, total_remaining: u64) -> Self {
+    pub(super) fn new(path: &Path, jar_limit: u64, total_remaining: Arc<AtomicU64>) -> Self {
         Self {
             archive: super::file_label(path).into_owned(),
             jar_limit,
@@ -61,8 +80,12 @@ impl InflateBudget {
 
     /// The budget of an archive that is read on request, outside an index build.
     pub(super) fn of_archive(path: &Path) -> Self {
-        let jar_limit = crate::config::max_jar_inflated_bytes();
-        Self::new(path, jar_limit, u64::MAX)
+        Self::within_jar(path, crate::config::max_jar_inflated_bytes())
+    }
+
+    /// A budget with a per-archive limit only.
+    pub(super) fn within_jar(path: &Path, jar_limit: u64) -> Self {
+        Self::new(path, jar_limit, Arc::new(AtomicU64::new(u64::MAX)))
     }
 
     /// The bytes read from this archive so far.
@@ -84,11 +107,10 @@ impl InflateBudget {
         let Some(jar_remaining) = self.jar_remaining.checked_sub(bytes) else {
             return Err(self.exceeded("MAX_JAR_INFLATED_BYTES"));
         };
-        let Some(total_remaining) = self.total_remaining.checked_sub(bytes) else {
+        if !take(&self.total_remaining, bytes) {
             return Err(self.exceeded("MAX_INDEX_INFLATED_BYTES"));
-        };
+        }
         self.jar_remaining = jar_remaining;
-        self.total_remaining = total_remaining;
         Ok(())
     }
 }
@@ -126,11 +148,14 @@ impl<'a, R: Read> BoundedEntryReader<'a, R> {
 
 impl<R: Read> Read for BoundedEntryReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        // One byte beyond the budget is enough to prove that the entry exceeds it.
+        // One byte beyond the budget is enough to prove that the entry exceeds it. Threads that
+        // share the total can all see the same remainder before any of them charges its read,
+        // so together they can overshoot it by at most one read in progress each; every read
+        // that does not fit fails.
         let allowed = self
             .budget
             .jar_remaining
-            .min(self.budget.total_remaining)
+            .min(self.budget.total_remaining.load(Ordering::Relaxed))
             .saturating_add(1);
         let length = usize::try_from(allowed)
             .unwrap_or(usize::MAX)

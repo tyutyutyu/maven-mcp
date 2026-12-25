@@ -76,6 +76,22 @@ async fn stdout_contains_only_json_rpc_and_eof_stops_the_server() -> Result<()> 
 }
 
 #[tokio::test]
+async fn an_index_worker_count_outside_its_range_stops_startup() -> Result<()> {
+    for value in ["0", "65", "many"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_maven-mcp"))
+            .env("MAVEN_MCP_INDEX_CACHE", "false")
+            .env("MAX_INDEX_WORKERS", value)
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        assert!(!output.status.success(), "{value} was accepted");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("MAX_INDEX_WORKERS"), "{value}: {stderr}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn stats_cli_reports_empty_runtime_as_successful_json() -> Result<()> {
     let runtime = tempfile::tempdir()?;
     let output = Command::new(env!("CARGO_BIN_EXE_maven-mcp"))
