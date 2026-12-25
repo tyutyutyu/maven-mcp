@@ -21,10 +21,12 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 use zip::ZipArchive;
 
+mod bounded_read;
 mod declaration_source;
 mod persisted;
 pub(crate) mod repository_root;
 
+use bounded_read::{ArchiveLimit, BoundedEntryReader, InflateBudget};
 use declaration_source::{SliceOutcome, SourceLanguage, SourceOutline};
 pub use persisted::{PersistableRecord, PersistedRecords, SETTLED_AGE, is_settled, was_settled_at};
 
@@ -885,7 +887,9 @@ impl MavenIndex {
                     continue;
                 }
             }
-            let Some(record) = load_jar_record(path, identity.clone(), max_source_bytes) else {
+            let Some(record) =
+                load_jar_record(path, identity.clone(), max_source_bytes, &mut budget)?
+            else {
                 continue;
             };
             if let Some(validity) = validity {
@@ -1198,6 +1202,21 @@ impl MavenIndex {
         jar_selector: Option<&str>,
         version: Option<&str>,
     ) -> Result<Vec<SourceResult>> {
+        self.class_source_within(
+            class_name,
+            jar_selector,
+            version,
+            &mut SourceBudgets::configured(),
+        )
+    }
+
+    fn class_source_within(
+        &self,
+        class_name: &str,
+        jar_selector: Option<&str>,
+        version: Option<&str>,
+        budgets: &mut SourceBudgets,
+    ) -> Result<Vec<SourceResult>> {
         let normalized = normalize_class_query(class_name);
         let Some(locations) = self.class_locations.get(&normalized.to_lowercase()) else {
             return Ok(Vec::new());
@@ -1218,9 +1237,12 @@ impl MavenIndex {
             };
             let source_jar = &self.jars[source_index];
             let names = binary.source_entry_names(class_name);
-            if let Some((entry, source, truncated)) =
-                read_source(&source_jar.path, &names, self.max_source_bytes)?
-            {
+            if let Some((entry, source, truncated)) = read_source(
+                &source_jar.path,
+                &names,
+                self.max_source_bytes,
+                budgets.of(source_index, &source_jar.path),
+            )? {
                 results.push(SourceResult {
                     class_name: class_name.to_owned(),
                     source_jar: self.summary(source_jar),
@@ -1382,7 +1404,7 @@ impl MavenIndex {
                     && documented_classifier(status.classifier.as_deref()).is_none()
                 {
                     status.skipped_oversized_classes =
-                        count_oversized_classes(&entry.path(), max_source_bytes);
+                        count_oversized_classes(&entry.path(), max_source_bytes)?;
                 }
                 files.push(status);
             }
@@ -1406,10 +1428,10 @@ impl MavenIndex {
         query: &str,
         jar_selector: Option<&str>,
         limit: Option<usize>,
-    ) -> Vec<ClassMemberMatch> {
+    ) -> Result<Vec<ClassMemberMatch>> {
         let query = query.trim().to_lowercase();
         if query.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let limit = self.limit(limit);
         let mut matches = Vec::new();
@@ -1442,6 +1464,7 @@ impl MavenIndex {
                     false,
                 ) {
                     Ok(description) => description,
+                    Err(error) if error.is::<ArchiveLimit>() => return Err(error),
                     Err(error) => {
                         tracing::warn!(
                             reason = %"unreadable_class",
@@ -1471,7 +1494,7 @@ impl MavenIndex {
                 ))
         });
         matches.truncate(limit);
-        matches
+        Ok(matches)
     }
 
     /// Compares the public and protected class API of two exact binary JAR versions read
@@ -1629,8 +1652,13 @@ impl MavenIndex {
                     continue;
                 }
                 let mut bytes = Vec::with_capacity(declared_size);
-                entry.read_to_end(&mut bytes)?;
+                entry.read_bounded(self.max_source_bytes, &mut bytes)?;
                 scanned_bytes = scanned_bytes.saturating_add(bytes.len());
+                if bytes.len() > self.max_source_bytes {
+                    // A class directory file grew after its size was read.
+                    incomplete = true;
+                    continue;
+                }
                 let Ok(text) = String::from_utf8(bytes) else {
                     continue;
                 };
@@ -1741,23 +1769,24 @@ impl MavenIndex {
             jar.is_source() && self.source_matches_selector(*source_index, jar, jar_selector)
         }) {
             let mut archive = ZipArchive::new(File::open(&source_jar.path)?)?;
+            let mut inflated = InflateBudget::of_archive(&source_jar.path);
             for entry_path in source_jar
                 .entries
                 .iter()
                 .filter(|entry| entry.ends_with(".java") || entry.ends_with(".kt"))
             {
                 crate::blocking::checkpoint()?;
-                let mut entry = archive.by_name(entry_path)?;
+                let mut entry = BoundedEntryReader::new(
+                    ArchiveEntry::Zip(archive.by_name(entry_path)?),
+                    &mut inflated,
+                );
                 let declared_size = usize::try_from(entry.size()).unwrap_or(usize::MAX);
                 if scanned_bytes.saturating_add(declared_size) > total_budget {
                     incomplete = true;
                     break 'jars;
                 }
                 let mut bytes = Vec::with_capacity(declared_size.min(self.max_source_bytes));
-                entry
-                    .by_ref()
-                    .take(self.max_source_bytes.saturating_add(1) as u64)
-                    .read_to_end(&mut bytes)?;
+                entry.read_bounded(self.max_source_bytes, &mut bytes)?;
                 let truncated = bytes.len() > self.max_source_bytes;
                 incomplete |= truncated;
                 bytes.truncate(self.max_source_bytes);
@@ -1805,6 +1834,25 @@ impl MavenIndex {
         jar_selector: Option<&str>,
         version: Option<&str>,
     ) -> Result<DeclarationSourceLookup> {
+        self.declaration_source_within(
+            class_name,
+            member_name,
+            descriptor,
+            jar_selector,
+            version,
+            &mut SourceBudgets::configured(),
+        )
+    }
+
+    fn declaration_source_within(
+        &self,
+        class_name: &str,
+        member_name: Option<&str>,
+        descriptor: Option<&str>,
+        jar_selector: Option<&str>,
+        version: Option<&str>,
+        budgets: &mut SourceBudgets,
+    ) -> Result<DeclarationSourceLookup> {
         let query = normalize_class_query(class_name);
         let Some(locations) = self.class_locations.get(&query.to_lowercase()) else {
             return Ok(DeclarationSourceLookup {
@@ -1850,8 +1898,12 @@ impl MavenIndex {
             }
             let source_jar = &self.jars[source_index];
             let names = binary.source_entry_names(class_name);
-            let Some((entry, source, truncated)) =
-                read_source(&source_jar.path, &names, self.max_source_bytes)?
+            let Some((entry, source, truncated)) = read_source(
+                &source_jar.path,
+                &names,
+                self.max_source_bytes,
+                budgets.of(source_index, &source_jar.path),
+            )?
             else {
                 unresolved.extend(matching.into_iter().map(|declaration| {
                     LocatedSource {
@@ -2410,7 +2462,7 @@ fn public_class_api(
             error.context("invalid ZIP/JAR")
         }
     })?;
-    let mut archive = ClassArchive::open(path)?;
+    let mut archive = ClassArchive::open_within(path, budget)?;
     let JarIndex {
         classes,
         entries,
@@ -2447,6 +2499,7 @@ fn public_class_api(
             api.insert(description.class_name.clone(), description);
         }
     }
+    budget.charge_inflated(&archive);
     Ok(api)
 }
 
@@ -2454,26 +2507,35 @@ fn load_jar_record(
     path: &Path,
     identity: JarIdentity,
     max_entry_bytes: usize,
-) -> Option<JarRecord> {
+    budget: &mut ArchiveBudget,
+) -> Result<Option<JarRecord>> {
     let JarIdentity {
         key,
         classifier,
         relative_path,
     } = identity;
-    let JarIndex {
-        classes,
-        entries,
-        class_entries,
-        multi_release,
-    } = match read_jar_index(path) {
-        Ok(content) => content,
+    let opened = ClassArchive::open_within(path, budget).and_then(|mut archive| {
+        let content = read_jar_index_from(&mut archive)?;
+        Ok((archive, content))
+    });
+    let (
+        mut archive,
+        JarIndex {
+            classes,
+            entries,
+            class_entries,
+            multi_release,
+        },
+    ) = match opened {
+        Ok(opened) => opened,
+        Err(error) if error.is::<ArchiveLimit>() => return Err(error),
         Err(error) => {
             tracing::warn!(
                 reason = %"unreadable_archive",
                 error_kind = %crate::log_safety::error_category(&error),
                 "skipping unreadable jar"
             );
-            return None;
+            return Ok(None);
         }
     };
     let JarFacts {
@@ -2485,9 +2547,10 @@ fn load_jar_record(
     } = if documented_classifier(classifier.as_deref()).is_some() {
         JarFacts::default()
     } else {
-        collect_jar_facts(path, &entries, &class_entries, max_entry_bytes)
+        collect_jar_facts(&mut archive, &entries, &class_entries, max_entry_bytes)?
     };
-    Some(JarRecord {
+    budget.charge_inflated(&archive);
+    Ok(Some(JarRecord {
         key,
         classifier,
         relative_path,
@@ -2501,7 +2564,7 @@ fn load_jar_record(
         providers,
         skipped_classes,
         skipped_oversized_classes,
-    })
+    }))
 }
 
 /// Public errors name an archive by its file name only, never by its absolute host path; logs
@@ -2939,26 +3002,31 @@ const SIZE_LIMIT: &str = "size_limit";
 /// Why one class file contributes no facts, as a stable `error_kind` category.
 type SkippedClass = &'static str;
 
+/// The outer error is a resource limit, which fails the whole build; the inner one only skips
+/// the class file.
 fn read_class_bytes(
     archive: &mut ClassArchive,
     entry_path: &str,
     max_entry_bytes: usize,
-) -> std::result::Result<Vec<u8>, SkippedClass> {
-    let mut entry = archive
-        .indexed_entry(entry_path)
-        .map_err(|error| crate::log_safety::error_category(&error))?;
+) -> Result<std::result::Result<Vec<u8>, SkippedClass>> {
+    let mut entry = match archive.indexed_entry(entry_path) {
+        Ok(entry) => entry,
+        Err(error) => return Ok(Err(crate::log_safety::error_category(&error))),
+    };
     if entry.size() > max_entry_bytes as u64 {
-        return Err(SIZE_LIMIT);
+        return Ok(Err(SIZE_LIMIT));
     }
     let mut bytes = Vec::with_capacity(
         usize::try_from(entry.size())
             .unwrap_or(max_entry_bytes)
             .min(max_entry_bytes),
     );
-    entry
-        .read_to_end(&mut bytes)
-        .map_err(|error| crate::log_safety::io_error_category(error.kind()))?;
-    Ok(bytes)
+    match entry.read_bounded(max_entry_bytes, &mut bytes) {
+        Ok(()) if bytes.len() > max_entry_bytes => Ok(Err(SIZE_LIMIT)),
+        Ok(()) => Ok(Ok(bytes)),
+        Err(error) if error.is::<ArchiveLimit>() => Err(error),
+        Err(error) => Ok(Err(crate::log_safety::error_category(&error))),
+    }
 }
 
 /// One warning category for every class file that the index has to skip, once per JAR.
@@ -2977,27 +3045,11 @@ fn warn_skipped_classes(
 }
 
 fn collect_jar_facts(
-    path: &Path,
+    archive: &mut ClassArchive,
     entries: &[String],
     class_entries: &BTreeMap<String, String>,
     max_entry_bytes: usize,
-) -> JarFacts {
-    let mut archive = match ClassArchive::open(path) {
-        Ok(archive) => archive,
-        Err(error) => {
-            if !class_entries.is_empty() {
-                warn_skipped_classes(
-                    class_entries.len(),
-                    0,
-                    crate::log_safety::error_category(&error),
-                );
-            }
-            return JarFacts {
-                skipped_classes: class_entries.len(),
-                ..JarFacts::default()
-            };
-        }
-    };
+) -> Result<JarFacts> {
     let mut skipped_classes = 0;
     let mut skipped_oversized_classes = 0;
     // The category of the first skipped class file stands for the whole warning.
@@ -3006,10 +3058,8 @@ fn collect_jar_facts(
     let mut providers = BTreeSet::new();
     let mut strings = FactStringPool::default();
     for entry_path in class_entries.values() {
-        if crate::blocking::is_cancelled() {
-            break;
-        }
-        let bytes = match read_class_bytes(&mut archive, entry_path, max_entry_bytes) {
+        crate::blocking::checkpoint()?;
+        let bytes = match read_class_bytes(archive, entry_path, max_entry_bytes)? {
             Ok(bytes) => bytes,
             Err(error_kind) => {
                 skipped_classes += 1;
@@ -3065,32 +3115,34 @@ fn collect_jar_facts(
         }
     }
     for entry_path in entries.iter().filter(|entry| is_provider_descriptor(entry)) {
+        crate::blocking::checkpoint()?;
         let Ok(Some(mut entry)) = archive.by_name(entry_path) else {
             continue;
         };
         if entry.size() > max_entry_bytes as u64 {
             continue;
         }
-        let mut text = String::new();
-        if entry
-            .by_ref()
-            .take(max_entry_bytes as u64)
-            .read_to_string(&mut text)
-            .is_ok()
-        {
+        let mut bytes = Vec::new();
+        match entry.read_bounded(max_entry_bytes, &mut bytes) {
+            Ok(()) => {}
+            Err(error) if error.is::<ArchiveLimit>() => return Err(error),
+            Err(_) => continue,
+        }
+        bytes.truncate(max_entry_bytes);
+        if let Ok(text) = String::from_utf8(bytes) {
             collect_text_providers(entry_path, &text, &mut providers);
         }
     }
     if let Some(error_kind) = first_skip {
         warn_skipped_classes(skipped_classes, skipped_oversized_classes, error_kind);
     }
-    JarFacts {
+    Ok(JarFacts {
         class_facts,
         providers: providers.into_iter().collect(),
         fact_strings: strings.into_values(),
         skipped_classes,
         skipped_oversized_classes,
-    }
+    })
 }
 
 /// Selects the one effective classfile entry per logical class path.
@@ -3388,20 +3440,15 @@ fn parse_coordinate(root: &Path, path: &Path) -> Option<(ArtifactKey, Option<Str
     ))
 }
 
-#[derive(Debug)]
-struct ArchiveLimit(&'static str);
-impl std::fmt::Display for ArchiveLimit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "archive/index resource limit exceeded: {}", self.0)
-    }
-}
-impl std::error::Error for ArchiveLimit {}
-
 #[derive(Clone)]
 struct ArchiveBudget {
     entries: usize,
     names: usize,
     jar_entries: usize,
+    /// Bytes that entry reads may still inflate in the whole build.
+    inflated: u64,
+    /// Bytes that entry reads may inflate from one archive.
+    jar_inflated: u64,
 }
 impl ArchiveBudget {
     fn configured() -> Self {
@@ -3409,17 +3456,23 @@ impl ArchiveBudget {
             entries: crate::config::max_index_entries(),
             names: crate::config::max_index_name_bytes(),
             jar_entries: crate::config::max_jar_entries(),
+            inflated: crate::config::max_index_inflated_bytes(),
+            jar_inflated: crate::config::max_jar_inflated_bytes(),
         }
+    }
+    /// Charges what was read through `archive`, opened with [`ClassArchive::open_within`].
+    fn charge_inflated(&mut self, archive: &ClassArchive) {
+        self.inflated = self.inflated.saturating_sub(archive.inflated.inflated());
     }
     fn reserve(&mut self, name_bytes: usize) -> Result<()> {
         self.entries = self
             .entries
             .checked_sub(1)
-            .ok_or(ArchiveLimit("MAX_INDEX_ENTRIES"))?;
+            .ok_or(ArchiveLimit::Preflight("MAX_INDEX_ENTRIES"))?;
         self.names = self
             .names
             .checked_sub(name_bytes)
-            .ok_or(ArchiveLimit("MAX_INDEX_NAME_BYTES"))?;
+            .ok_or(ArchiveLimit::Preflight("MAX_INDEX_NAME_BYTES"))?;
         Ok(())
     }
 }
@@ -3470,20 +3523,20 @@ fn preflight_archive(path: &Path, budget: &mut ArchiveBudget) -> Result<()> {
         }
         let record_bytes = u64::from_le_bytes(header[4..12].try_into()?);
         if record_bytes > MAX_CENTRAL_DIRECTORY_BYTES {
-            return Err(ArchiveLimit("MAX_CENTRAL_DIRECTORY_BYTES").into());
+            return Err(ArchiveLimit::Preflight("MAX_CENTRAL_DIRECTORY_BYTES").into());
         }
         count = u64::from_le_bytes(header[32..40].try_into()?);
         size = u64::from_le_bytes(header[40..48].try_into()?);
         central_end = zip64_offset;
     }
     if count > budget.jar_entries as u64 {
-        return Err(ArchiveLimit("MAX_JAR_ENTRIES").into());
+        return Err(ArchiveLimit::Preflight("MAX_JAR_ENTRIES").into());
     }
     if count > budget.entries as u64 {
-        return Err(ArchiveLimit("MAX_INDEX_ENTRIES").into());
+        return Err(ArchiveLimit::Preflight("MAX_INDEX_ENTRIES").into());
     }
     if size > MAX_CENTRAL_DIRECTORY_BYTES {
-        return Err(ArchiveLimit("MAX_CENTRAL_DIRECTORY_BYTES").into());
+        return Err(ArchiveLimit::Preflight("MAX_CENTRAL_DIRECTORY_BYTES").into());
     }
     let start = central_end
         .checked_sub(size)
@@ -3501,12 +3554,12 @@ fn preflight_archive(path: &Path, budget: &mut ArchiveBudget) -> Result<()> {
         }
         entries += 1;
         if entries > budget.jar_entries {
-            return Err(ArchiveLimit("MAX_JAR_ENTRIES").into());
+            return Err(ArchiveLimit::Preflight("MAX_JAR_ENTRIES").into());
         }
         let field = |i| usize::from(u16::from_le_bytes([header[i], header[i + 1]]));
         let names = field(28);
         if names > crate::config::MAX_ENTRY_NAME_BYTES {
-            return Err(ArchiveLimit("MAX_ENTRY_NAME_BYTES").into());
+            return Err(ArchiveLimit::Preflight("MAX_ENTRY_NAME_BYTES").into());
         }
         budget.reserve(names)?;
         let variable_bytes = names + field(30) + field(32);
@@ -3558,7 +3611,13 @@ fn build_children_by_parent(jars: &[JarRecord]) -> HashMap<String, Vec<Hierarchy
 
 /// A class archive: a JAR or a reactor output directory such as `target/classes`. Entry
 /// names always use `/` and are relative to the archive root.
-enum ClassArchive {
+struct ClassArchive {
+    source: ArchiveSource,
+    /// Counts every entry read through this handle.
+    inflated: InflateBudget,
+}
+
+enum ArchiveSource {
     Zip(ZipArchive<File>),
     Directory(PathBuf),
 }
@@ -3589,6 +3648,13 @@ impl ArchiveEntry<'_> {
     }
 }
 
+impl BoundedEntryReader<'_, ArchiveEntry<'_>> {
+    /// The size the archive or the file system declares for the entry.
+    fn size(&self) -> u64 {
+        self.entry().size()
+    }
+}
+
 impl Read for ArchiveEntry<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         match self {
@@ -3606,19 +3672,32 @@ impl ClassArchive {
             let root = path
                 .canonicalize()
                 .with_context(|| format!("cannot open class directory {}", file_label(path)))?;
-            return Ok(Self::Directory(root));
+            return Ok(Self {
+                source: ArchiveSource::Directory(root),
+                inflated: InflateBudget::of_archive(path),
+            });
         }
         let file = File::open(path).with_context(|| format!("cannot open {}", file_label(path)))?;
         let archive = ZipArchive::new(file)
             .with_context(|| format!("invalid ZIP/JAR: {}", file_label(path)))?;
-        Ok(Self::Zip(archive))
+        Ok(Self {
+            source: ArchiveSource::Zip(archive),
+            inflated: InflateBudget::of_archive(path),
+        })
+    }
+
+    /// Like [`Self::open`], with entry reads that also stay within what is left of `budget`.
+    fn open_within(path: &Path, budget: &ArchiveBudget) -> Result<Self> {
+        let mut archive = Self::open(path)?;
+        archive.inflated = InflateBudget::new(path, budget.jar_inflated, budget.inflated);
+        Ok(archive)
     }
 
     /// Sorted names of the regular files in the archive. Directories and, for class
     /// directories, symbolic links are not entries.
     fn file_names(&mut self) -> Result<Vec<String>> {
-        let mut names = match self {
-            Self::Zip(archive) => {
+        let mut names = match &mut self.source {
+            ArchiveSource::Zip(archive) => {
                 let mut names = Vec::with_capacity(archive.len());
                 for index in 0..archive.len() {
                     let entry = archive.by_index_raw(index)?;
@@ -3630,35 +3709,36 @@ impl ClassArchive {
                 }
                 names
             }
-            Self::Directory(root) => directory_file_names(root)?,
+            ArchiveSource::Directory(root) => directory_file_names(root)?,
         };
         names.sort();
         Ok(names)
     }
 
     /// Opens a regular file entry; `None` when the archive has no such file.
-    fn by_name(&mut self, name: &str) -> Result<Option<ArchiveEntry<'_>>> {
-        match self {
-            Self::Zip(archive) => match archive.by_name(name) {
-                Ok(entry) if entry.is_dir() => Ok(None),
-                Ok(entry) => Ok(Some(ArchiveEntry::Zip(entry))),
-                Err(zip::result::ZipError::FileNotFound) => Ok(None),
-                Err(error) => Err(error.into()),
+    fn by_name(&mut self, name: &str) -> Result<Option<BoundedEntryReader<'_, ArchiveEntry<'_>>>> {
+        let entry = match &mut self.source {
+            ArchiveSource::Zip(archive) => match archive.by_name(name) {
+                Ok(entry) if entry.is_dir() => return Ok(None),
+                Ok(entry) => ArchiveEntry::Zip(entry),
+                Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+                Err(error) => return Err(error.into()),
             },
-            Self::Directory(root) => {
+            ArchiveSource::Directory(root) => {
                 let Some(path) = directory_entry_path(root, name) else {
                     return Ok(None);
                 };
                 let file = File::open(&path)
                     .with_context(|| format!("cannot open class directory entry {name}"))?;
                 let size = file.metadata()?.len();
-                Ok(Some(ArchiveEntry::File { file, size }))
+                ArchiveEntry::File { file, size }
             }
-        }
+        };
+        Ok(Some(BoundedEntryReader::new(entry, &mut self.inflated)))
     }
 
     /// Opens an entry the index recorded; its absence means the archive changed.
-    fn indexed_entry(&mut self, name: &str) -> Result<ArchiveEntry<'_>> {
+    fn indexed_entry(&mut self, name: &str) -> Result<BoundedEntryReader<'_, ArchiveEntry<'_>>> {
         self.by_name(name)?
             .with_context(|| format!("indexed entry {name} is no longer present"))
     }
@@ -3713,14 +3793,14 @@ fn preflight_directory(path: &Path, budget: &mut ArchiveBudget) -> Result<()> {
         }
         entries += 1;
         if entries > budget.jar_entries {
-            return Err(ArchiveLimit("MAX_JAR_ENTRIES").into());
+            return Err(ArchiveLimit::Preflight("MAX_JAR_ENTRIES").into());
         }
         let name_bytes = entry
             .path()
             .strip_prefix(path)
             .map_or(0, |relative| relative.as_os_str().len());
         if name_bytes > crate::config::MAX_ENTRY_NAME_BYTES {
-            return Err(ArchiveLimit("MAX_ENTRY_NAME_BYTES").into());
+            return Err(ArchiveLimit::Preflight("MAX_ENTRY_NAME_BYTES").into());
         }
         budget.reserve(name_bytes)?;
     }
@@ -3734,13 +3814,9 @@ struct JarIndex {
     multi_release: bool,
 }
 
-fn read_jar_index(path: &Path) -> Result<JarIndex> {
-    read_jar_index_from(&mut ClassArchive::open(path)?)
-}
-
 fn read_jar_index_from(archive: &mut ClassArchive) -> Result<JarIndex> {
     let entries = archive.file_names()?;
-    let multi_release = read_multi_release_flag(archive, &entries);
+    let multi_release = read_multi_release_flag(archive, &entries)?;
     let class_entries = effective_class_entries(&entries, multi_release);
     let classes = class_entries
         .keys()
@@ -3756,25 +3832,28 @@ fn read_jar_index_from(archive: &mut ClassArchive) -> Result<JarIndex> {
     })
 }
 
-fn read_multi_release_flag(archive: &mut ClassArchive, entries: &[String]) -> bool {
+/// Only a resource limit is an error: an unreadable manifest declares nothing.
+fn read_multi_release_flag(archive: &mut ClassArchive, entries: &[String]) -> Result<bool> {
     let Some(manifest_path) = entries
         .iter()
         .find(|entry| entry.eq_ignore_ascii_case("META-INF/MANIFEST.MF"))
     else {
-        return false;
+        return Ok(false);
     };
-    let Ok(Some(entry)) = archive.by_name(manifest_path) else {
-        return false;
+    let Ok(Some(mut entry)) = archive.by_name(manifest_path) else {
+        return Ok(false);
     };
+    let limit = usize::try_from(MAX_MANIFEST_BYTES).unwrap_or(usize::MAX);
     let mut bytes = Vec::new();
-    if entry
-        .take(MAX_MANIFEST_BYTES)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return false;
+    match entry.read_bounded(limit, &mut bytes) {
+        Ok(()) => {}
+        Err(error) if error.is::<ArchiveLimit>() => return Err(error),
+        Err(_) => return Ok(false),
     }
-    manifest_declares_multi_release(&String::from_utf8_lossy(&bytes))
+    bytes.truncate(limit);
+    Ok(manifest_declares_multi_release(&String::from_utf8_lossy(
+        &bytes,
+    )))
 }
 
 /// Logical class name of an effective (already version-resolved) entry path.
@@ -3885,11 +3964,39 @@ fn source_file_name<'a>(attributes: &'a [AttributeInfo<'a>]) -> Option<&'a str> 
         })
 }
 
+/// The inflate budgets of the sources JARs that one tool call reads. Several binary JARs can
+/// share one sources JAR, so all of its reads count against one budget.
+struct SourceBudgets {
+    jar_limit: u64,
+    by_source: HashMap<usize, InflateBudget>,
+}
+
+impl SourceBudgets {
+    fn new(jar_limit: u64) -> Self {
+        Self {
+            jar_limit,
+            by_source: HashMap::new(),
+        }
+    }
+
+    fn configured() -> Self {
+        Self::new(crate::config::max_jar_inflated_bytes())
+    }
+
+    /// The budget of the sources JAR at `path`, which the index holds at `source_index`.
+    fn of(&mut self, source_index: usize, path: &Path) -> &mut InflateBudget {
+        self.by_source
+            .entry(source_index)
+            .or_insert_with(|| InflateBudget::new(path, self.jar_limit, u64::MAX))
+    }
+}
+
 /// Reads the best ranked entry of `names` from a sources JAR; ties go to the smallest name.
 fn read_source(
     path: &Path,
     names: &SourceEntryNames,
     max_bytes: usize,
+    inflated: &mut InflateBudget,
 ) -> Result<Option<(String, String, bool)>> {
     let mut archive = ZipArchive::new(File::open(path)?)?;
     let mut selected: Option<(usize, String, usize)> = None;
@@ -3924,17 +4031,15 @@ fn read_source(
             None => Ok(None),
         };
     };
-    let mut entry = archive.by_index(index)?;
+    let entry = archive.by_index(index)?;
     let name = entry
         .name()
         .context("cannot decode source JAR entry name")?
         .into_owned();
+    let mut entry = BoundedEntryReader::new(ArchiveEntry::Zip(entry), inflated);
     let declared_size = usize::try_from(entry.size()).unwrap_or(usize::MAX);
     let mut bytes = Vec::with_capacity(declared_size.min(max_bytes));
-    entry
-        .by_ref()
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut bytes)?;
+    entry.read_bounded(max_bytes, &mut bytes)?;
     let truncated = bytes.len() > max_bytes;
     bytes.truncate(max_bytes);
     Ok(Some((
@@ -3973,11 +4078,14 @@ fn read_jar_entry(
             .unwrap_or(usize::MAX)
             .min(max_bytes),
     );
-    entry
-        .by_ref()
-        .take(max_bytes.saturating_add(1) as u64)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("cannot read JAR entry {entry_path}"))?;
+    entry.read_bounded(max_bytes, &mut bytes).map_err(|error| {
+        // The limit error names the JAR itself and must stay the reported message.
+        if error.is::<ArchiveLimit>() {
+            error
+        } else {
+            error.context(format!("cannot read JAR entry {entry_path}"))
+        }
+    })?;
     let truncated = bytes.len() > max_bytes;
     bytes.truncate(max_bytes);
 
@@ -4042,7 +4150,10 @@ fn declaration_candidates(
         bail!("class entry exceeds configured MAX_SOURCE_BYTES limit");
     }
     let mut bytes = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(max_bytes));
-    entry.read_to_end(&mut bytes)?;
+    entry.read_bounded(max_bytes, &mut bytes)?;
+    if bytes.len() > max_bytes {
+        bail!("class entry exceeds configured MAX_SOURCE_BYTES limit");
+    }
     let mut options = ParseOptions::default();
     options.parse_bytecode(false);
     let parsed = cafebabe::parse_class_with_options(&bytes, &options)
@@ -4172,7 +4283,10 @@ fn read_class_description_from(
         bail!("class entry exceeds configured MAX_SOURCE_BYTES limit");
     }
     let mut bytes = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(max_bytes));
-    entry.read_to_end(&mut bytes)?;
+    entry.read_bounded(max_bytes, &mut bytes)?;
+    if bytes.len() > max_bytes {
+        bail!("class entry exceeds configured MAX_SOURCE_BYTES limit");
+    }
 
     let mut options = ParseOptions::default();
     options.parse_bytecode(false);
@@ -4742,15 +4856,24 @@ fn artifact_file_status(
 }
 
 /// The effective class files of one binary JAR above `max_entry_bytes`, the ones the index
-/// skips for their size; `None` when the archive cannot be read within the archive limits.
+/// skips for their size; `None` when the archive cannot be read or its central directory is
+/// above the preflight limits. An entry read that exceeds an archive limit is an error.
 /// Each JAR has its own budget, so the count does not depend on the other files.
-fn count_oversized_classes(path: &Path, max_entry_bytes: usize) -> Option<usize> {
-    preflight_archive(path, &mut ArchiveBudget::configured()).ok()?;
-    let mut archive = ClassArchive::open(path).ok()?;
-    let JarIndex { class_entries, .. } = read_jar_index_from(&mut archive).ok()?;
+fn count_oversized_classes(path: &Path, max_entry_bytes: usize) -> Result<Option<usize>> {
+    if preflight_archive(path, &mut ArchiveBudget::configured()).is_err() {
+        return Ok(None);
+    }
+    let Ok(mut archive) = ClassArchive::open(path) else {
+        return Ok(None);
+    };
+    let class_entries = match read_jar_index_from(&mut archive) {
+        Ok(index) => index.class_entries,
+        Err(error) if error.is::<ArchiveLimit>() => return Err(error),
+        Err(_) => return Ok(None),
+    };
     let mut oversized = 0;
     for entry_path in class_entries.values() {
-        crate::blocking::checkpoint().ok()?;
+        crate::blocking::checkpoint()?;
         if archive
             .indexed_entry(entry_path)
             .is_ok_and(|entry| entry.size() > max_entry_bytes as u64)
@@ -4758,7 +4881,7 @@ fn count_oversized_classes(path: &Path, max_entry_bytes: usize) -> Option<usize>
             oversized += 1;
         }
     }
-    Some(oversized)
+    Ok(Some(oversized))
 }
 
 #[cfg(test)]

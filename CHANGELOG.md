@@ -11,6 +11,14 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- An archive entry that decompresses past the size its archive declares is now an
+  explicit error naming the archive file, also during project-index construction,
+  instead of a skipped class. `search_class_members` fails on an archive limit
+  instead of leaving the affected classes out of its results, and
+  `diagnose_artifact` fails when a JAR manifest exceeds a decompression limit
+  instead of omitting `skipped_oversized_classes`.
+- The persistent index cache uses a new format (`index-v7.sqlite3`), so the first
+  project index after the upgrade is built from the archives.
 - `describe_class` takes the `visibility` and `modifiers` of a nested class from
   its `InnerClasses` attribute, so a `protected` or `private` nested class is no
   longer reported as `public` or `package_private`, and a static one is marked
@@ -18,6 +26,9 @@ becomes the GitHub Release notes.
 
 ### Added
 
+- `MAX_JAR_INFLATED_BYTES` (default 2 GiB) and `MAX_INDEX_INFLATED_BYTES`
+  (default 8 GiB) bound the bytes decompressed from one archive and by one
+  project-index build or `compare_artifact_api` call.
 - `describe_class` reports the class `kind`, `record_components`,
   `permitted_subclasses`, `nest_host`, the declared member classes
   (`inner_classes`) and the `throws` clauses of methods and constructors.

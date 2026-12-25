@@ -2061,13 +2061,12 @@ impl MavenMcpServer {
         &self,
         Parameters(request): Parameters<ClassMemberSearchRequest>,
     ) -> Result<Json<Results<ClassMemberMatch>>, ErrorData> {
-        Ok(Json(
-            self.query(request.project_path.clone(), move |index| {
-                index.search_class_members(&request.query, request.jar.as_deref(), request.limit)
-            })
-            .await?
-            .into(),
-        ))
+        self.query(request.project_path.clone(), move |index| {
+            index.search_class_members(&request.query, request.jar.as_deref(), request.limit)
+        })
+        .await?
+        .map(|matches| Json(matches.into()))
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
     }
 
     #[tool(
