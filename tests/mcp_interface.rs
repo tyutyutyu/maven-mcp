@@ -2284,6 +2284,61 @@ async fn declaration_descriptor_without_member_name_is_a_protocol_error() -> Res
 }
 
 #[tokio::test]
+async fn case_colliding_classes_are_listed_and_an_ambiguous_name_is_a_protocol_error() -> Result<()>
+{
+    let server = TestServer::start_with_project().await?;
+    let upper = support::member_class("a/Ab", &[], &[]);
+    let lower = support::member_class("a/aB", &[], &[]);
+    server.replace_helper_classes(&[("a/Ab.class", &upper), ("a/aB.class", &lower)])?;
+    let client = server.connect().await?;
+    let project_path = server.project_path().unwrap().display().to_string();
+
+    let found = call(
+        &client,
+        "search_classes",
+        json!({ "project_path": project_path, "query": "a.ab" }),
+    )
+    .await?;
+    let names = found["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["class_name"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(names, [json!("a.Ab"), json!("a.aB")]);
+
+    let described = call(
+        &client,
+        "describe_class",
+        json!({ "project_path": project_path, "class_name": "a.aB" }),
+    )
+    .await?;
+    assert_eq!(described["results"][0]["class_name"], "a.aB");
+    assert_eq!(described["results"].as_array().unwrap().len(), 1);
+
+    for tool in [
+        "describe_class",
+        "get_class_source",
+        "get_declaration_source",
+    ] {
+        let error = call_error(
+            &client,
+            tool,
+            json!({ "project_path": project_path, "class_name": "a.ab" }),
+        )
+        .await;
+        assert!(error.contains("-32602"), "{tool}: {error}");
+        assert!(
+            error.contains("ambiguous class_name") && error.contains("a.Ab, a.aB"),
+            "{tool}: {error}"
+        );
+    }
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_tool_is_a_protocol_error() -> Result<()> {
     let (_server, client, _) = project_client().await?;
 

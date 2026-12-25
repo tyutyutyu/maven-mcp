@@ -20,6 +20,13 @@ becomes the GitHub Release notes.
 
 ### Fixed
 
+- Classes whose names differ only in letter case are each listed once by
+  `search_classes`, counted in `unique_class_count`, and addressable by their
+  exact name. `describe_class`, `get_class_source` and `get_declaration_source`
+  use an exactly spelled name first and fail with an `ambiguous class_name`
+  invalid-params error that lists the candidates when `class_name` matches
+  several spellings and none exactly. `describe_class` no longer fails for a
+  name that differs from the only indexed spelling in letter case.
 - The project root, execution repository and home directory are replaced only at
   path-component boundaries, so a home of `/home/u` no longer changes
   `/home/user2`, and a `HOME` of `/` or another single component is not replaced.

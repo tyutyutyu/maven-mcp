@@ -368,6 +368,22 @@ version of your project:
   `+11`, or `011`) or are below 9 are never selected.
 - `search_jar_entries` still lists the raw entries, including every versioned one.
 
+### Class names and letter case
+
+Class searches ignore letter case. Classes whose names differ only in letter case,
+such as `a.B` and `a.b` in an obfuscated JAR, are separate classes:
+`search_classes` returns each of them, an exactly spelled match first, and
+`unique_class_count` counts each of them.
+
+`describe_class`, `get_class_source` and `get_declaration_source` act on one class
+name. Among the classes in the selected `jar` and `version` whose name equals
+`class_name` ignoring letter case, they use the exactly spelled ones; without an
+exact spelling they use the single indexed spelling. When there are several
+spellings and `class_name` matches none exactly (for example `A.B` for `a.B` and
+`a.b`), the call fails with an invalid-params error that starts with
+`ambiguous class_name` and lists the exact names, at most `MAX_RESULTS` of them.
+Call again with one of those names.
+
 ### Skipped class files
 
 A class file of a binary JAR or class directory that cannot be read or parsed (a
@@ -387,9 +403,10 @@ without a new warning. Sources JARs are not counted.
 ### Source entry resolution
 
 `get_class_source` and `get_declaration_source` first resolve the requested class
-name case-insensitively to the binary name indexed in each matching JAR, so
-`org.example.foo` returns the same source as `org.example.Foo`, and results report
-the indexed binary name. Nested classes (`Outer$Inner`) resolve to the source of
+name to the indexed binary name (see
+[Class names and letter case](#class-names-and-letter-case)), so
+`org.example.foo` returns the same source as `org.example.Foo` unless both names
+are indexed, and results report the indexed binary name. Nested classes (`Outer$Inner`) resolve to the source of
 their enclosing class. The source entry of the `-sources.jar` is then selected in
 this order:
 
