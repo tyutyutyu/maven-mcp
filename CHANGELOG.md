@@ -26,6 +26,13 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- A project index is built on several threads, so a cold first query answers
+  sooner on a multi-core machine, and each JAR's central directory is read once.
+  The new `MAX_INDEX_WORKERS` variable (default: the available CPU cores, at
+  most 4; `1` restores one JAR at a time) sets the threads of one build. The
+  index is the same for every value. The peak memory of a build grows with it,
+  so further threads reserve their buffers from the free part of
+  `MAX_PROJECT_INDEX_BYTES`, and a build with too little left uses fewer.
 - Cancelling `search_class_members`, `search_type_hierarchy` or
   `search_class_references` stops the search and frees its `MAX_HEAVY_JOBS` slot
   instead of letting it run to the end.

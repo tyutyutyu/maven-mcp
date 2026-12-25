@@ -13,6 +13,9 @@ fn default_config_is_not_bound_to_repository_or_project_root() {
     );
     assert_eq!(config.max_heavy_jobs, DEFAULT_MAX_HEAVY_JOBS);
     assert_eq!(config.max_queued_heavy_jobs, DEFAULT_MAX_QUEUED_HEAVY_JOBS);
+    assert_eq!(config.max_index_workers, default_index_workers());
+    assert!((1..=DEFAULT_MAX_INDEX_WORKERS_CAP).contains(&config.max_index_workers));
+    assert!(SERVER_ONLY_ENVIRONMENT.contains(&"MAX_INDEX_WORKERS"));
     assert_eq!(
         config.max_mcp_response_bytes,
         DEFAULT_MAX_MCP_RESPONSE_BYTES

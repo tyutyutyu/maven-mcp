@@ -127,22 +127,14 @@ impl RecordContext {
 
 /// Entries and name bytes the archive preflight, and inflated bytes the entry reads, charged
 /// against the index-wide budget.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PreflightCharge {
-    entries: usize,
-    name_bytes: usize,
-    inflated_bytes: u64,
+    pub(super) entries: usize,
+    pub(super) name_bytes: usize,
+    pub(super) inflated_bytes: u64,
 }
 
 impl PreflightCharge {
-    pub(super) fn between(before: &ArchiveBudget, after: &ArchiveBudget) -> Self {
-        Self {
-            entries: before.entries - after.entries,
-            name_bytes: before.names - after.names,
-            inflated_bytes: before.inflated - after.inflated,
-        }
-    }
-
     /// Charges a reused record exactly like its fresh read did, so the aggregate limits
     /// fail the same way for cached and freshly read archives.
     fn charge(self, path: &Path, budget: &mut ArchiveBudget) -> Result<()> {
@@ -156,18 +148,11 @@ impl PreflightCharge {
         if self.entries > budget.jar_entries {
             return Err(ArchiveLimit::Preflight("MAX_JAR_ENTRIES").into());
         }
-        budget.entries = budget
-            .entries
-            .checked_sub(self.entries)
-            .ok_or(ArchiveLimit::Preflight("MAX_INDEX_ENTRIES"))?;
-        budget.names = budget
-            .names
-            .checked_sub(self.name_bytes)
-            .ok_or(ArchiveLimit::Preflight("MAX_INDEX_NAME_BYTES"))?;
-        budget.inflated = budget
-            .inflated
-            .checked_sub(self.inflated_bytes)
-            .ok_or_else(|| inflation_limit("MAX_INDEX_INFLATED_BYTES"))?;
+        budget.take_entries(self.entries)?;
+        budget.take_names(self.name_bytes)?;
+        if !budget.take_inflated(self.inflated_bytes) {
+            return Err(inflation_limit("MAX_INDEX_INFLATED_BYTES").into());
+        }
         Ok(())
     }
 }

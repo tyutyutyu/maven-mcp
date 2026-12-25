@@ -9,7 +9,9 @@
 //!
 //! A running closure cannot be interrupted from outside. Cancelling the request (dropping the
 //! future) or shutting the server down cancels the job's token, and the long loops of the
-//! closure observe it through [`checkpoint`] and [`is_cancelled`].
+//! closure observe it through [`checkpoint`] and [`is_cancelled`]. A closure that starts
+//! further threads hands them [`current_token`], which they observe through
+//! [`checkpoint_token`].
 
 use std::{cell::RefCell, error::Error, fmt, sync::Arc};
 
@@ -47,6 +49,21 @@ pub fn is_cancelled() -> bool {
 /// cancelled. It never fails outside [`scope`].
 pub fn checkpoint() -> Result<(), Cancelled> {
     if is_cancelled() {
+        Err(Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// The token of the job running on this thread, to hand to threads that work for it; outside
+/// [`scope`] a token that nothing cancels.
+pub fn current_token() -> CancellationToken {
+    CURRENT.with(|current| current.borrow().clone().unwrap_or_default())
+}
+
+/// [`checkpoint`] for a thread that was handed the job's token.
+pub fn checkpoint_token(token: &CancellationToken) -> Result<(), Cancelled> {
+    if token.is_cancelled() {
         Err(Cancelled)
     } else {
         Ok(())

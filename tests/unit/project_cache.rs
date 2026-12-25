@@ -396,6 +396,31 @@ fn byte_budget_evicts_idle_indexes_and_rejects_or_degrades_oversized_builds() {
 }
 
 #[test]
+fn spare_reservations_take_only_free_budget_and_evict_nothing() {
+    let (_directory, root, runner) = project("spare");
+    let mut measured = ProjectCache::new(limits(4, 8, u64::MAX));
+    install(&mut measured, &root, &runner);
+    let runner_bytes = measured.retained_bytes();
+    let mut cache = ProjectCache::new(limits(4, 8, runner_bytes + 100));
+    install(&mut cache, &root, &runner);
+
+    let (count, spare) = cache.reserve_spare(&[60, 40, 1]);
+    assert_eq!(count, 2);
+    assert_eq!(cache.retained_bytes(), runner_bytes + 100);
+    let (none, _empty) = cache.reserve_spare(&[1]);
+    assert_eq!(none, 0);
+    drop(spare);
+    assert_eq!(cache.retained_bytes(), runner_bytes);
+
+    // A part that does not fit ends the grant, and nothing is evicted to make room for it.
+    let (none, _empty) = cache.reserve_spare(&[101, 1]);
+    assert_eq!(none, 0);
+    assert_eq!(cache.retained_bytes(), runner_bytes);
+    assert_eq!(cache.runtime_cache().runners, 1);
+    assert_eq!(cache.runtime_cache().evictions, 0);
+}
+
+#[test]
 fn live_reservations_count_against_the_budget_until_their_build_ends() {
     let (_directory, root, runner) = project("reservation");
     let mut cache = ProjectCache::new(limits(4, 8, u64::MAX));

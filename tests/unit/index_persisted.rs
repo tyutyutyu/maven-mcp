@@ -9,10 +9,11 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::index::{
-    MavenIndex, ReactorLayout, ReferenceDirection, ScopedIndex,
+    ArchiveLimits, MavenIndex, ReactorLayout, RecordReuse, ReferenceDirection, ScopedIndex,
     tests::{
-        MULTI_RELEASE_MANIFEST, hierarchy_class, module_info_class, referencing_class,
-        source_file_class, write_class_directory, write_jar, write_module_pom,
+        MULTI_RELEASE_MANIFEST, build_with_workers, hierarchy_class, module_info_class,
+        referencing_class, remaining, source_file_class, write_class_directory, write_jar,
+        write_module_pom,
     },
 };
 
@@ -140,6 +141,7 @@ impl Project {
             50,
             max_source_bytes,
             records,
+            crate::config::max_index_workers(),
         )
         .unwrap()
     }
@@ -369,19 +371,22 @@ fn reused_records_are_charged_against_the_index_wide_budget() {
         name_bytes: 30,
         inflated_bytes: 300,
     };
-    let budget = |entries, names, jar_entries| ArchiveBudget {
-        entries,
-        names,
-        jar_entries,
-        inflated: 300,
-        jar_inflated: 300,
+    let budget = |entries, names, jar_entries| {
+        ArchiveLimits {
+            entries,
+            names,
+            jar_entries,
+            inflated: 300,
+            jar_inflated: 300,
+        }
+        .budget()
     };
     let path = Path::new("demo-1.0.jar");
     let limit = |result: Result<()>| result.unwrap_err().to_string();
 
     let mut fits = budget(3, 30, 3);
     charge.charge(path, &mut fits).unwrap();
-    assert_eq!((fits.entries, fits.names, fits.inflated), (0, 0, 0));
+    assert_eq!(remaining(&fits), (0, 0, 0));
     assert!(limit(charge.charge(path, &mut budget(3, 30, 2))).contains("MAX_JAR_ENTRIES"));
     assert!(limit(charge.charge(path, &mut budget(2, 30, 3))).contains("MAX_INDEX_ENTRIES"));
     assert!(limit(charge.charge(path, &mut budget(3, 29, 3))).contains("MAX_INDEX_NAME_BYTES"));
@@ -391,8 +396,14 @@ fn reused_records_are_charged_against_the_index_wide_budget() {
         limit(charge.charge(path, &mut small_archive)),
         "archive/index resource limit exceeded: MAX_JAR_INFLATED_BYTES in demo-1.0.jar"
     );
-    let mut small_build = budget(3, 30, 3);
-    small_build.inflated = 299;
+    let mut small_build = ArchiveLimits {
+        entries: 3,
+        names: 30,
+        jar_entries: 3,
+        inflated: 299,
+        jar_inflated: 300,
+    }
+    .budget();
     assert_eq!(
         limit(charge.charge(path, &mut small_build)),
         "archive/index resource limit exceeded: MAX_INDEX_INFLATED_BYTES in demo-1.0.jar"
@@ -447,4 +458,52 @@ fn a_reused_record_keeps_its_skipped_oversized_class_count() {
     assert!(reused.records.reused.contains(&project.classpath[1]));
     assert_eq!(fresh.index.stats().skipped_oversized_classes, 1);
     assert_eq!(reused.index.stats().skipped_oversized_classes, 1);
+}
+
+#[test]
+fn serial_and_parallel_builds_of_300_jars_persist_identical_records() {
+    const JARS: usize = 300;
+    let directory = TempDir::new().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for number in 0..JARS {
+        let class_name = format!("org/bench/a{number}/Type");
+        let class = hierarchy_class(&class_name, "org/bench/Base", &[]);
+        let provider = format!("org.bench.a{number}.Type\n");
+        let base = root.join(format!("org/bench/a{number:03}/1.0"));
+        write_jar(
+            &base.join(format!("a{number:03}-1.0.jar")),
+            &[
+                (&format!("{class_name}.class"), class.as_slice()),
+                ("META-INF/services/org.bench.Service", provider.as_bytes()),
+            ],
+        );
+    }
+    std::fs::write(
+        root.join("org/bench/a000/1.0/a000-1.0-broken.jar"),
+        b"not a ZIP archive",
+    )
+    .unwrap();
+    settle(&root);
+    let build =
+        |workers| build_with_workers(&root, workers, Some(&MemoryRecords::default())).unwrap();
+    let persisted = |records: &RecordReuse| {
+        records
+            .persistable
+            .iter()
+            .map(|record| (record.path.clone(), record.payload.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let (serial, serial_records) = build(1);
+
+    assert_eq!(serial.stats().jar_count, JARS);
+    assert_eq!(serial_records.persistable.len(), JARS);
+    for workers in [crate::config::default_index_workers(), 4, 16] {
+        let (parallel, records) = build(workers);
+        assert_eq!(parallel.stats(), serial.stats(), "{workers} workers");
+        assert_eq!(parallel.estimated_bytes(), serial.estimated_bytes());
+        assert_eq!(format!("{:?}", parallel.jars), format!("{:?}", serial.jars));
+        assert_eq!(persisted(&records), persisted(&serial_records));
+        assert_eq!(records.built, serial_records.built);
+    }
 }

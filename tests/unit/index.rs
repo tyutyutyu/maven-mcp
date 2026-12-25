@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::{Barrier, Mutex, atomic::AtomicUsize};
 
 use tempfile::TempDir;
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -67,68 +68,71 @@ fn archive_preflight_enforces_entry_and_name_boundaries_including_directories() 
         .start_file("x", SimpleFileOptions::default())
         .unwrap();
     writer.finish().unwrap();
-    let budget = || ArchiveBudget {
+    let limits = || ArchiveLimits {
         entries: 2,
         names: 5,
         jar_entries: 2,
-        ..ArchiveBudget::configured()
+        ..ArchiveLimits::configured()
     };
-    let mut exact = budget();
-    preflight_archive(&path, &mut exact).unwrap();
-    assert_eq!((exact.entries, exact.names), (0, 0));
-    for (mut limited, expected) in [
+    let mut exact = limits().budget();
+    preflight_archive(&path, &mut exact, &CancellationToken::new()).unwrap();
+    let (entries, names, _) = remaining(&exact);
+    assert_eq!((entries, names), (0, 0));
+    for (limited, expected) in [
         (
-            ArchiveBudget {
+            ArchiveLimits {
                 jar_entries: 1,
-                ..budget()
+                ..limits()
             },
             "MAX_JAR_ENTRIES",
         ),
         (
-            ArchiveBudget {
+            ArchiveLimits {
                 entries: 1,
-                ..budget()
+                ..limits()
             },
             "MAX_INDEX_ENTRIES",
         ),
         (
-            ArchiveBudget {
+            ArchiveLimits {
                 names: 4,
-                ..budget()
+                ..limits()
             },
             "MAX_INDEX_NAME_BYTES",
         ),
     ] {
         assert!(
-            preflight_archive(&path, &mut limited)
+            preflight_archive(&path, &mut limited.budget(), &CancellationToken::new())
                 .unwrap_err()
                 .to_string()
                 .contains(expected)
         );
     }
-    let mut total = ArchiveBudget {
+    let mut total = ArchiveLimits {
         entries: 4,
         names: 10,
         jar_entries: 2,
-        ..ArchiveBudget::configured()
-    };
-    preflight_archive(&path, &mut total).unwrap();
-    preflight_archive(&path, &mut total).unwrap();
+        ..ArchiveLimits::configured()
+    }
+    .budget();
+    preflight_archive(&path, &mut total, &CancellationToken::new()).unwrap();
+    preflight_archive(&path, &mut total, &CancellationToken::new()).unwrap();
     assert!(
-        preflight_archive(&path, &mut total)
+        preflight_archive(&path, &mut total, &CancellationToken::new())
             .unwrap_err()
             .to_string()
             .contains("MAX_INDEX_ENTRIES")
     );
-    let mut total_names = ArchiveBudget {
+    let mut total_names = ArchiveLimits {
         entries: 10,
         names: 9,
         jar_entries: 2,
-        ..ArchiveBudget::configured()
-    };
-    preflight_archive(&path, &mut total_names).unwrap();
+        ..ArchiveLimits::configured()
+    }
+    .budget();
+    preflight_archive(&path, &mut total_names, &CancellationToken::new()).unwrap();
     assert!(
-        preflight_archive(&path, &mut total_names)
+        preflight_archive(&path, &mut total_names, &CancellationToken::new())
             .unwrap_err()
             .to_string()
             .contains("MAX_INDEX_NAME_BYTES")
@@ -138,7 +142,11 @@ fn archive_preflight_enforces_entry_and_name_boundaries_including_directories() 
         crate::config::MAX_ENTRY_NAME_BYTES + 1,
     ] {
         write_jar(&path, &[(&"a".repeat(length), b"")]);
-        let result = preflight_archive(&path, &mut ArchiveBudget::configured());
+        let result = preflight_archive(
+            &path,
+            &mut ArchiveBudget::configured(),
+            &CancellationToken::new(),
+        );
         assert_eq!(
             result.is_ok(),
             length == crate::config::MAX_ENTRY_NAME_BYTES
@@ -174,7 +182,12 @@ fn archive_preflight_supports_zip64_and_bounds_central_directory_bytes() {
     end[12..20].fill(255);
     bytes.extend(end);
     std::fs::write(&path, &bytes).unwrap();
-    preflight_archive(&path, &mut ArchiveBudget::configured()).unwrap();
+    preflight_archive(
+        &path,
+        &mut ArchiveBudget::configured(),
+        &CancellationToken::new(),
+    )
+    .unwrap();
     let mut archive = ClassArchive::open(&path).unwrap();
     assert_eq!(
         read_jar_index_from(&mut archive).unwrap().entries,
@@ -185,10 +198,14 @@ fn archive_preflight_supports_zip64_and_bounds_central_directory_bytes() {
         .copy_from_slice(&(MAX_CENTRAL_DIRECTORY_BYTES + 1).to_le_bytes());
     std::fs::write(&path, bytes).unwrap();
     assert!(
-        preflight_archive(&path, &mut ArchiveBudget::configured())
-            .unwrap_err()
-            .to_string()
-            .contains("MAX_CENTRAL_DIRECTORY_BYTES")
+        preflight_archive(
+            &path,
+            &mut ArchiveBudget::configured(),
+            &CancellationToken::new()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("MAX_CENTRAL_DIRECTORY_BYTES")
     );
 }
 
@@ -203,20 +220,22 @@ fn archive_preflight_rejects_many_tiny_entries_and_forged_counts() {
             .unwrap();
     }
     writer.finish().unwrap();
-    let budget = || ArchiveBudget {
+    let limits = || ArchiveLimits {
         entries: 10_000,
         names: 100_000,
         jar_entries: 10_000,
-        ..ArchiveBudget::configured()
+        ..ArchiveLimits::configured()
     };
-    preflight_archive(&path, &mut budget()).unwrap();
+    preflight_archive(&path, &mut limits().budget(), &CancellationToken::new()).unwrap();
     assert!(
         preflight_archive(
             &path,
-            &mut ArchiveBudget {
+            &mut ArchiveLimits {
                 jar_entries: 9999,
-                ..budget()
+                ..limits()
             }
+            .budget(),
+            &CancellationToken::new()
         )
         .unwrap_err()
         .is::<ArchiveLimit>()
@@ -228,10 +247,12 @@ fn archive_preflight_rejects_many_tiny_entries_and_forged_counts() {
     assert!(
         preflight_archive(
             &path,
-            &mut ArchiveBudget {
+            &mut ArchiveLimits {
                 entries: 9999,
-                ..budget()
+                ..limits()
             }
+            .budget(),
+            &CancellationToken::new()
         )
         .unwrap_err()
         .to_string()
@@ -466,6 +487,28 @@ fn fixture() -> (TempDir, MavenIndex) {
     );
     let index = MavenIndex::build(root.path(), 50, 1024).unwrap();
     (root, index)
+}
+
+/// The entries, name bytes and inflated bytes that the build of `budget` may still charge.
+pub(super) fn remaining(budget: &ArchiveBudget) -> (u64, u64, u64) {
+    (
+        budget.build.entries.load(Ordering::Relaxed),
+        budget.build.names.load(Ordering::Relaxed),
+        budget.build.inflated.load(Ordering::Relaxed),
+    )
+}
+
+/// Builds the index of the repository `root` with `workers` index workers.
+pub(super) fn build_with_workers(
+    root: &Path,
+    workers: usize,
+    persisted: Option<&dyn PersistedRecords>,
+) -> Result<(MavenIndex, RecordReuse)> {
+    let jars = collect_repository_jars(root)
+        .into_iter()
+        .filter_map(|path| repository_identity(root, &path).map(|identity| (path, identity)))
+        .collect();
+    MavenIndex::build_from_jars(root, jars, 100, 64 * 1024, persisted, workers)
 }
 
 fn build_index(root: &TempDir, max_results: usize, max_source_bytes: usize) -> MavenIndex {
@@ -1003,7 +1046,7 @@ fn compares_exact_versions_without_indexing_other_repository_artifacts() {
     let one = root.path().join("org/example/demo/1.0/demo-1.0.jar");
     let identity = repository_identity(root.path(), &one).unwrap();
     let index =
-        MavenIndex::build_from_jars(root.path(), vec![(one, identity)], 20, 64 * 1024, None)
+        MavenIndex::build_from_jars(root.path(), vec![(one, identity)], 20, 64 * 1024, None, 2)
             .unwrap()
             .0;
     assert_eq!(index.search_classes("NewOnly", None).len(), 0);
@@ -1148,11 +1191,14 @@ fn exact_version_comparison_reads_jars_under_the_shared_archive_budget() {
         artifact_id: "demo".to_owned(),
         version: "1.0".to_owned(),
     };
-    let budget = |jar_entries| ArchiveBudget {
-        entries: 100,
-        names: 10_000,
-        jar_entries,
-        ..ArchiveBudget::configured()
+    let budget = |jar_entries| {
+        ArchiveLimits {
+            entries: 100,
+            names: 10_000,
+            jar_entries,
+            ..ArchiveLimits::configured()
+        }
+        .budget()
     };
 
     let api = public_class_api(root.path(), &path, key(), &mut budget(100), 64 * 1024).unwrap();
@@ -6419,18 +6465,24 @@ fn entries_sharing_one_stream_are_limited_per_archive_and_per_build() {
     let root = TempDir::new().unwrap();
     let jar = root.path().join("org/example/demo/1.0/demo-1.0.jar");
     write_shared_stream_jar(&jar, ENTRIES, SIZE);
-    let load = |budget: &mut ArchiveBudget| load_jar_record(&jar, demo_identity(), SIZE, budget);
-    let budget = |jar_inflated, inflated| ArchiveBudget {
-        jar_inflated,
-        inflated,
-        ..ArchiveBudget::configured()
+    let load = |budget: &mut ArchiveBudget| {
+        let cancel = CancellationToken::new();
+        load_jar_record(&jar, demo_identity(), SIZE, budget, &cancel)
+    };
+    let budget = |jar_inflated, inflated| {
+        ArchiveLimits {
+            jar_inflated,
+            inflated,
+            ..ArchiveLimits::configured()
+        }
+        .budget()
     };
 
     let mut exact = budget(total, total);
     let record = load(&mut exact).unwrap().unwrap();
     // The entries are zero bytes, not class files, but each one was inflated.
     assert_eq!(record.skipped_classes, ENTRIES);
-    assert_eq!(exact.inflated, 0);
+    assert_eq!(remaining(&exact).2, 0);
 
     let error = load(&mut budget(total - 1, total)).unwrap_err();
     assert!(error.is::<ArchiveLimit>(), "{error:#}");
@@ -6463,7 +6515,7 @@ fn entry_reads_of_one_open_archive_share_its_budget() {
     let jar = root.path().join("demo-1.0.jar");
     write_jar(&jar, &[("a", b"1234"), ("b", b"5678")]);
     let mut archive = ClassArchive::open(&jar).unwrap();
-    archive.inflated = InflateBudget::new(&jar, 7, u64::MAX);
+    archive.inflated = InflateBudget::within_jar(&jar, 7);
     let mut read = |name| {
         let mut bytes = Vec::new();
         archive
@@ -6475,4 +6527,238 @@ fn entry_reads_of_one_open_archive_share_its_budget() {
 
     assert_eq!(read("a").unwrap(), b"1234");
     assert!(read("b").unwrap_err().is::<ArchiveLimit>());
+}
+
+/// The byte range of the central directory of a ZIP without an archive comment.
+fn central_directory(path: &Path) -> (u64, u64) {
+    let bytes = std::fs::read(path).unwrap();
+    let end = &bytes[bytes.len() - 22..];
+    let field = |at: usize| u64::from(u32::from_le_bytes(end[at..at + 4].try_into().unwrap()));
+    (field(16), field(16) + field(12))
+}
+
+#[test]
+fn an_index_build_reads_each_central_directory_from_its_file_once() {
+    let root = TempDir::new().unwrap();
+    let class = inspection_class("org/example/Demo");
+    let directory_name = "p".repeat(40);
+    // The large directory starts before the 64 KiB tail that the preflight reads first, the
+    // small one lies within it.
+    for (artifact, classes) in [("large", 2_000), ("small", 3)] {
+        let names = (0..classes)
+            .map(|number| format!("org/example/{directory_name}/Demo{number:04}.class"))
+            .collect::<Vec<_>>();
+        let entries = names
+            .iter()
+            .map(|name| (name.as_str(), class.as_slice()))
+            .collect::<Vec<_>>();
+        write_jar(
+            &root
+                .path()
+                .join(format!("org/example/{artifact}/1.0/{artifact}-1.0.jar")),
+            &entries,
+        );
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&seen);
+    let _observation = probe::observe(root.path(), move |path, event| {
+        observed.lock().unwrap().push((path.to_owned(), event));
+    });
+
+    let (index, _) = build_with_workers(root.path(), 4, None).unwrap();
+
+    assert_eq!(index.stats().class_count, 2_003);
+    let seen = seen.lock().unwrap();
+    for jar in &index.jars {
+        let events = seen.iter().filter(|(path, _)| *path == jar.path);
+        let (start, end) = central_directory(&jar.path);
+        let mut opens = 0;
+        let mut reads = vec![0; usize::try_from(end - start).unwrap()];
+        for (_, event) in events {
+            match *event {
+                probe::Event::Opened => opens += 1,
+                probe::Event::FileRead {
+                    start: from,
+                    end: to,
+                } => {
+                    for offset in from.max(start)..to.min(end) {
+                        reads[usize::try_from(offset - start).unwrap()] += 1;
+                    }
+                }
+                probe::Event::ClassFile => {}
+            }
+        }
+        assert_eq!(opens, 1, "{}", jar.relative_path);
+        assert!(
+            reads.iter().all(|&count| count == 1),
+            "{}: every directory byte must be read exactly once",
+            jar.relative_path
+        );
+    }
+    let (start, end) = central_directory(&index.jars[0].path);
+    assert!(end - start > 65_557, "the large directory exceeds the tail");
+}
+
+#[test]
+fn cancellation_stops_every_worker_of_a_parallel_build_within_one_class() {
+    const WORKERS: usize = 4;
+    let root = TempDir::new().unwrap();
+    let class = inspection_class("org/example/Demo");
+    let names = (0..20)
+        .map(|number| format!("org/example/Demo{number}.class"))
+        .collect::<Vec<_>>();
+    let entries = names
+        .iter()
+        .map(|name| (name.as_str(), class.as_slice()))
+        .collect::<Vec<_>>();
+    for jar in 0..2 * WORKERS {
+        write_jar(
+            &root
+                .path()
+                .join(format!("org/example/a{jar}/1.0/a{jar}-1.0.jar")),
+            &entries,
+        );
+    }
+    let token = CancellationToken::new();
+    let visited = Arc::new(AtomicUsize::new(0));
+    let (job, classes) = (token.clone(), Arc::clone(&visited));
+    let (arrived, cancelled) = (Barrier::new(WORKERS), Barrier::new(WORKERS));
+    let _observation = probe::observe(root.path(), move |_, event| {
+        if event == probe::Event::ClassFile && classes.fetch_add(1, Ordering::SeqCst) < WORKERS {
+            // Every worker is inside its first class when the request is cancelled.
+            if arrived.wait().is_leader() {
+                job.cancel();
+            }
+            cancelled.wait();
+        }
+    });
+
+    let error = crate::blocking::scope(&token, || build_with_workers(root.path(), WORKERS, None))
+        .unwrap_err();
+
+    assert!(error.is::<Cancelled>(), "{error:#}");
+    // No worker went on to a second class, and the build returned, so all of them ended.
+    assert_eq!(visited.load(Ordering::SeqCst), WORKERS);
+}
+
+#[test]
+fn cancellation_ends_a_jar_without_class_facts_during_its_metadata_phase() {
+    let root = TempDir::new().unwrap();
+    let jar = root
+        .path()
+        .join("org/example/demo/1.0/demo-1.0-sources.jar");
+    write_jar(&jar, &[("org/example/Demo.java", b"class Demo {}")]);
+    let identity = repository_identity(root.path(), &jar).unwrap();
+    let token = CancellationToken::new();
+    let job = token.clone();
+    let _observation = probe::observe(root.path(), move |_, event| {
+        if event == probe::Event::Opened {
+            job.cancel();
+        }
+    });
+
+    let error = load_jar_record(
+        &jar,
+        identity,
+        1024,
+        &mut ArchiveBudget::configured(),
+        &token,
+    )
+    .unwrap_err();
+    assert!(error.is::<Cancelled>(), "{error:#}");
+
+    // Both preflights observe it, so no ZIP reader sees the artifact of a cancelled job.
+    let error = preflight_archive(&jar, &mut ArchiveBudget::configured(), &token).unwrap_err();
+    assert!(error.is::<Cancelled>(), "{error:#}");
+    let error =
+        preflight_directory(root.path(), &mut ArchiveBudget::configured(), &token).unwrap_err();
+    assert!(error.is::<Cancelled>(), "{error:#}");
+}
+
+#[test]
+fn the_buffers_of_further_index_workers_grow_with_the_worker_count() {
+    const ENTRY: usize = 1_000;
+    let artifacts = [10_000_u64, 200_000_000, 46];
+    let buffers = |workers| index_workers::extra_worker_bytes(artifacts, workers, ENTRY);
+
+    assert_eq!(buffers(1), Vec::<u64>::new());
+    // The largest artifact stands for the single worker of a serial build; each further
+    // worker adds the buffers of the next largest one.
+    assert_eq!(buffers(2), [10_000 + 217 * 512 + 1_000]);
+    assert_eq!(buffers(3), [10_000 + 217 * 512 + 1_000, 46 + 512 + 1_000]);
+    assert_eq!(buffers(64), buffers(3));
+    // Neither the loaded directory nor the entry count of one JAR grows without bound.
+    let huge = index_workers::extra_worker_bytes([u64::MAX; 2], 2, ENTRY);
+    let entries = crate::config::max_jar_entries() as u64;
+    assert_eq!(
+        huge,
+        [MAX_CENTRAL_DIRECTORY_BYTES + 65_557 + entries * 512 + 1_000]
+    );
+}
+
+#[test]
+fn index_workers_keep_item_order_and_report_the_first_failing_item() {
+    let items = (0..64).collect::<Vec<usize>>();
+    let token = CancellationToken::new();
+
+    let doubled = index_workers::map_in_order(&items, 4, &token, |item| Ok(item * 2)).unwrap();
+    assert_eq!(
+        doubled,
+        items.iter().map(|item| item * 2).collect::<Vec<_>>()
+    );
+
+    let error = index_workers::map_in_order(&items, 4, &token, |&item| {
+        if item == 7 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            bail!("item 7");
+        }
+        if item == 40 {
+            bail!("item 40");
+        }
+        Ok(item)
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "item 7");
+
+    token.cancel();
+    let error = index_workers::map_in_order(&items, 4, &token, |&item| Ok(item)).unwrap_err();
+    assert!(error.is::<Cancelled>(), "{error:#}");
+}
+
+#[test]
+fn the_index_workers_of_one_build_charge_the_same_limits() {
+    let build = ArchiveLimits {
+        entries: 3,
+        ..ArchiveLimits::configured()
+    }
+    .budget();
+    let (mut first, mut second) = (build.for_jar(), build.for_jar());
+    first.reserve(10).unwrap();
+    second.reserve(10).unwrap();
+    first.reserve(10).unwrap();
+    let error = second.reserve(10).unwrap_err().to_string();
+    assert!(error.contains("MAX_INDEX_ENTRIES"), "{error}");
+    assert_eq!((first.charged.entries, second.charged.entries), (2, 1));
+
+    const ENTRIES: usize = 100;
+    const SIZE: usize = 64 * 1024;
+    let total = (ENTRIES * SIZE) as u64;
+    let root = TempDir::new().unwrap();
+    let jar = root.path().join("org/example/demo/1.0/demo-1.0.jar");
+    write_shared_stream_jar(&jar, ENTRIES, SIZE);
+    // Four archives inflate one byte more than the build may.
+    let build = ArchiveLimits {
+        inflated: 4 * total - 1,
+        ..ArchiveLimits::configured()
+    }
+    .budget();
+    let cancel = CancellationToken::new();
+    let error = index_workers::map_in_order(&[(); 4], 4, &cancel, |()| {
+        load_jar_record(&jar, demo_identity(), SIZE, &mut build.for_jar(), &cancel)
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "archive/index resource limit exceeded: MAX_INDEX_INFLATED_BYTES in demo-1.0.jar"
+    );
 }
