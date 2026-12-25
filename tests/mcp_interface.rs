@@ -2424,6 +2424,8 @@ async fn untrusted_project_paths_share_one_error_whatever_they_name() -> Result<
         .connect_with_limits(&[("MAVEN_TRUSTED_PROJECT_DIRECTORIES", &trusted_value)])
         .await?;
     let inspect = |path: PathBuf| json!({ "project_path": path.display().to_string() });
+    let search =
+        |path: PathBuf| json!({ "project_path": path.display().to_string(), "query": "Helper" });
 
     for accepted in [
         "projects/fixture-project",
@@ -2436,6 +2438,7 @@ async fn untrusted_project_paths_share_one_error_whatever_they_name() -> Result<
         )
         .await?;
         assert_eq!(project["artifact_id"], "fixture-project", "{accepted}");
+        call(&client, "search_classes", search(trusted.join(accepted))).await?;
     }
     let no_pom = call_error(
         &client,
@@ -2456,7 +2459,9 @@ async fn untrusted_project_paths_share_one_error_whatever_they_name() -> Result<
             && expected.contains("MAVEN_TRUSTED_PROJECT_DIRECTORIES"),
         "{expected}"
     );
+    assert_no_secret_or_host_path(&Value::String(expected.clone()), &base);
     for rejected in [
+        "nested-evil/project",
         "nested-evil/empty",
         "nested-evil/file",
         "nested-evil/missing",
@@ -2469,14 +2474,154 @@ async fn untrusted_project_paths_share_one_error_whatever_they_name() -> Result<
         "nested-evil/empty/../../nested/projects/fixture-project",
         "nested-evil/missing/../../nested/projects/fixture-project",
     ] {
-        let error = call_error(
-            &client,
-            "inspect_maven_project",
-            inspect(base.join(rejected)),
-        )
-        .await;
-        assert_eq!(error, expected, "{rejected}");
+        for (tool, request) in [
+            ("inspect_maven_project", inspect(base.join(rejected))),
+            ("search_classes", search(base.join(rejected))),
+        ] {
+            let error = call_error(&client, tool, request).await;
+            assert_eq!(error, expected, "{tool}: {rejected}");
+        }
     }
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrapper_symlinked_outside_the_project_is_never_started() -> Result<()> {
+    let (_server, client, project_path) = project_client().await?;
+    let project = Path::new(&project_path);
+    let outside = tempfile::TempDir::new()?;
+    let outside_path = outside.path().canonicalize()?;
+    std::fs::write(
+        project.join("mvnw"),
+        format!("#!/bin/sh\n: > child-started\nprintf '%s\\n' '{SECRET_MARKER}'\n"),
+    )?;
+    support::move_behind_outward_symlink(project, "mvnw", &outside_path)?;
+
+    // Inspection starts nothing, so it only has to keep the link target to itself.
+    let inspected = call(
+        &client,
+        "inspect_maven_project",
+        json!({ "project_path": project_path }),
+    )
+    .await?;
+    assert_no_secret_or_host_path(&inspected, &outside_path);
+
+    for (tool, request) in [
+        (
+            "run_maven",
+            json!({ "project_path": project_path, "arguments": ["validate"] }),
+        ),
+        (
+            "run_maven_lifecycle",
+            json!({ "project_path": project_path, "phase": "compile" }),
+        ),
+        (
+            "run_maven_test",
+            json!({ "project_path": project_path, "test_class": "org.example.FooTest" }),
+        ),
+    ] {
+        let refused = call(&client, tool, request).await?;
+        assert!(
+            refused
+                .to_string()
+                .contains("Maven wrapper escaped the configured project root"),
+            "{tool}: {refused}"
+        );
+        assert_no_secret_or_host_path(&refused, &outside_path);
+    }
+    let index = call_error(
+        &client,
+        "search_classes",
+        json!({ "project_path": project_path, "query": "Helper" }),
+    )
+    .await;
+    assert!(
+        index.contains("Maven wrapper escaped the configured project root"),
+        "{index}"
+    );
+    assert_no_secret_or_host_path(&Value::String(index), &outside_path);
+    assert!(!project.join("child-started").exists());
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_surefire_report_directory_symlinked_outside_the_project_is_not_read() -> Result<()> {
+    let (_server, client, project_path) = project_client().await?;
+    let project = Path::new(&project_path);
+    let outside = tempfile::TempDir::new()?;
+    let outside_path = outside.path().canonicalize()?;
+    std::fs::create_dir_all(project.join("target/surefire-reports"))?;
+    support::move_behind_outward_symlink(project, "target/surefire-reports", &outside_path)?;
+    // The fixture wrapper writes its report through the link, so the run itself updates it.
+    let request = json!({ "project_path": project_path, "test_class": "org.example.FooTest" });
+
+    let tested = call(&client, "run_maven_test", request).await?;
+
+    assert!(
+        outside_path
+            .join("surefire-reports/TEST-org.example.FooTest.xml")
+            .is_file()
+    );
+    assert_eq!(tested["report_status"], "missing", "{tested}");
+    assert!(tested["tests_executed"].is_null(), "{tested}");
+    assert_no_secret_or_host_path(&tested, &outside_path);
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_jacoco_report_symlinked_outside_the_project_is_not_read() -> Result<()> {
+    let (_server, client, project_path) = project_client().await?;
+    let project = Path::new(&project_path);
+    let outside = tempfile::TempDir::new()?;
+    let outside_path = outside.path().canonicalize()?;
+    let report = "target/site/jacoco/jacoco.xml";
+    std::fs::write(
+        project.join(report),
+        format!(
+            r#"<report><package name="{SECRET_MARKER}"><class name="{SECRET_MARKER}/Outside"><counter type="LINE" missed="7" covered="3"/></class></package><counter type="LINE" missed="7" covered="3"/></report>"#
+        ),
+    )?;
+    support::move_behind_outward_symlink(project, report, &outside_path)?;
+
+    for tool in ["get_jacoco_coverage", "get_jacoco_coverage_gaps"] {
+        let coverage = call(&client, tool, json!({ "project_path": project_path })).await?;
+        assert_eq!(coverage["status"], "missing", "{tool}: {coverage}");
+        assert_no_secret_or_host_path(&coverage, &outside_path);
+    }
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_test_source_directory_symlinked_outside_the_project_is_not_listed() -> Result<()> {
+    let (_server, client, project_path) = project_client().await?;
+    let project = Path::new(&project_path);
+    let outside = tempfile::TempDir::new()?;
+    let outside_path = outside.path().canonicalize()?;
+    std::fs::write(
+        project.join(format!(
+            "src/test/java/org/example/{SECRET_MARKER}Test.java"
+        )),
+        "package org.example;",
+    )?;
+    support::move_behind_outward_symlink(project, "src/test/java", &outside_path)?;
+
+    let listed = call(
+        &client,
+        "list_maven_test_classes",
+        json!({ "project_path": project_path }),
+    )
+    .await?;
+
+    assert_eq!(listed["results"], json!([]), "{listed}");
+    assert_no_secret_or_host_path(&listed, &outside_path);
 
     client.cancel().await?;
     Ok(())
