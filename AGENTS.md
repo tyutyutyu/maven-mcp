@@ -159,6 +159,10 @@ agent-specific development rules.
   `README.md`).
 - Searches are case-insensitive, and `limit` is capped by `MAX_RESULTS`. Keep
   result ordering deterministic so snapshots do not become flaky.
+  `search_source` is case-insensitive by default, for substrings and regular
+  expressions alike; its `case_sensitive` flag is the explicit opt-out.
+- A search with an aggregate read budget over several sources JARs gives every JAR
+  a share and passes unused budget on; one large JAR never ends the scan.
 - The root of an MCP `outputSchema` must be an object. The public shape of
   list-like responses is `{ "results": [...] }`; do not restore root-level
   arrays.

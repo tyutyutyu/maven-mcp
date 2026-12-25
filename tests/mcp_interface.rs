@@ -3456,40 +3456,51 @@ async fn source_search_reports_truncated_sources_with_and_without_matches() -> R
         ),
     ])?;
     let project_path = server.project_path().unwrap().display().to_string();
-    let search = |limit: &'static str, query: &'static str| {
+    let search = |limit: &'static str, query: &'static str, case_sensitive: bool| {
         let project_path = project_path.clone();
         let server = &server;
         async move {
             let (client, _) = server
                 .connect_with_limits(&[("MAX_SOURCE_BYTES", limit)])
                 .await?;
-            let result =
-                client
-                    .call_tool(CallToolRequestParams::new("search_source").with_arguments(
-                        arguments(json!({"project_path": project_path, "query": query})),
-                    ))
-                    .await?;
+            let result = client
+                .call_tool(
+                    CallToolRequestParams::new("search_source").with_arguments(arguments(json!({
+                        "project_path": project_path,
+                        "query": query,
+                        "case_sensitive": case_sensitive,
+                    }))),
+                )
+                .await?;
             client.cancel().await?;
             Ok::<_, anyhow::Error>(structured(result))
         }
     };
 
     // Foo.java (57 bytes) and Resource.java (30 bytes) both fit in 64 bytes.
-    let complete = search("64", "no-such-text").await?;
+    let complete = search("64", "no-such-text", false).await?;
     assert_eq!(complete["results"], json!([]));
     assert_eq!(complete["incomplete"], false);
 
     // At 24 bytes Resource.java ends inside "marker", so nothing matches.
-    let after_limit = search("24", "marker").await?;
+    let after_limit = search("24", "marker", false).await?;
     assert_eq!(after_limit["results"], json!([]));
     assert_eq!(after_limit["incomplete"], true);
 
     // A match in a fully read source does not hide the truncated Foo.java.
-    let mixed = search("40", "marker").await?;
+    let mixed = search("40", "marker", false).await?;
     let matches = mixed["results"].as_array().unwrap();
     assert_eq!(matches.len(), 1, "{mixed}");
     assert_eq!(matches[0]["truncated"], false);
+    // The match shares its sources JAR with the truncated Foo.java.
+    assert_eq!(matches[0]["incomplete"], true);
     assert_eq!(mixed["incomplete"], true);
+
+    // Letter case is ignored unless the request asks to match it.
+    let folded = search("64", "MARKER", false).await?;
+    assert_eq!(folded["results"].as_array().unwrap().len(), 1, "{folded}");
+    let exact = search("64", "MARKER", true).await?;
+    assert_eq!(exact["results"], json!([]));
     Ok(())
 }
 

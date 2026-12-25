@@ -131,10 +131,10 @@ scenarios:
 
   - id: scoped-source-regex-search
     title: Regex search in a scoped sources artifact
-    description: Java source can be searched with a regex, with line numbers and bounded context.
+    description: Java source can be searched with a regex that ignores letter case by default, with line numbers and bounded context.
     tool: search_source
     arguments:
-      query: scoped\s*=\s*2
+      query: SCOPED\s*=\s*2
       regex: true
       jar: helper-2.0-sources.jar
       context_lines: 1
@@ -144,6 +144,7 @@ scenarios:
         - entry: org/example/Foo.java
           line: 1
           truncated: false
+          incomplete: false
 
   - id: scoped-classfile-description-without-sources
     title: Class description without a sources JAR

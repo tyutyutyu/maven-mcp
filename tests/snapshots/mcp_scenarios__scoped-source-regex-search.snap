@@ -18,7 +18,8 @@ expression: execution.response
       "entry": "org/example/Foo.java",
       "line": 1,
       "context": "package org.example; public class Foo { int scoped = 2; }",
-      "truncated": false
+      "truncated": false,
+      "incomplete": false
     }
   ],
   "incomplete": false,
