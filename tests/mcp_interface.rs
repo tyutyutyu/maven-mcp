@@ -5247,6 +5247,97 @@ async fn measure_type_hierarchy_search_over_a_wide_and_deep_graph() -> Result<()
     Ok(())
 }
 
+/// Records the cost of the full-scan searches over a 300-JAR classpath. Run with
+/// `cargo test --test mcp_interface --locked measure_full_scan -- --nocapture`.
+#[tokio::test]
+async fn measure_full_scan_searches_over_300_jars() -> Result<()> {
+    const JARS: usize = 300;
+    const CLASSES_PER_JAR: usize = 200;
+    const REPETITIONS: u32 = 3;
+
+    let server = TestServer::start_with_project().await?;
+    let projects = extra_projects(&server, 1)?;
+    let project = projects[0].clone();
+    let classpath = (0..JARS)
+        .map(|jar| {
+            let path = repository_jar(&project, &format!("scan{jar:03}"));
+            let classes = (0..CLASSES_PER_JAR)
+                .map(|class| format!("org/t/scan{jar:03}/Generated{class:03}"))
+                .collect::<Vec<_>>();
+            support::write_class_jar(&path, &classes).map(|()| path)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    support::set_controlled_classpath(&project, &classpath)?;
+    let runtime = tempfile::tempdir()?;
+    let (client, pid) = server
+        .connect_with_limits(&[
+            ("MAVEN_MCP_RUNTIME_DIR", runtime.path().to_str().unwrap()),
+            // The controlled wrapper prints all 300 classpath entries.
+            ("MAX_MAVEN_OUTPUT_BYTES", "1048576"),
+            ("MAX_RESULTS", "100"),
+            UNPAGED,
+        ])
+        .await?;
+    let project_path = project.display().to_string();
+    // The first call builds the project index and is not timed.
+    call(
+        &client,
+        "search_classes",
+        json!({ "project_path": project_path, "query": "Generated000" }),
+    )
+    .await?;
+
+    let measured = [
+        (
+            "class_references",
+            "search_class_references",
+            json!({ "project_path": project_path, "class_name": "java.lang.Object", "direction": "inbound" }),
+            100,
+        ),
+        (
+            "type_hierarchy_no_hit",
+            "search_type_hierarchy",
+            json!({ "project_path": project_path, "type_name": "java.lang.Object", "transitive": true, "jar": "org.t:absent:1.0" }),
+            0,
+        ),
+        (
+            "class_members",
+            "search_class_members",
+            json!({ "project_path": project_path, "query": "value" }),
+            100,
+        ),
+        (
+            "cache_hit_classes",
+            "search_classes",
+            json!({ "project_path": project_path, "query": "Generated000" }),
+            100,
+        ),
+    ];
+    for (label, tool, arguments, expected) in measured {
+        let started = std::time::Instant::now();
+        for _ in 0..REPETITIONS {
+            let found = call(&client, tool, arguments.clone()).await?;
+            assert_eq!(
+                found["results"].as_array().unwrap().len(),
+                expected,
+                "{label}"
+            );
+        }
+        let elapsed = started.elapsed() / REPETITIONS;
+        let status = runtime_status(runtime.path(), pid)?;
+        eprintln!(
+            "MEASUREMENT full_scan search={label} jars={JARS} classes={} repetitions={REPETITIONS} \
+             search_ms={:.1} rss_bytes={} peak_rss_bytes={}",
+            JARS * CLASSES_PER_JAR,
+            elapsed.as_secs_f64() * 1000.0,
+            status["memory"]["rss_bytes"],
+            status["memory"]["peak_rss_bytes"],
+        );
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
 const LIGHT_REQUEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn wait_for_file(path: &Path) -> Result<()> {
@@ -5657,7 +5748,50 @@ async fn a_run_with_more_reports_than_the_limit_tells_the_client() -> Result<()>
 }
 
 #[tokio::test]
-async fn warm_index_validation_runs_as_heavy_work() -> Result<()> {
+async fn a_cache_hit_class_search_does_not_wait_for_running_member_scans() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = extra_projects(&server, 1)?.remove(0);
+    let gamma = repository_jar(&project, "gamma");
+    support::write_class_jar(&gamma, &class_list(&["org/t/GammaOne"]))?;
+    support::set_controlled_classpath(&project, std::slice::from_ref(&gamma))?;
+    let (client, pid) = server
+        .connect_with_limits(&[("MAX_HEAVY_JOBS", "2")])
+        .await?;
+    let expected = names(&["org.t.GammaOne"]);
+    assert_eq!(class_names(&client, &project, "One").await?, expected);
+
+    // Both member scans pass the cache validation, which only reads file metadata, and then
+    // wait inside their heavy job for the JAR they cannot open yet.
+    let blocked = support::block_opens(&gamma).await?;
+    let mut scans = Vec::new();
+    for _ in 0..2 {
+        let peer = client.peer().clone();
+        let request = CallToolRequestParams::new("search_class_members").with_arguments(arguments(
+            json!({ "project_path": project.display().to_string(), "query": "value" }),
+        ));
+        scans.push(tokio::spawn(async move { peer.call_tool(request).await }));
+    }
+    support::wait_for_blocked_openers(pid, 2).await?;
+
+    let found = within_budget(
+        "the cache-hit class search",
+        class_names(&client, &project, "One"),
+    )
+    .await??;
+    assert_eq!(found, expected);
+    assert!(scans.iter().all(|scan| !scan.is_finished()));
+
+    drop(blocked);
+    for scan in scans {
+        let result = structured(within_budget("search_class_members", scan).await???);
+        assert_eq!(result["results"][0]["class_name"], "org.t.GammaOne");
+    }
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn warm_index_validation_does_not_wait_for_heavy_work() -> Result<()> {
     let server = TestServer::start_with_project().await?;
     let projects = extra_projects(&server, 2)?;
     let blocked = support::install_blocked_classpath(&projects[0])?;
@@ -5680,9 +5814,17 @@ async fn warm_index_validation_runs_as_heavy_work() -> Result<()> {
 
     let running = spawn_search(&client, &projects[0]).await?;
     support::wait_for_blocked_fifo_readers(pid, 1).await?;
-    // The warm request must validate its cached index in the pool, so it waits in the queue.
-    let validating = spawn_search(&client, warm).await?;
-    within_budget("tools/list", client.list_tools(None)).await??;
+    // The only heavy slot is taken, yet the cached index is validated and searched.
+    let found = within_budget("the warm search", class_names(&client, warm, "One")).await??;
+    assert_eq!(found, names(&["org.t.GammaOne"]));
+    assert!(!running.is_finished());
+
+    // The validation still sees a changed artifact; the rebuild it causes is heavy work and
+    // waits in the only queue slot, so a further heavy job is rejected.
+    support::write_class_jar(&gamma, &class_list(&["org/t/GammaOne", "org/t/FreshOne"]))?;
+    let rebuilding = spawn_search(&client, warm).await?;
+    settle().await;
+    assert!(!rebuilding.is_finished());
     let rejected = within_budget(
         "the overloaded request",
         call_error(
@@ -5693,14 +5835,10 @@ async fn warm_index_validation_runs_as_heavy_work() -> Result<()> {
     )
     .await?;
     assert!(rejected.contains("overloaded"), "{rejected}");
-    let tools = within_budget("tools/list", client.list_tools(None)).await??;
-    assert!(!tools.tools.is_empty());
 
-    // An artifact that changes while the validation waits is seen by that validation.
-    support::write_class_jar(&gamma, &class_list(&["org/t/GammaOne", "org/t/FreshOne"]))?;
     blocked.release().await?;
     running.await??;
-    let found = tokio::time::timeout(std::time::Duration::from_secs(10), validating).await???;
+    let found = tokio::time::timeout(std::time::Duration::from_secs(10), rebuilding).await???;
     let found = found["results"]
         .as_array()
         .unwrap()

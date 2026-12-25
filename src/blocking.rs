@@ -110,7 +110,7 @@ struct Slots {
     shutdown: CancellationToken,
 }
 
-/// The shared pool of heavy jobs of one server.
+/// A bounded pool of blocking jobs of one server: the heavy jobs, or the short ones.
 #[derive(Debug, Clone)]
 pub struct HeavyWork {
     slots: Arc<Slots>,
@@ -126,6 +126,15 @@ impl HeavyWork {
                 shutdown: CancellationToken::new(),
             }),
         }
+    }
+
+    /// A pool for short jobs that must not wait behind heavy ones: at most `running` run at
+    /// once, further jobs wait without occupying a thread, and none is rejected.
+    pub fn without_queue_limit(running: usize) -> Self {
+        Self::new(HeavyWorkLimits {
+            running,
+            queued: Semaphore::MAX_PERMITS.saturating_sub(running),
+        })
     }
 
     pub fn limits(&self) -> HeavyWorkLimits {

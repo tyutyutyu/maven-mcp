@@ -153,16 +153,20 @@ fn observable(index: &MavenIndex) -> String {
         index.class_source("org.libs.BaseKt", None, None).unwrap(),
         index.stats(),
         index.search_classes("", None),
-        index.search_type_hierarchy("org.libs.Base", true, None, None),
-        index.search_class_references(
-            "org.libs.Base",
-            ReferenceDirection::Inbound,
-            None,
-            None,
-            None,
-            None,
-            None
-        ),
+        index
+            .search_type_hierarchy("org.libs.Base", true, None, None)
+            .unwrap(),
+        index
+            .search_class_references(
+                "org.libs.Base",
+                ReferenceDirection::Inbound,
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .unwrap(),
         index.search_providers(None, None, None, None, None),
     )
 }

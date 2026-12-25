@@ -880,16 +880,20 @@ not retained. Evicting a runner also forgets that project's last focused-test
 failures. The sizes are estimates of retained heap, not allocator measurements;
 `maven-mcp stats` reports them next to the process RSS.
 
-Index builds, the validation of a cached index against its classpath artifacts,
-and every tool that reads indexes, JARs or other local files run as bounded heavy
-jobs on blocking threads, so a long build or search never occupies the async
-runtime that answers `initialize`, `tools/list` and the light project inspection
-tools. At most `MAX_HEAVY_JOBS` jobs run and `MAX_QUEUED_HEAVY_JOBS`
-more wait for a slot; a job that finds both full fails at once with an
-"overloaded" MCP error naming both variables instead of growing a queue, and the
-request can be retried. Cancelling a request, EOF, SIGINT or SIGTERM cancels the
-job: long loops of the index build and of the source/content searches stop at
-their next checkpoint, a cancelled build is never published to the cache, and a
+Index builds and the tools that search indexes or read JARs and other local files
+run as bounded heavy jobs on blocking threads, so a long build or search never
+occupies the async runtime that answers `initialize`, `tools/list` and the light
+project inspection tools. At most `MAX_HEAVY_JOBS` jobs run and
+`MAX_QUEUED_HEAVY_JOBS` more wait for a slot; a job that finds both full fails at
+once with an "overloaded" MCP error naming both variables instead of growing a
+queue, and the request can be retried. Short work does not use these slots: the
+validation of a cached index against its classpath artifacts and the in-memory
+class name lookup of `search_classes` run on a separate pool of four threads, so
+`search_classes` on a cached index answers while long scans and builds occupy
+every heavy slot. Cancelling a request, EOF, SIGINT or SIGTERM cancels the job:
+long loops of the index build and of the source, content, class member, type
+hierarchy and class reference searches stop at their next checkpoint, which frees
+the slot, a cancelled build is never published to the cache, and a
 job that cannot be interrupted (for example one blocked in a system call) keeps
 its slot until it returns, but never delays shutdown by more than a couple of
 seconds. A retry of a cancelled index build waits until that build's blocking
@@ -2364,7 +2368,7 @@ Surefire and Failsafe reports follow the report-error contract in
 | XML aggregate bytes / files | `67108864` / `4096` (fixed) | One shared budget per module-discovery or JaCoCo operation, and one per test report set (Surefire or Failsafe) of a run. Report files beyond 4096 are skipped, oldest first, and reported as `incomplete`; see [Report fields](#report-fields). Module traversal also has a depth limit of 128. |
 | `MAX_PROJECT_INDEXES` | `4` | Maximum number of canonical project roots whose index is retained in the in-process project-index cache; the number of retained project runners is four times this value. |
 | `MAX_PROJECT_INDEX_BYTES` | `1073741824` | Budget for the estimated retained memory of cached runners, indexes and running index builds together. Exceeding it evicts least recently used idle entries; a build that cannot fit fails with an error naming this variable. |
-| `MAX_HEAVY_JOBS` | `2` | Maximum number of blocking index, archive and file jobs that run at the same time. |
+| `MAX_HEAVY_JOBS` | `2` | Maximum number of heavy index, archive and file jobs that run at the same time. Cache validation and `search_classes` lookups on a cached index do not count. |
 | `MAX_QUEUED_HEAVY_JOBS` | `16` | Maximum number of further heavy jobs waiting for a running slot. When running and queued slots are all taken, new jobs fail immediately with an "overloaded" MCP error. |
 | `MAX_MCP_RESPONSE_BYTES` | `12288` | Positive byte limit of one complete serialized `tools/call` result. A larger result is returned as a `deferred_result` marker and read with `read_tool_result_page`; see [Oversized results and paging](#oversized-results-and-paging). Startup fails when the value cannot hold a marker or a one-character page. |
 | `MAX_MCP_RESULT_CACHE_BYTES` | `67108864` | Positive byte budget of the in-memory store of oversized results (at most 16, each expiring 300 seconds after it was stored or last read, at most 1800 seconds after it was stored), and the largest serialized result. A result above it fails with an MCP error naming this variable. |

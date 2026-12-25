@@ -26,6 +26,14 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- Cancelling `search_class_members`, `search_type_hierarchy` or
+  `search_class_references` stops the search and frees its `MAX_HEAVY_JOBS` slot
+  instead of letting it run to the end.
+- The validation of a cached project index and `search_classes` on a cached index
+  no longer wait for a heavy-job slot, so they answer while long scans or index
+  builds run.
+- `search_class_references` and `search_type_hierarchy` are faster and allocate
+  memory for the returned results only.
 - The `tail` output of a successful run and the truncated output of a failed run
   contain only whole lines, so they can be shorter than the byte limit, or empty
   when the last line alone exceeds it.

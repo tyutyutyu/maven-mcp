@@ -1049,33 +1049,92 @@ impl BlockedJar {
 /// Number of threads of process `pid` that wait in `open` for the writer of a named pipe.
 #[allow(dead_code)]
 pub fn blocked_fifo_readers(pid: u32) -> Result<usize> {
-    let mut readers = 0;
+    waiting_threads(pid, FIFO_OPEN_WAIT)
+}
+
+/// The kernel wait channel of a FIFO `open` without a partner.
+const FIFO_OPEN_WAIT: &str = "wait_for_partner";
+
+/// Number of threads of process `pid` that sleep in the kernel wait channel `channel`.
+fn waiting_threads(pid: u32, channel: &str) -> Result<usize> {
+    let mut waiting = 0;
     for task in std::fs::read_dir(format!("/proc/{pid}/task"))? {
-        // The kernel reports the wait of a FIFO `open` without a partner as this channel.
         if std::fs::read_to_string(task?.path().join("wchan"))
-            .is_ok_and(|channel| channel.trim() == "wait_for_partner")
+            .is_ok_and(|current| current.trim() == channel)
         {
-            readers += 1;
+            waiting += 1;
         }
     }
-    Ok(readers)
+    Ok(waiting)
+}
+
+async fn wait_for_waiting_threads(pid: u32, channel: &str, count: usize) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + BLOCKED_JAR_DEADLINE;
+    loop {
+        let waiting = waiting_threads(pid, channel)?;
+        if waiting >= count {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "{waiting} of {count} server threads wait in {channel}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Waits until `count` threads of process `pid` are blocked opening a [`BlockedJar`].
 #[allow(dead_code)]
 pub async fn wait_for_blocked_fifo_readers(pid: u32, count: usize) -> Result<()> {
+    wait_for_waiting_threads(pid, FIFO_OPEN_WAIT, count).await
+}
+
+/// A write lease on a file: until it is dropped, every other process that opens the file
+/// waits in `open`, while reading its metadata stays possible. The kernel breaks the lease
+/// after `/proc/sys/fs/lease-break-time` seconds (45 by default).
+#[allow(dead_code)]
+pub struct BlockedOpens(#[allow(dead_code)] std::fs::File);
+
+/// Takes a [`BlockedOpens`] lease on `path`, which no process may have open meanwhile.
+#[allow(dead_code)]
+pub async fn block_opens(path: &Path) -> Result<BlockedOpens> {
+    use std::os::fd::AsRawFd;
+
+    // A process that opens the leased file signals the holder with SIGIO, whose default
+    // action would end the test process.
+    // SAFETY: ignoring a signal installs no handler code.
+    unsafe {
+        nix::sys::signal::signal(
+            nix::sys::signal::Signal::SIGIO,
+            nix::sys::signal::SigHandler::SigIgn,
+        )
+    }?;
+    let file = std::fs::File::open(path)?;
     let deadline = tokio::time::Instant::now() + BLOCKED_JAR_DEADLINE;
     loop {
-        let readers = blocked_fifo_readers(pid)?;
-        if readers >= count {
-            return Ok(());
+        // SAFETY: `file` owns the descriptor, and F_SETLEASE takes an integer argument.
+        let status = unsafe {
+            nix::libc::fcntl(file.as_raw_fd(), nix::libc::F_SETLEASE, nix::libc::F_WRLCK)
+        };
+        if status == 0 {
+            return Ok(BlockedOpens(file));
         }
+        // A child forked by a concurrent test may hold the writing descriptor until it execs.
+        let error = std::io::Error::last_os_error();
         anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "{readers} of {count} index workers blocked on the JAR pipe"
+            error.kind() == std::io::ErrorKind::WouldBlock
+                && tokio::time::Instant::now() < deadline,
+            "cannot lease {}: {error}",
+            path.display()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// Waits until `count` threads of process `pid` are blocked opening a [`BlockedOpens`] file.
+#[allow(dead_code)]
+pub async fn wait_for_blocked_openers(pid: u32, count: usize) -> Result<()> {
+    wait_for_waiting_threads(pid, "__break_lease", count).await
 }
 
 /// Opens the named pipe `path` for writing as soon as a reader has it open, without ever

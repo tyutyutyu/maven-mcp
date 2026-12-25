@@ -68,6 +68,8 @@ const MAX_INDEX_BUILD_ATTEMPTS: usize = 4;
 /// Runner entries retained per allowed project index; runners carry the last focused-test
 /// state, so they outlive their indexes.
 const RUNNERS_PER_INDEX: usize = 4;
+/// Short blocking jobs that run at the same time, apart from `MAX_HEAVY_JOBS`.
+const RUNNING_LIGHT_JOBS: usize = 4;
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Results<T> {
     pub results: Vec<T>,
@@ -585,6 +587,8 @@ pub struct MavenMcpServer {
     config: Config,
     execution_permit: Arc<Semaphore>,
     heavy_work: HeavyWork,
+    /// Cache validation and in-memory class name search, apart from the heavy jobs.
+    light_work: HeavyWork,
     projects: Arc<Mutex<ProjectCache>>,
     /// The on-disk index cache shared with other processes, unless disabled.
     index_cache: Option<Arc<PersistentIndexCache>>,
@@ -691,6 +695,7 @@ impl MavenMcpServer {
             config,
             execution_permit: Arc::new(Semaphore::new(1)),
             heavy_work,
+            light_work: HeavyWork::without_queue_limit(RUNNING_LIGHT_JOBS),
             projects: Arc::new(Mutex::new(projects)),
             index_cache,
             runtime_status,
@@ -782,6 +787,7 @@ impl MavenMcpServer {
     /// the server stops.
     pub fn shutdown(&self) {
         self.heavy_work.shutdown();
+        self.light_work.shutdown();
         if let Some(status) = &self.runtime_status {
             status.close();
         }
@@ -795,6 +801,15 @@ impl MavenMcpServer {
         T: Send + 'static,
     {
         self.heavy_work.run(work).await.map_err(heavy_work_error)
+    }
+
+    /// Runs short blocking work, which must not wait behind long scans and builds.
+    async fn light_blocking<T, F>(&self, work: F) -> Result<T, ErrorData>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.light_work.run(work).await.map_err(heavy_work_error)
     }
 
     /// Resolves the project's index and evaluates `work` on it as a heavy job.
@@ -927,11 +942,11 @@ impl MavenMcpServer {
                 .lookup_index(&root, &snapshot.fingerprint);
             match lookup {
                 IndexLookup::Cached { entry, generation } => {
-                    // Validation stats every stamped artifact and class-directory file, so it
-                    // is heavy work too.
+                    // Validation stats every stamped artifact and class-directory file: it
+                    // blocks, but is short, so it never waits for a heavy slot.
                     let checked = Arc::clone(&entry);
                     if self
-                        .blocking(move || checked.artifacts_are_current())
+                        .light_blocking(move || checked.artifacts_are_current())
                         .await?
                     {
                         tracing::debug!(generation, "project index cache hit");
@@ -1908,13 +1923,12 @@ impl MavenMcpServer {
         &self,
         Parameters(request): Parameters<SearchRequest>,
     ) -> Result<Json<Results<ClassLocation>>, ErrorData> {
-        Ok(Json(
-            self.query(request.project_path.clone(), move |index| {
-                index.search_classes(&request.query, request.limit)
-            })
-            .await?
-            .into(),
-        ))
+        // An in-memory name lookup: a cached index answers it without a heavy slot.
+        let index = self.index_for(&request.project_path).await?;
+        let found = self
+            .light_blocking(move || index.search_classes(&request.query, request.limit))
+            .await?;
+        Ok(Json(found.into()))
     }
 
     #[tool(
@@ -2197,18 +2211,17 @@ impl MavenMcpServer {
         &self,
         Parameters(request): Parameters<TypeHierarchyRequest>,
     ) -> Result<Json<Results<TypeHierarchyMatch>>, ErrorData> {
-        Ok(Json(
-            self.query(request.project_path.clone(), move |index| {
-                index.search_type_hierarchy(
-                    &request.type_name,
-                    request.transitive,
-                    request.jar.as_deref(),
-                    request.limit,
-                )
-            })
-            .await?
-            .into(),
-        ))
+        self.query(request.project_path.clone(), move |index| {
+            index.search_type_hierarchy(
+                &request.type_name,
+                request.transitive,
+                request.jar.as_deref(),
+                request.limit,
+            )
+        })
+        .await?
+        .map(|matches| Json(matches.into()))
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
     }
 
     #[tool(
@@ -2291,21 +2304,20 @@ impl MavenMcpServer {
         &self,
         Parameters(request): Parameters<ClassReferenceRequest>,
     ) -> Result<Json<Results<ClassReference>>, ErrorData> {
-        Ok(Json(
-            self.query(request.project_path.clone(), move |index| {
-                index.search_class_references(
-                    &request.class_name,
-                    request.direction,
-                    request.kind,
-                    request.member_name.as_deref(),
-                    request.descriptor.as_deref(),
-                    request.jar.as_deref(),
-                    request.limit,
-                )
-            })
-            .await?
-            .into(),
-        ))
+        self.query(request.project_path.clone(), move |index| {
+            index.search_class_references(
+                &request.class_name,
+                request.direction,
+                request.kind,
+                request.member_name.as_deref(),
+                request.descriptor.as_deref(),
+                request.jar.as_deref(),
+                request.limit,
+            )
+        })
+        .await?
+        .map(|matches| Json(matches.into()))
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
     }
 
     #[tool(
