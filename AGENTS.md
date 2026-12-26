@@ -244,11 +244,14 @@ Java-selection flag are:
   Separate limit for Maven stdout and stderr.
 - `MAVEN_TIMEOUT_SECONDS`, default: `300`; must be a positive integer. Maximum
   runtime of one Maven child process.
-- `MAVEN_EXECUTABLE`, optional absolute path of the Maven binary; required only when
-  the project has no valid executable Maven Wrapper.
+- `MAVEN_EXECUTABLE`, optional absolute path of an executable Maven binary,
+  checked at startup; required only when the project has no Maven Wrapper (`mvnw`
+  with `.mvn/wrapper/maven-wrapper.properties`). A wrapper without the executable
+  bit is an error, never a fallback to this binary.
 - `MAVEN_EXECUTION_REPO_PATH`, optional existing writable Maven local repository
   for Maven execution and exact artifact inspection (artifact inspection
-  otherwise reads `$HOME/.m2/repository`).
+  otherwise reads `$HOME/.m2/repository`), given as an absolute path and checked
+  at startup.
 - `MAVEN_EXECUTION_NETWORK`, default `false`; when `true`, Maven-backed tools omit
   `--offline` and the Maven Wrapper may download its distribution.
 - `MAVEN_ALLOW_ARBITRARY_EXECUTION`, default `false`; `true`, `false`, `1` or `0`.

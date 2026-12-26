@@ -62,6 +62,17 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- **Breaking:** the server now checks `MAVEN_EXECUTABLE` and
+  `MAVEN_EXECUTION_REPO_PATH` at startup and stops with a message that names the
+  variable, also when no project needs it. `MAVEN_EXECUTABLE` must be the
+  absolute path of an executable file, and `MAVEN_EXECUTION_REPO_PATH` the
+  absolute path of an existing, writable directory. Correct the value or remove
+  the variable; a relative repository path, which was accepted before, must
+  become absolute.
+- **Breaking:** a project whose `mvnw` lacks the executable bit, with
+  `.mvn/wrapper/maven-wrapper.properties` present, now fails with an error that
+  asks for `chmod +x mvnw`, instead of silently running `MAVEN_EXECUTABLE`,
+  which may be another Maven version. Run `chmod +x mvnw`.
 - **Breaking:** an archive limit violation (such as `MAX_JAR_ENTRIES` or
   `MAX_JAR_INFLATED_BYTES`, or an entry larger than its declared size) is now a
   JSON-RPC invalid-params error (`-32602`) instead of an internal error
@@ -118,6 +129,8 @@ becomes the GitHub Release notes.
 
 ### Added
 
+- `inspect_maven_project` reports `maven_executable_kind`: `wrapper` when the
+  project's Maven Wrapper runs, `configured` when `MAVEN_EXECUTABLE` does.
 - `MAX_JAR_INFLATED_BYTES` (default 2 GiB) and `MAX_INDEX_INFLATED_BYTES`
   (default 8 GiB) bound the bytes decompressed from one archive and by one
   project-index build or `compare_artifact_api` call.

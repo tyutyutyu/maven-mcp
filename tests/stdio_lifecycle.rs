@@ -92,6 +92,56 @@ async fn an_index_worker_count_outside_its_range_stops_startup() -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_unusable_maven_setting_stops_startup_before_initialize() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let plain = root.path().join("mvn");
+    std::fs::write(&plain, "#!/bin/sh\n")?;
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644))?;
+    let absent = root.path().join("absent");
+    let relative = Path::new("relative");
+    for (name, value, reason) in [
+        ("MAVEN_EXECUTABLE", relative, "must be an absolute path"),
+        ("MAVEN_EXECUTABLE", &absent, "must name an existing file"),
+        ("MAVEN_EXECUTABLE", &plain, "is not executable"),
+        (
+            "MAVEN_EXECUTION_REPO_PATH",
+            relative,
+            "must be an absolute path",
+        ),
+        (
+            "MAVEN_EXECUTION_REPO_PATH",
+            &absent,
+            "must name an existing directory",
+        ),
+        ("MAVEN_EXECUTION_REPO_PATH", &plain, "must name a directory"),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_maven-mcp"))
+            .env("MAVEN_MCP_INDEX_CACHE", "false")
+            .env_remove("MAVEN_EXECUTABLE")
+            .env_remove("MAVEN_EXECUTION_REPO_PATH")
+            .env(name, value)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        // Held open, so only the configuration can stop the server.
+        let _stdin = child.stdin.take().context("missing child stdin")?;
+        let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .with_context(|| format!("{name}={value:?} did not stop the server"))??;
+        assert!(!output.status.success(), "{name}={value:?} was accepted");
+        assert!(output.stdout.is_empty(), "{name}={value:?} wrote to stdout");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("{name} {reason}")),
+            "{name}={value:?}: {stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn stats_cli_reports_empty_runtime_as_successful_json() -> Result<()> {
     let runtime = tempfile::tempdir()?;
     let output = Command::new(env!("CARGO_BIN_EXE_maven-mcp"))

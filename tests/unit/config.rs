@@ -247,3 +247,85 @@ fn invalid_child_environment_settings_name_the_variable() {
         }
     }
 }
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn a_maven_executable_must_be_an_absolute_executable_file() {
+    let root = TempDir::new().unwrap();
+    let executable = root.path().join("mvn");
+    let plain = root.path().join("plain");
+    for (path, mode) in [(&executable, 0o755), (&plain, 0o644)] {
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        set_mode(path, mode);
+    }
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&executable, &link).unwrap();
+
+    for accepted in [&executable, &link] {
+        assert_eq!(
+            &parse_maven_executable(accepted.into()).unwrap(),
+            accepted,
+            "the configured spelling is kept"
+        );
+    }
+    for (value, reason) in [
+        (PathBuf::new(), "must be an absolute path"),
+        (PathBuf::from("mvn"), "must be an absolute path"),
+        (root.path().join("absent"), "must name an existing file"),
+        (root.path().to_owned(), "must name a file"),
+        (plain, "is not executable; run `chmod +x`"),
+    ] {
+        let error = parse_maven_executable(value.clone().into()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.starts_with("MAVEN_EXECUTABLE ") && message.contains(reason),
+            "{value:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn an_execution_repository_must_be_an_absolute_writable_directory() {
+    let root = TempDir::new().unwrap();
+    let file = root.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let read_only = root.path().join("read-only");
+    std::fs::create_dir(&read_only).unwrap();
+    set_mode(&read_only, 0o555);
+
+    assert_eq!(
+        parse_execution_repository(root.path().into()).unwrap(),
+        root.path()
+    );
+    assert_eq!(
+        std::fs::read_dir(root.path()).unwrap().count(),
+        2,
+        "the check creates nothing"
+    );
+    let mut rejected = vec![
+        (PathBuf::new(), "must be an absolute path"),
+        (PathBuf::from("repository"), "must be an absolute path"),
+        (
+            root.path().join("absent"),
+            "must name an existing directory",
+        ),
+        (file, "must name a directory"),
+    ];
+    // A privileged user may write the directory despite its mode.
+    if access(&read_only, AccessFlags::W_OK).is_err() {
+        rejected.push((read_only.clone(), "must be a writable directory"));
+    }
+    for (value, reason) in rejected {
+        let error = parse_execution_repository(value.clone().into()).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.starts_with("MAVEN_EXECUTION_REPO_PATH ") && message.contains(reason),
+            "{value:?}: {message}"
+        );
+    }
+    set_mode(&read_only, 0o755);
+}
