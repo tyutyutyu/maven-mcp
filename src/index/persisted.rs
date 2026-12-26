@@ -7,7 +7,7 @@
 //! stored entry names with the same multi-release rule a fresh build uses.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
@@ -19,11 +19,20 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use super::{
-    ArchiveBudget, ArchiveLimit, ClassReferenceKind, FactStringId, IndexedClassFacts,
-    IndexedProvider, IndexedReference, IndexedTypeParent, JarIdentity, JarRecord,
+    ArchiveBudget, ArchiveLimit, BuildMemory, ClassReferenceKind, FactStringId, IndexedClassFacts,
+    IndexedProvider, IndexedReference, IndexedTypeParent, JarIdentity, JarRecord, MavenIndex,
     ProviderDescriptorKind, TypeRelation, class_name_from_entry, effective_class_entries,
+    memory::{self, Claim},
 };
-use crate::index_cache::{decode_payload, encode_payload};
+use crate::{
+    blocking::Cancelled,
+    index_cache::{FNV_OFFSET, decode_payload, encode_payload, fnv1a},
+};
+
+/// Bytes of the uncompressed header of a record payload, before the compressed record: the
+/// digest of what the record was derived from, then the bytes to claim before decoding it,
+/// both little-endian.
+const HEADER_BYTES: usize = 16;
 
 /// Files modified this recently may still change without a visible stamp change (coarse
 /// filesystem clocks), so records and manifests that depend on them are not persisted.
@@ -34,7 +43,67 @@ pub trait PersistedRecords {
     fn load(&self, path: &Path) -> Option<Vec<u8>>;
 }
 
-/// A freshly built record that may be written to the on-disk cache.
+/// A freshly read artifact whose record may be encoded and written to the on-disk cache.
+#[derive(Debug, Clone)]
+pub struct FreshRecord {
+    path: PathBuf,
+    validity: ArtifactValidity,
+    preflight: PreflightCharge,
+}
+
+impl FreshRecord {
+    /// `None` when the record must not be persisted because an input was modified too
+    /// recently before it was read.
+    pub(super) fn settled(
+        path: &Path,
+        validity: ArtifactValidity,
+        preflight: PreflightCharge,
+    ) -> Option<Self> {
+        validity.is_settled().then(|| Self {
+            path: path.to_owned(),
+            validity,
+            preflight,
+        })
+    }
+}
+
+impl MavenIndex {
+    /// Encodes the records of `fresh`, which the build of this index returned, for the on-disk
+    /// cache. `hold` accounts each compressed payload that is about to be retained; a payload
+    /// it refuses is dropped, so that artifact is not persisted.
+    pub fn persistable_records(
+        &self,
+        fresh: &[FreshRecord],
+        mut hold: impl FnMut(u64) -> bool,
+    ) -> Result<Vec<PersistableRecord>, Cancelled> {
+        let jars = self
+            .jars
+            .iter()
+            .map(|jar| (jar.path.as_path(), jar))
+            .collect::<HashMap<_, _>>();
+        let mut records = Vec::with_capacity(fresh.len());
+        for artifact in fresh {
+            crate::blocking::checkpoint()?;
+            let Some(jar) = jars.get(artifact.path.as_path()) else {
+                continue;
+            };
+            let persistable = persistable(
+                jar,
+                artifact.validity.clone(),
+                artifact.preflight,
+                self.max_source_bytes,
+            );
+            if let Some(record) = persistable
+                && hold(record.payload.len() as u64)
+            {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+}
+
+/// An encoded record that is written to the on-disk cache.
 #[derive(Debug, Clone)]
 pub struct PersistableRecord {
     pub path: PathBuf,
@@ -193,17 +262,43 @@ struct StoredRecord {
     skipped_oversized_classes: usize,
 }
 
-/// Encodes a freshly built record; `None` when it must not be persisted because an input
-/// was modified too recently or the record cannot be encoded.
-pub(super) fn persistable(
+/// Identifies the inputs of a record without decoding it.
+fn inputs_digest(context: &RecordContext, validity: &ArtifactValidity) -> Result<u64> {
+    Ok(fnv1a(
+        FNV_OFFSET,
+        &serde_json::to_vec(&(context, validity))?,
+    ))
+}
+
+/// The header followed by the compressed record.
+fn encode_record(stored: &StoredRecord, claim: u64) -> Result<Vec<u8>> {
+    let digest = inputs_digest(&stored.context, &stored.validity)?;
+    let compressed = encode_payload(stored)?;
+    let mut payload = Vec::with_capacity(HEADER_BYTES + compressed.len());
+    payload.extend_from_slice(&digest.to_le_bytes());
+    payload.extend_from_slice(&claim.to_le_bytes());
+    payload.extend_from_slice(&compressed);
+    Ok(payload)
+}
+
+/// The digest, the claim and the compressed record; `None` when the payload is too short.
+fn split_record(payload: &[u8]) -> Option<(u64, u64, &[u8])> {
+    let (header, body) = payload.split_first_chunk::<HEADER_BYTES>()?;
+    let (digest, claim) = header.split_first_chunk::<8>()?;
+    Some((
+        u64::from_le_bytes(*digest),
+        u64::from_le_bytes(claim.try_into().ok()?),
+        body,
+    ))
+}
+
+/// Encodes a freshly built record; `None` when it cannot be encoded.
+fn persistable(
     record: &JarRecord,
     validity: ArtifactValidity,
     preflight: PreflightCharge,
     max_entry_bytes: usize,
 ) -> Option<PersistableRecord> {
-    if !validity.is_settled() {
-        return None;
-    }
     let identity = JarIdentity {
         key: record.key.clone(),
         classifier: record.classifier.clone(),
@@ -234,7 +329,11 @@ pub(super) fn persistable(
         skipped_classes: record.skipped_classes,
         skipped_oversized_classes: record.skipped_oversized_classes,
     };
-    match encode_payload(&stored) {
+    // What a fresh build claims before it reads the artifact, or more if the record needs it.
+    let name_bytes = stored.entries.iter().map(String::len).sum::<usize>();
+    let claim = memory::preflight_bound(&record.path, preflight.entries as u64, name_bytes as u64)
+        .max(memory::jar_bytes(record));
+    match encode_record(&stored, claim) {
         Ok(payload) => Some(PersistableRecord {
             path: record.path.clone(),
             payload,
@@ -250,7 +349,8 @@ pub(super) fn persistable(
 }
 
 /// Restores a stored record when it was derived from exactly the current inputs, charging
-/// its preflight against `budget`. `Ok(None)` is a cache miss; an error is a resource limit.
+/// its preflight against `budget` and its size against `memory`, the latter before the
+/// record is decoded. `Ok(None)` is a cache miss; an error is a resource limit.
 pub(super) fn restore(
     payload: &[u8],
     path: &Path,
@@ -258,8 +358,18 @@ pub(super) fn restore(
     validity: &ArtifactValidity,
     max_entry_bytes: usize,
     budget: &mut ArchiveBudget,
+    memory: &dyn BuildMemory,
 ) -> Result<Option<JarRecord>> {
-    let stored = match decode_payload::<StoredRecord>(payload).and_then(validate) {
+    let context = RecordContext::new(path, identity, max_entry_bytes);
+    let Some((digest, claim, body)) = split_record(payload) else {
+        return Ok(None);
+    };
+    // A record of other inputs, however large, must not count against the budget.
+    if !inputs_digest(&context, validity).is_ok_and(|current| current == digest) {
+        return Ok(None);
+    }
+    let claim = Claim::new(memory, claim)?;
+    let stored = match decode_payload::<StoredRecord>(body).and_then(validate) {
         Ok(stored) => stored,
         Err(error) => {
             tracing::warn!(
@@ -269,13 +379,14 @@ pub(super) fn restore(
             return Ok(None);
         }
     };
-    if stored.context != RecordContext::new(path, identity, max_entry_bytes)
-        || stored.validity != *validity
-    {
+    if stored.context != context || stored.validity != *validity {
         return Ok(None);
     }
     stored.preflight.charge(path, budget)?;
-    Ok(Some(into_record(stored, path, identity)))
+    let mut record = into_record(stored, path, identity);
+    record.compact();
+    claim.settle(memory::jar_bytes(&record))?;
+    Ok(Some(record))
 }
 
 fn store_class_facts(facts: &IndexedClassFacts) -> StoredClassFacts {

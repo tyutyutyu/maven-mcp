@@ -18,6 +18,7 @@ use support::TestServer;
 use support::calls::{
     Client, SECRET_MARKER, arguments, assert_no_secret_or_host_path, call, call_error, structured,
 };
+use support::debug_log::StderrLog;
 
 async fn overlapping_report_calls(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
@@ -6547,14 +6548,15 @@ async fn concurrent_processes_and_an_interrupted_write_never_expose_a_partial_ca
     observer.busy_timeout(std::time::Duration::ZERO)?;
     let (writer, pid) = server.connect_with_limits(PERSISTED).await?;
     let interrupted = spawn_search(&writer, &project).await?;
+    assert_eq!(
+        interrupted.await??["results"].as_array().unwrap().len(),
+        3,
+        "the answer does not wait for the write"
+    );
     wait_for_write_lock(&observer).await?;
     std::process::Command::new("kill")
         .args(["-KILL", &pid.to_string()])
         .status()?;
-    assert!(
-        interrupted.await?.is_err(),
-        "the killed process did not answer"
-    );
     observer.busy_timeout(std::time::Duration::from_secs(5))?;
     observer.execute_batch("DROP TRIGGER hang; DROP VIEW endless;")?;
     drop(observer);
@@ -6569,6 +6571,248 @@ async fn concurrent_processes_and_an_interrupted_write_never_expose_a_partial_ca
     assert_eq!(integrity(&database)?, "ok");
     let (_, cache) = search_in_new_process(&server, &project, "Alpha", PERSISTED).await?;
     assert_eq!(persisted_counters(&cache), (1, 3, 0));
+    Ok(())
+}
+
+/// Makes the server log the end of each cache write.
+const CACHE_WRITE_LOG: (&str, &str) = ("RUST_LOG", "maven_mcp=debug");
+
+/// Waits until the server has written the cache `writes` times.
+async fn wait_for_cache_writes(stderr: &StderrLog, writes: usize) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while stderr
+            .snapshot()
+            .iter()
+            .filter(|line| line.contains("index cache written"))
+            .count()
+            < writes
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("the cache was not written {writes} times"))
+}
+
+#[tokio::test]
+async fn the_first_answer_does_not_wait_for_the_persisted_record() -> Result<()> {
+    let (server, project) = persisted_project().await?;
+    let database = server.index_cache_database();
+    search_in_new_process(&server, &project, "One", PERSISTED).await?;
+    let writer = rusqlite::Connection::open(&database)?;
+    let stored = |connection: &rusqlite::Connection| -> Result<i64> {
+        Ok(connection.query_row(
+            "SELECT COUNT(*) FROM records WHERE kind = 'record'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    assert_eq!(stored(&writer)?, 3);
+
+    // The next process has every record to write again, and cannot while this one writes.
+    writer.execute_batch("DELETE FROM records; BEGIN IMMEDIATE;")?;
+    let logged = [PERSISTED, &[CACHE_WRITE_LOG]].concat();
+    let (client, _, stderr) = server.connect_with_stderr(&logged).await?;
+    let stderr = StderrLog::capture(stderr);
+    assert_eq!(class_names(&client, &project, "One").await?, every_class());
+    assert_eq!(
+        stored(&writer)?,
+        0,
+        "the answer arrived before the records were written"
+    );
+    writer.execute_batch("COMMIT;")?;
+
+    wait_for_cache_writes(&stderr, 1).await?;
+    assert_eq!(stored(&writer)?, 3, "the records appear afterwards");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pending_write_does_not_store_a_classpath_that_maven_invalidated() -> Result<()> {
+    let (server, project) = persisted_project().await?;
+    search_in_new_process(&server, &project, "One", PERSISTED).await?;
+    let writer = rusqlite::Connection::open(server.index_cache_database())?;
+    writer.execute_batch("DELETE FROM records; BEGIN IMMEDIATE;")?;
+    let logged = [PERSISTED, &[CACHE_WRITE_LOG]].concat();
+    let (client, _, stderr) = server.connect_with_stderr(&logged).await?;
+    let stderr = StderrLog::capture(stderr);
+    assert_eq!(class_names(&client, &project, "One").await?, every_class());
+
+    // Maven runs while the write of that build waits for the database.
+    let run = call(
+        &client,
+        "run_maven",
+        json!({ "project_path": project.display().to_string(), "arguments": ["-v"] }),
+    );
+    let unlock = async {
+        stderr.wait_for(|line| line.contains("maven_ran")).await?;
+        writer.execute_batch("COMMIT;")?;
+        anyhow::Ok(())
+    };
+    tokio::try_join!(run, unlock)?;
+
+    let manifests: i64 = writer.query_row(
+        "SELECT COUNT(*) FROM records WHERE kind = 'classpath'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(manifests, 0, "the invalidated classpath is not stored");
+    client.cancel().await?;
+    Ok(())
+}
+
+/// Two projects that share one JAR of many long-named resources, every file old enough to be
+/// persisted.
+fn two_projects_with_a_large_index(server: &TestServer) -> Result<[PathBuf; 2]> {
+    let first = server.project_path().unwrap().to_owned();
+    let second = server.add_trusted_project("second")?;
+    let names = (0..1_000)
+        .map(|number| format!("org/t/{}/{number:06}.properties", "n".repeat(1_000)))
+        .collect::<Vec<_>>();
+    let content = names
+        .iter()
+        .map(|name| (name.as_str(), &b""[..]))
+        .collect::<Vec<_>>();
+    let jar = repository_jar(&first, "huge");
+    support::write_jar(&jar, &content)?;
+    for project in [&first, &second] {
+        support::install_controlled_wrapper(project, std::slice::from_ref(&jar))?;
+        support::settle_tree(project)?;
+    }
+    Ok([first, second])
+}
+
+async fn index_stats_of(client: &Client, project: &Path) -> Result<Value> {
+    call(
+        client,
+        "index_stats",
+        json!({ "project_path": project.display().to_string() }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pending_cache_writes_never_fail_a_build_for_lack_of_memory() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let [first, second] = two_projects_with_a_large_index(&server)?;
+    // Creates the database.
+    let (client, _) = server.connect_with_limits(PERSISTED).await?;
+    index_stats_of(&client, &first).await?;
+    client.cancel().await?;
+    let writer = rusqlite::Connection::open(server.index_cache_database())?;
+    writer.execute_batch("DELETE FROM records; BEGIN IMMEDIATE;")?;
+    // Holds the claim for one index while it is built, but not beside another index.
+    let limits = [
+        PERSISTED,
+        &[CACHE_WRITE_LOG, ("MAX_PROJECT_INDEX_BYTES", "6200000")],
+    ]
+    .concat();
+    let (client, _, stderr) = server.connect_with_stderr(&limits).await?;
+    let stderr = StderrLog::capture(stderr);
+    let waited = |line: &str| line.contains("waits for pending cache writes");
+
+    index_stats_of(&client, &first).await?;
+    // The first write releases its index once encoded, although it then waits for the database.
+    stderr
+        .wait_for(|line| line.contains("index cache records encoded"))
+        .await?;
+    index_stats_of(&client, &second).await?;
+    assert!(!stderr.snapshot().iter().any(|line| waited(line)));
+
+    // The second write is queued behind it and still holds the index of the second project.
+    let third = index_stats_of(&client, &first);
+    let unlock = async {
+        stderr.wait_for(waited).await?;
+        writer.execute_batch("COMMIT;")?;
+        anyhow::Ok(())
+    };
+    tokio::try_join!(third, unlock)?;
+    client.cancel().await?;
+    Ok(())
+}
+
+/// A controlled project with a JAR of many long-named resources and a tiny second JAR.
+async fn huge_name_project() -> Result<(TestServer, PathBuf)> {
+    let (server, project) = controlled_project().await?;
+    let names = (0..500)
+        .map(|number| format!("org/t/{}/{number:06}.properties", "n".repeat(1_000)))
+        .collect::<Vec<_>>();
+    let content = names
+        .iter()
+        .map(|name| (name.as_str(), &b""[..]))
+        .collect::<Vec<_>>();
+    let huge = repository_jar(&project, "huge");
+    support::write_jar(&huge, &content)?;
+    let tiny = repository_jar(&project, "tiny");
+    support::write_jar(&tiny, &[("org/t/tiny.properties", b"")])?;
+    support::set_controlled_classpath(&project, &[huge, tiny])?;
+    Ok((server, project))
+}
+
+/// Whether a new process with `limit` bytes and `workers` index workers can build the index;
+/// a failure must be the budget error.
+async fn index_fits(
+    server: &TestServer,
+    project: &Path,
+    limit: u64,
+    workers: &str,
+) -> Result<bool> {
+    let limit = limit.to_string();
+    let (client, _) = server
+        .connect_with_limits(&[
+            ("MAX_PROJECT_INDEX_BYTES", &limit),
+            ("MAX_INDEX_WORKERS", workers),
+            ("MAVEN_TIMEOUT_SECONDS", "30"),
+        ])
+        .await?;
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("index_stats").with_arguments(
+                json!({ "project_path": project.display().to_string() })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await;
+    client.cancel().await?;
+    Ok(match result {
+        Ok(_) => true,
+        Err(rmcp::service::ServiceError::McpError(error)) => {
+            assert_eq!(
+                error.code,
+                rmcp::model::ErrorCode::INVALID_PARAMS,
+                "{error}"
+            );
+            assert!(error.message.contains("MAX_PROJECT_INDEX_BYTES"), "{error}");
+            false
+        }
+        Err(error) => return Err(error.into()),
+    })
+}
+
+#[tokio::test]
+async fn a_huge_name_build_fails_with_the_budget_error_whatever_the_worker_count() -> Result<()> {
+    // Names this long make the claim for the huge JAR, while it is read, exceed the JAR files
+    // plus the buffers of a second worker, so a budget just large enough for a serial build
+    // still grants that worker.
+    let (server, project) = huge_name_project().await?;
+
+    // The claim for the huge JAR does not fit one million bytes.
+    assert!(!index_fits(&server, &project, 1_000_000, "1").await?);
+    let (mut too_small, mut enough) = (1_000_000_u64, 64_000_000_u64);
+    assert!(index_fits(&server, &project, enough, "1").await?);
+    while enough - too_small > 1_000 {
+        let limit = too_small.midpoint(enough);
+        if index_fits(&server, &project, limit, "1").await? {
+            enough = limit;
+        } else {
+            too_small = limit;
+        }
+    }
+    // Parallel workers hold more while they read, but never decide whether a project fits.
+    assert!(index_fits(&server, &project, enough, "4").await?);
     Ok(())
 }
 
@@ -6600,21 +6844,21 @@ async fn a_concurrent_large_write_only_makes_a_reader_skip_persistence() -> Resu
     )?;
 
     let runtime = tempfile::tempdir()?;
-    let (client, pid, mut stderr) = server
+    let (client, pid, stderr) = server
         .connect_with_stderr(&[
             support::PERSISTENT_INDEX_CACHE,
             ("MAVEN_MCP_RUNTIME_DIR", runtime.path().to_str().unwrap()),
         ])
         .await?;
-    let diagnostics = tokio::spawn(async move {
-        let mut text = String::new();
-        tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut text).await?;
-        Ok::<_, std::io::Error>(text)
-    });
+    let stderr = StderrLog::capture(stderr);
     assert_eq!(class_names(&client, &project, "One").await?, every_class());
     let cache = runtime_status(runtime.path(), pid)?["cache"].clone();
+    // The background write gives up once the busy timeout has passed.
+    stderr
+        .wait_for(|line| line.contains("skipping persistence"))
+        .await?;
     client.cancel().await?;
-    let diagnostics = diagnostics.await??;
+    let diagnostics = stderr.finish().await?.join("\n");
     writer.execute_batch("COMMIT;")?;
 
     assert_eq!(persisted_counters(&cache), (1, 3, 0), "nothing is rebuilt");
@@ -6652,15 +6896,13 @@ async fn a_classpath_that_could_not_be_forgotten_is_not_reused() -> Result<()> {
             json!({ "project_path": project_path, "arguments": ["-v"] }),
         ),
     ] {
-        let (client, _, mut stderr) = server.connect_with_stderr(PERSISTED).await?;
-        let diagnostics = tokio::spawn(async move {
-            let mut text = String::new();
-            tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut text).await?;
-            Ok::<_, std::io::Error>(text)
-        });
+        let logged = [PERSISTED, &[CACHE_WRITE_LOG]].concat();
+        let (client, _, stderr) = server.connect_with_stderr(&logged).await?;
+        let stderr = StderrLog::capture(stderr);
         let runs = support::controlled_classpath_runs(&project);
         assert_eq!(class_names(&client, &project, "One").await?, every_class());
         assert_eq!(support::controlled_classpath_runs(&project), runs);
+        wait_for_cache_writes(&stderr, 1).await?;
         let stored = manifest_id()?;
 
         // Another process is writing, so the stored classpath cannot be deleted.
@@ -6679,6 +6921,7 @@ async fn a_classpath_that_could_not_be_forgotten_is_not_reused() -> Result<()> {
             "{tool} resolves the classpath through Maven"
         );
         if tool == "run_maven" {
+            wait_for_cache_writes(&stderr, 2).await?;
             assert_ne!(
                 manifest_id()?,
                 stored,
@@ -6686,7 +6929,7 @@ async fn a_classpath_that_could_not_be_forgotten_is_not_reused() -> Result<()> {
             );
         }
         client.cancel().await?;
-        let diagnostics = diagnostics.await??;
+        let diagnostics = stderr.finish().await?.join("\n");
         assert_eq!(
             diagnostics.matches("skipping persistence").count(),
             1,

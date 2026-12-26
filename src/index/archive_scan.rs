@@ -226,6 +226,7 @@ pub(super) fn preflight_archive(
     }
     file.seek(SeekFrom::Start(start))?;
     let (mut consumed, mut entries) = (0u64, 0usize);
+    let mut name = Vec::new();
     while consumed < size {
         if entries.is_multiple_of(ENTRIES_PER_CHECKPOINT) {
             crate::blocking::checkpoint_token(cancel)?;
@@ -247,13 +248,15 @@ pub(super) fn preflight_archive(
         if names > crate::config::MAX_ENTRY_NAME_BYTES {
             return Err(entry_name_limit(path, names).into());
         }
-        budget.reserve(path, names)?;
+        name.resize(names, 0);
+        file.read_exact(&mut name)?;
+        budget.reserve(path, &name)?;
         let variable_bytes = names + field(30) + field(32);
         consumed += CENTRAL_HEADER_BYTES + variable_bytes as u64;
         if consumed > size {
             bail!("central entry exceeds directory size");
         }
-        file.seek(SeekFrom::Current(variable_bytes as i64))?;
+        file.seek(SeekFrom::Current((variable_bytes - names) as i64))?;
     }
     if entries as u64 != count {
         bail!("central directory entry count mismatch");

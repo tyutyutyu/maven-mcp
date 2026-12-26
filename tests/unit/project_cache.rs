@@ -451,16 +451,16 @@ fn spare_reservations_take_only_free_budget_and_evict_nothing() {
     let mut cache = ProjectCache::new(limits(4, 8, runner_bytes + 100));
     install(&mut cache, &root, &runner);
 
-    let (count, spare) = cache.reserve_spare(&[60, 40, 1]);
+    let (count, spare) = cache.reserve_spare(0, &[60, 40, 1]);
     assert_eq!(count, 2);
     assert_eq!(cache.retained_bytes(), runner_bytes + 100);
-    let (none, _empty) = cache.reserve_spare(&[1]);
+    let (none, _empty) = cache.reserve_spare(0, &[1]);
     assert_eq!(none, 0);
     drop(spare);
     assert_eq!(cache.retained_bytes(), runner_bytes);
 
     // A part that does not fit ends the grant, and nothing is evicted to make room for it.
-    let (none, _empty) = cache.reserve_spare(&[101, 1]);
+    let (none, _empty) = cache.reserve_spare(0, &[101, 1]);
     assert_eq!(none, 0);
     assert_eq!(cache.retained_bytes(), runner_bytes);
     assert_eq!(cache.runtime_cache().runners, 1);
@@ -838,4 +838,50 @@ fn an_abandoned_build_marker_is_not_reported_as_building() {
     drop(lookup);
 
     assert_eq!(cache.runtime_projects()[0].state, IndexState::NotIndexed);
+}
+
+#[test]
+fn a_build_ledger_grows_by_evicting_idle_indexes_and_stays_within_the_budget() {
+    let (_first_directory, first, first_runner) = project("ledger-first");
+    let (_second_directory, second, second_runner) = project("ledger-second");
+    let mut cache = ProjectCache::new(limits(4, 8, u64::MAX));
+    install(&mut cache, &second, &second_runner);
+    let runner_bytes = cache.retained_bytes();
+    let (_index_root, index) = empty_index();
+    let budget = 3 * runner_bytes + index.estimated_bytes() + 1_000;
+
+    let mut cache = ProjectCache::new(limits(4, 8, budget));
+    let first_snapshot = install(&mut cache, &first, &first_runner);
+    assert_eq!(
+        build(&mut cache, &first, &first_snapshot, &index),
+        Publication::Retained
+    );
+    drop(index);
+    let snapshot = install(&mut cache, &second, &second_runner);
+    let IndexLookup::Build { generation, .. } = cache.lookup_index(&second, &snapshot.fingerprint)
+    else {
+        panic!("expected a cold lookup");
+    };
+    let reservation = cache.reserve(&second, generation, 0).unwrap();
+    let free = budget - cache.retained_bytes();
+
+    // Spare budget is only what is free: a cache payload evicts nothing.
+    let spare = cache.hold(0);
+    assert!(!cache.grow_spare(&spare, free + 1));
+    assert_eq!(cache.runtime_cache().entries, 1);
+    assert!(cache.grow_spare(&spare, free));
+    assert_eq!(cache.retained_bytes(), budget);
+    drop(spare);
+
+    let cache = Arc::new(Mutex::new(cache));
+    let ledger = BuildLedger::new(Arc::clone(&cache), &second, reservation);
+    // The build evicts the idle index for what it claims.
+    ledger.grow(free + 1).unwrap();
+    assert_eq!(cache.lock().unwrap().runtime_cache().entries, 0);
+    let error = ledger.grow(budget).unwrap_err();
+    assert_eq!(error.limit, budget);
+    assert!(cache.lock().unwrap().retained_bytes() <= budget);
+
+    ledger.shrink(u64::MAX);
+    assert_eq!(ledger.into_reservation().bytes(), 0);
 }

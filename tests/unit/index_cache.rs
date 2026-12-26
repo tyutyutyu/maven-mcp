@@ -73,6 +73,17 @@ fn mode(path: &Path) -> u32 {
 }
 
 #[test]
+fn a_payload_retains_no_more_than_its_length() {
+    // Compresses far better than the capacity the encoder starts with.
+    let paths = vec!["/repository/org/example/demo/1.0/demo-1.0.jar"; 10_000];
+
+    let payload = encode_payload(&paths).unwrap();
+
+    assert!(payload.len() < serde_json::to_vec(&paths).unwrap().len() / 8);
+    assert_eq!(payload.capacity(), payload.len());
+}
+
+#[test]
 fn payloads_round_trip_and_damage_is_detected() {
     let payload = encode_payload(&vec!["alpha".to_owned(); 100]).unwrap();
     assert_eq!(

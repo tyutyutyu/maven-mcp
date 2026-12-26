@@ -688,6 +688,19 @@ before the first index-dependent request of a project, and only that project's
 classpath entries are looked up. The local Maven repository stays the
 authoritative source and is only read, never written.
 
+The cache is written in the background after a build was published, so neither
+the request that built the index nor one that waited for it waits for the disk.
+The writes of one process run one at a time, in publication order, and do not
+take a `MAX_HEAVY_JOBS` slot. The compressed data that a write holds counts
+against `MAX_PROJECT_INDEX_BYTES` until it is written; it evicts nothing, so an
+entry that does not fit into the free budget is not stored. A pending write also
+keeps its index until it has encoded it; a build that finds the budget exhausted
+while writes are pending waits for them and tries once more. A tool that runs
+Maven answers, and `refresh_maven_project` rebuilds, only after the pending
+writes have ended, so none of them can store an invalidated classpath
+afterwards. When the host closes the connection or stops the server, it waits
+for them for at most two seconds and drops what is left, which only costs reuse.
+
 The cache holds two kinds of entries, each keyed by the writing `maven-mcp`
 version:
 
@@ -784,12 +797,12 @@ Location and lifecycle:
 
 - Directory: `MAVEN_MCP_CACHE_DIR` when set (must be absolute), otherwise
   `$XDG_CACHE_HOME/maven-mcp/index` or `~/.cache/maven-mcp/index`. The directory
-  is made `0700` and the SQLite database `index-v8.sqlite3` is `0600`; it contains
+  is made `0700` and the SQLite database `index-v9.sqlite3` is `0600`; it contains
   local paths, class and entry names and the names (never the values) of the
   variables the model POMs reference, never source content. The file name carries
   the cache format, so an older or newer binary with another format never reads it.
 - File system: the database uses SQLite's write-ahead log, so
-  `index-v8.sqlite3-wal` and `-shm` files can appear beside it. Keep the directory
+  `index-v9.sqlite3-wal` and `-shm` files can appear beside it. Keep the directory
   on a local file system; network file systems whose locking or shared memory is
   unreliable are not supported.
 - Disable with `MAVEN_MCP_INDEX_CACHE=false`; every process then starts cold, as
@@ -816,11 +829,11 @@ Location and lifecycle:
 - Integrity: each build's entries are written in one SQLite transaction, so a
   crashed or killed process, or two processes building the same project at once,
   never expose a partial entry. Every payload is a zlib stream whose checksum is
-  verified on read. A missing, unreadable, corrupt or incompatible database is
+  verified on read; a record's stream follows a 16-byte header. A missing, unreadable, corrupt or incompatible database is
   deleted and rebuilt automatically, and a damaged or mismatching entry is a miss
   that is rebuilt; none of these is ever served as a result. Rebuilding a damaged
   database is serialized between processes by an exclusive lock on the private
-  `index-v8.sqlite3.lock` file, which counts the rebuilds: a process deletes the
+  `index-v9.sqlite3.lock` file, which counts the rebuilds: a process deletes the
   database only when no other process rebuilt it since its own diagnosis, and
   creates the new schema before releasing the lock, so concurrent recoveries never
   delete each other's new database or its journal. A failed cache write only loses
@@ -921,12 +934,29 @@ request. An evicted index that a request still holds stays counted until that
 request finishes; the same holds for an evicted or replaced runner. A runner is
 charged a fixed share plus the estimated size of its last focused-test result. A
 cancelled request does not keep its project's build marker or runner alive past
-these limits. A running build is charged the size of its classpath JARs up
-front and fails with an error naming `MAX_PROJECT_INDEX_BYTES` when that cannot
-fit; a finished index larger than the whole budget serves its requester but is
-not retained. Evicting a runner also forgets that project's last focused-test
-failures. The sizes are estimates of retained heap, not allocator measurements;
-`maven-mcp stats` reports them next to the process RSS.
+these limits. Evicting a runner also forgets that project's last focused-test
+failures.
+
+A running index build is charged artifact by artifact. Before it collects the
+entry names of a JAR or class directory, it claims an upper bound derived from
+the entry count and name bytes that the archive preflight counted; after it has
+read the artifact, the claim becomes the measured size of what stays in the
+index, and class facts and provider declarations are claimed as they accumulate.
+An artifact reused from the on-disk cache is claimed before its cached record is
+decoded. A claim evicts idle entries like any other. When it still does not fit, the build fails with an
+invalid-params error that names `MAX_PROJECT_INDEX_BYTES`, so a huge classpath
+is rejected while it is read, not after it has filled the memory. Whether a
+project fits does not depend on `MAX_INDEX_WORKERS`: a build that runs out of
+budget with several workers is repeated with one. A finished index whose size
+together with its file stamps exceeds the whole budget serves its requester but
+is not retained. The buffers that the first worker reads one JAR or decodes one
+cached record with are not charged.
+
+The sizes are estimates of retained heap, not allocator measurements;
+`maven-mcp stats` reports them next to the process RSS, which also holds the
+code, thread stacks, buffers and memory that the allocator has not returned to
+the system. A test keeps the index estimate within 10% of the measured heap
+allocation of a synthetic 3000-class index.
 
 Index builds and the tools that search indexes or read JARs and other local files
 run as bounded heavy jobs on blocking threads, so a long build or search never
@@ -1501,8 +1531,8 @@ human-readable text is not a stable interface. Parse the JSON instead:
   are zero or `null` unless `state` is `ready`.
 - `estimated_bytes` is an estimate of the heap retained by the index and its
   artifact stamps, not an allocator measurement. `cache.retained_bytes` adds
-  the runners and running builds, which are charged against
-  `MAX_PROJECT_INDEX_BYTES`.
+  the runners, running builds and pending index cache writes, which are charged
+  against `MAX_PROJECT_INDEX_BYTES`.
 - `classpath_entries` counts the JARs and class directories the index was built
   from. `build_duration_ms` is the wall-clock time from the start of classpath
   resolution (Maven, or a stored classpath) to the publication of the index.
@@ -2442,7 +2472,7 @@ Surefire and Failsafe reports follow the report-error contract in
 | XML nesting / elements | `128` / `200000` (fixed) | Structural preflight before XML deserialization. |
 | XML aggregate bytes / files | `67108864` / `4096` (fixed) | One shared budget per module-discovery or JaCoCo operation, and one per test report set (Surefire or Failsafe) of a run. Report files beyond 4096 are skipped, oldest first, and reported as `incomplete`; see [Report fields](#report-fields). Module traversal also has a depth limit of 128. |
 | `MAX_PROJECT_INDEXES` | `4` | Maximum number of canonical project roots whose index is retained in the in-process project-index cache; the number of retained project runners is four times this value. |
-| `MAX_PROJECT_INDEX_BYTES` | `1073741824` | Budget for the estimated retained memory of cached runners, indexes and running index builds together. Exceeding it evicts least recently used idle entries; a build that cannot fit fails with an error naming this variable. |
+| `MAX_PROJECT_INDEX_BYTES` | `1073741824` | Budget for the estimated retained memory of cached runners, indexes, running index builds and pending index cache writes together. Exceeding it evicts least recently used idle entries; a build that cannot fit fails with an error naming this variable. |
 | `MAX_HEAVY_JOBS` | `2` | Maximum number of heavy index, archive and file jobs that run at the same time. Cache validation and `search_classes` lookups on a cached index do not count. |
 | `MAX_QUEUED_HEAVY_JOBS` | `16` | Maximum number of further heavy jobs waiting for a running slot. When running and queued slots are all taken, new jobs fail immediately with an "overloaded" MCP error. |
 | `MAX_INDEX_WORKERS` | available CPU cores, at most `4` | Range 1–64. Threads that one project-index build reads JARs with, one JAR per thread. A build is one heavy job, so at most `MAX_HEAVY_JOBS` × `MAX_INDEX_WORKERS` threads index at once; `1` indexes one JAR at a time. The resulting index does not depend on the value. Each further thread raises the peak memory of a build by what one JAR needs while it is read (its central directory, its ZIP metadata and one class file of up to `MAX_SOURCE_BYTES`). An upper bound of that, taken from the next largest files on the classpath, is reserved from what is free of `MAX_PROJECT_INDEX_BYTES` while the build runs; a build uses only as many further threads as fit, down to one in all, and evicts nothing for them. |
