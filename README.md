@@ -837,12 +837,12 @@ Location and lifecycle:
 
 - Directory: `MAVEN_MCP_CACHE_DIR` when set (must be absolute), otherwise
   `$XDG_CACHE_HOME/maven-mcp/index` or `~/.cache/maven-mcp/index`. The directory
-  is made `0700` and the SQLite database `index-v9.sqlite3` is `0600`; it contains
+  is made `0700` and the SQLite database `index-v10.sqlite3` is `0600`; it contains
   local paths, class and entry names and the names (never the values) of the
   variables the model POMs reference, never source content. The file name carries
   the cache format, so an older or newer binary with another format never reads it.
 - File system: the database uses SQLite's write-ahead log, so
-  `index-v9.sqlite3-wal` and `-shm` files can appear beside it. Keep the directory
+  `index-v10.sqlite3-wal` and `-shm` files can appear beside it. Keep the directory
   on a local file system; network file systems whose locking or shared memory is
   unreliable are not supported.
 - Disable with `MAVEN_MCP_INDEX_CACHE=false`; every process then starts cold, as
@@ -873,7 +873,7 @@ Location and lifecycle:
   deleted and rebuilt automatically, and a damaged or mismatching entry is a miss
   that is rebuilt; none of these is ever served as a result. Rebuilding a damaged
   database is serialized between processes by an exclusive lock on the private
-  `index-v9.sqlite3.lock` file, which counts the rebuilds: a process deletes the
+  `index-v10.sqlite3.lock` file, which counts the rebuilds: a process deletes the
   database only when no other process rebuilt it since its own diagnosis, and
   creates the new schema before releasing the lock, so concurrent recoveries never
   delete each other's new database or its journal. A failed cache write only loses
@@ -1809,6 +1809,29 @@ is removed on success, failure, timeout or request cancellation.
 Native execution is not a sandbox: Maven plugins and tests run with the local
 user's permissions.
 
+### Structured Maven runs and the classpath
+
+Every Maven run that the server builds itself, that is every Maven-backed tool
+except `run_maven`, adds `--batch-mode`, `--no-transfer-progress` and
+`-Dstyle.color=never`. The last one overrides colors that `.mvn/maven.config` or
+`MAVEN_ARGS` force, and terminal escape sequences that plugins still write are
+ignored when the output is read. `run_maven` passes its arguments as described in
+[Arbitrary Maven goals and arguments](#arbitrary-maven-goals-and-arguments).
+
+`get_maven_classpath` and the index-backed tools do not read the classpath from
+Maven's output, so a large reactor is not limited by `MAX_MAVEN_OUTPUT_BYTES`.
+`dependency:build-classpath` writes one file per module into
+`target/maven-mcp/` of the project root (`-Dmdep.outputFile`, with
+`-Dmdep.outputAbsoluteArtifactFilename=true`). The server reads the files of its
+own run and removes them while it holds the Maven permit; the directory stays.
+A module that runs the goal without leaving a readable file makes the classpath
+incomplete, for example when its POM configures another `outputFile` for the
+goal. It is also incomplete when Maven's log does not show which modules ran the
+goal, for example with `-q` in `.mvn/maven.config` or `MAVEN_ARGS`. When `target/maven-mcp/` cannot be used inside the project (it is not
+writable, or `target` is a symbolic link that leads outside), or the plugin
+ignores the property, the classpath is read from Maven's output as before.
+`maven-dependency-plugin` releases older than 2.0 are not supported.
+
 ### Maven child environment
 
 MCP hosts often carry API keys, cloud credentials and tokens in their
@@ -2738,7 +2761,7 @@ either.
 | `offline_artifact_missing` | Maven ran with `--offline` and an artifact or plugin is not in the local repository. | For a trusted project, set `MAVEN_EXECUTION_NETWORK=true` and restart the server, or run `dependency:go-offline` online. |
 | `unresolved_reactor_sibling` | A reactor module depends on a sibling module that is not installed. | Call `run_maven` with `["install","-DskipTests"]`. |
 | `output_truncated` | The classpath output reached `MAX_MAVEN_OUTPUT_BYTES`. | Raise `MAX_MAVEN_OUTPUT_BYTES`. |
-| `malformed_output` | A classpath section is missing or holds a relative path. | Inspect the output of `dependency:build-classpath` through `run_maven`. |
+| `malformed_output` | A module's classpath is missing or unreadable, or holds a relative path (see [Structured Maven runs and the classpath](#structured-maven-runs-and-the-classpath)). | Inspect the output of `dependency:build-classpath` through `run_maven`, and check that no POM configures an `outputFile` for that goal and that no `-q` option hides Maven's goal lines. |
 | `timeout` | Maven reached `MAVEN_TIMEOUT_SECONDS`. | Raise `MAVEN_TIMEOUT_SECONDS`. |
 | `runner_error` | No usable Maven executable, or Maven could not be started or supervised. | Check the Maven Wrapper or `MAVEN_EXECUTABLE` and the Java selection. |
 | `maven_error` | Any other Maven failure. | Fix the reported error; `run_maven` shows the full output. |
@@ -3240,7 +3263,9 @@ the server's dependency, classpath, class search and effective-POM tools work
 against real Maven over STDIO, including that the `build` classpath omits a
 `test` scope dependency that the `test` classpath includes, and that the index
 of a multi-module project whose sibling SNAPSHOT is not built cannot be created
-offline.
+offline. A synthetic reactor of 40 modules with 250 dependencies each, whose
+classpaths exceed `MAX_MAVEN_OUTPUT_BYTES`, checks that the classpath and the
+index are still built, also when `.mvn/maven.config` forces colored output.
 
 They also build the two-module project in `tests/fixtures/real_maven/`, which
 uses JUnit 5 (`@Nested` and `@ParameterizedTest`), Surefire and JaCoCo and has

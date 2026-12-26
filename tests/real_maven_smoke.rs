@@ -581,9 +581,97 @@ async fn real_maven_cannot_index_a_reactor_with_an_unbuilt_sibling_offline() -> 
     ] {
         assert!(error.message.contains(expected), "{}", error.message);
     }
-    for directory in ["target", "lib/target", "app/target"] {
+    // The classpath files go into the root `target`; no module was built.
+    for directory in ["target/classes", "lib/target", "app/target"] {
         assert!(!project.project.join(directory).exists(), "{directory}");
     }
+
+    client.cancel().await?;
+    Ok(())
+}
+
+/// The large reactor: every module has every dependency, so Maven resolves a classpath of
+/// `LARGE_MODULES` × `LARGE_DEPENDENCIES` entries.
+const LARGE_MODULES: usize = 40;
+const LARGE_DEPENDENCIES: usize = 250;
+const LARGE_GROUP: &str = "org.example.synthetic.large.reactor.dependencies";
+
+/// Writes the reactor and its artifacts; returns the bytes of the classpaths of all modules.
+fn write_large_reactor(smoke: &SmokeProject) -> Result<usize> {
+    let mut dependencies = String::new();
+    let mut classpath_bytes = 0;
+    for index in 0..LARGE_DEPENDENCIES {
+        let id = format!("synthetic-dependency-{index:03}");
+        write_artifact(
+            &smoke.repository,
+            (LARGE_GROUP, &id, "1.0.0"),
+            None,
+            "",
+            &[&format!("org/example/large/Synthetic{index:03}")],
+        )?;
+        dependencies.push_str(&format!(
+            "<dependency><groupId>{LARGE_GROUP}</groupId><artifactId>{id}</artifactId><version>1.0.0</version></dependency>"
+        ));
+        let jar = smoke
+            .repository
+            .join(LARGE_GROUP.replace('.', "/"))
+            .join(&id)
+            .join(format!("1.0.0/{id}-1.0.0.jar"));
+        classpath_bytes += LARGE_MODULES * (jar.as_os_str().len() + 1);
+    }
+    let mut modules = String::new();
+    for index in 0..LARGE_MODULES {
+        let module = format!("module-{index:02}");
+        modules.push_str(&format!("<module>{module}</module>"));
+        std::fs::create_dir_all(smoke.project.join(&module))?;
+        std::fs::write(
+            smoke.project.join(&module).join("pom.xml"),
+            format!(
+                "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><parent><groupId>org.example.large</groupId><artifactId>parent</artifactId><version>1.0</version></parent><artifactId>{module}</artifactId></project>\n"
+            ),
+        )?;
+    }
+    std::fs::write(
+        smoke.project.join("pom.xml"),
+        format!(
+            "<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><groupId>org.example.large</groupId><artifactId>parent</artifactId><version>1.0</version><packaging>pom</packaging><modules>{modules}</modules><dependencies>{dependencies}</dependencies><build><pluginManagement><plugins><plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-dependency-plugin</artifactId><version>3.8.1</version></plugin></plugins></pluginManagement></build></project>\n"
+        ),
+    )?;
+    Ok(classpath_bytes)
+}
+
+#[tokio::test]
+#[ignore = "needs a pinned real Maven; run scripts/real-maven-smoke.sh"]
+async fn real_maven_builds_the_classpath_of_a_large_reactor() -> Result<()> {
+    let environment = SmokeEnvironment::from_env()?;
+    let project = SmokeProject::without_model(&environment)?;
+    let classpath_bytes = write_large_reactor(&project)?;
+    // Larger than the default `MAX_MAVEN_OUTPUT_BYTES`, which the server runs with.
+    assert!(classpath_bytes > 1 << 20, "{classpath_bytes}");
+    // Forced colors must not reach the parsers.
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(project.project.join(".mvn/maven.config"))?;
+    writeln!(config, "-Dstyle.color=always")?;
+    drop(config);
+    let client = connect(&environment, &project).await?;
+    let project_path = project.project_path();
+
+    let artifacts = classpath_artifacts(&client, &project_path, "test").await?;
+    assert_eq!(artifacts.len(), LARGE_DEPENDENCIES);
+    let found = call(
+        &client,
+        "search_classes",
+        json!({ "project_path": project_path, "query": "Synthetic249" }),
+    )
+    .await?;
+    assert_eq!(
+        found["results"][0]["jar"]["coordinate"],
+        format!("{LARGE_GROUP}:synthetic-dependency-249:1.0.0"),
+        "{found:#}"
+    );
+    let left = std::fs::read_dir(project.project.join("target/maven-mcp"))?.count();
+    assert_eq!(left, 0);
 
     client.cancel().await?;
     Ok(())

@@ -62,7 +62,12 @@ async fn documented_mcp_search_scenarios_match_snapshots() -> Result<()> {
     let project_root = server
         .project_path()
         .context("scenario fixture must include a Maven project")?;
-    let project_files_before = snapshot_file_tree(project_root)?;
+    // The classpath goal writes and removes its output files here, which changes the times of
+    // this one directory. Nothing else may change, and no file may stay in it.
+    let classpath_output = Path::new("target/maven-mcp");
+    fs::create_dir_all(project_root.join(classpath_output))?;
+    let mut project_files_before = snapshot_file_tree(project_root)?;
+    project_files_before.remove(classpath_output);
     let mut executions = Vec::with_capacity(catalog.scenarios.len());
 
     for scenario in catalog.scenarios {
@@ -98,7 +103,8 @@ async fn documented_mcp_search_scenarios_match_snapshots() -> Result<()> {
     }
 
     client.cancel().await?;
-    let project_files_after = snapshot_file_tree(project_root)?;
+    let mut project_files_after = snapshot_file_tree(project_root)?;
+    project_files_after.remove(classpath_output);
     ensure!(
         project_files_before == project_files_after,
         "repository inspection changed a project or Maven repository file"

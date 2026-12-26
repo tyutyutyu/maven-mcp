@@ -34,6 +34,8 @@ use crate::redaction::{
 };
 
 mod argument_policy;
+mod classpath_output;
+mod console_output;
 mod coverage_selection;
 mod reactor_modules;
 mod report_files;
@@ -42,6 +44,9 @@ mod stack_frames;
 mod test_classes;
 mod wrapper_distribution;
 
+use classpath_output::{ClasspathFiles, ClasspathOutput, executed_modules};
+pub(crate) use console_output::strip_ansi;
+use console_output::{compiler_diagnostics, reports_test_failures};
 use coverage_selection::{CoverageClass, CoverageOwner, LoadedReport};
 use reactor_modules::{ModuleLocation, discover_project};
 use run_trace::{MavenOperation, MavenRunTrace, RunFailure};
@@ -59,6 +64,12 @@ const MAX_TEST_MESSAGE_CHARS: usize = 2_000;
 const MAX_STACK_TRACE_LINES: usize = 64;
 const MAX_STACK_TRACE_CHARS: usize = 8_000;
 
+/// A file or directory in the project that a Maven child writes into.
+trait ProjectOutput: Sync {
+    /// Fails unless the project root is unchanged and the output is still inside it.
+    fn require_contained(&self) -> Result<()>;
+}
+
 /// Created and dropped while the global Maven permit is held. The output is only written, read
 /// or deleted while it is still inside the project: a directory may be replaced meanwhile.
 struct EffectivePomOutput<'a> {
@@ -67,7 +78,7 @@ struct EffectivePomOutput<'a> {
 }
 
 impl<'a> EffectivePomOutput<'a> {
-    /// `directory` is the canonical directory that `effective_pom_directory` just returned.
+    /// `directory` is the canonical directory that `maven_output_directory` just returned.
     fn prepare(runner: &'a MavenRunner, directory: &Path) -> Result<Self> {
         let path = directory.join("effective-pom.xml");
         match std::fs::remove_file(&path) {
@@ -77,7 +88,9 @@ impl<'a> EffectivePomOutput<'a> {
         }
         Ok(Self { runner, path })
     }
+}
 
+impl ProjectOutput for EffectivePomOutput<'_> {
     /// Fails unless the project root is unchanged, the output directory still resolves to
     /// itself inside it and the output is not a symlink.
     fn require_contained(&self) -> Result<()> {
@@ -959,6 +972,7 @@ impl MavenBuildResult {
 
     pub fn from_run(run: MavenRunResult) -> Self {
         let combined = format!("{}\n{}", run.stdout, run.stderr);
+        let combined = strip_ansi(&combined);
         let lowercase = combined.to_lowercase();
         let policy_notice = offline_resolution_policy_notice(&run.status, &lowercase);
         let outcome = match run.status {
@@ -973,25 +987,13 @@ impl MavenBuildResult {
             }
             MavenRunStatus::BuildFailure
                 if lowercase.contains("there are test failures")
-                    || lowercase.contains("failures: 1")
-                    || lowercase.contains("errors: 1") =>
+                    || reports_test_failures(&combined) =>
             {
                 MavenBuildOutcome::TestFailure
             }
             MavenRunStatus::BuildFailure => MavenBuildOutcome::BuildFailure,
         };
-        let compiler_diagnostics = combined
-            .lines()
-            .filter(|line| {
-                line.contains("[ERROR]")
-                    && (line.contains(".java:[")
-                        || line.contains(".kt:[")
-                        || line.to_lowercase().contains("compilation"))
-            })
-            .map(|line| CompilerDiagnostic {
-                message: line.trim().to_owned(),
-            })
-            .collect();
+        let compiler_diagnostics = compiler_diagnostics(&combined);
         let reactor_summary = parse_reactor_summary(&combined);
         Self {
             outcome,
@@ -1011,7 +1013,11 @@ fn offline_resolution_policy_notice(
 
     matches!(status, MavenRunStatus::BuildFailure)
         .then_some(lowercase_output)
-        .filter(|output| output.contains("cannot access") && output.contains("in offline mode"))
+        .filter(|output| {
+            // Resolver 1.x names the repository; older Aether releases only the offline system.
+            (output.contains("cannot access") && output.contains("in offline mode"))
+                || output.contains("the repository system is offline")
+        })
         .map(|_| NOTICE.to_owned())
 }
 
@@ -1531,7 +1537,7 @@ impl MavenRunner {
             }
         };
         // The project is only written after the permit wait, which it may have changed in.
-        let output_directory = match self.effective_pom_directory() {
+        let output_directory = match self.maven_output_directory("effective POM") {
             Ok(directory) => directory,
             Err(error) => {
                 return EffectivePomResult {
@@ -1610,7 +1616,7 @@ impl MavenRunner {
 
     /// Creates `target/maven-mcp` one level at a time, so that nothing is created through a
     /// symlink that leads outside the project.
-    fn effective_pom_directory(&self) -> Result<PathBuf> {
+    fn maven_output_directory(&self, label: &str) -> Result<PathBuf> {
         self.require_unchanged_root()?;
         let mut directory = self.root.clone();
         for name in ["target", "maven-mcp"] {
@@ -1618,13 +1624,14 @@ impl MavenRunner {
             if let Err(error) = std::fs::create_dir(&directory)
                 && error.kind() != std::io::ErrorKind::AlreadyExists
             {
-                return Err(error).context("cannot prepare effective POM output directory");
+                return Err(error)
+                    .with_context(|| format!("cannot prepare {label} output directory"));
             }
             directory = directory
                 .canonicalize()
-                .context("cannot prepare effective POM output directory")?;
+                .with_context(|| format!("cannot prepare {label} output directory"))?;
             if !directory.starts_with(&self.root) {
-                bail!("effective POM output escaped project root");
+                bail!("{label} output escaped project root");
             }
         }
         Ok(directory)
@@ -1772,36 +1779,85 @@ impl MavenRunner {
         kind: ClasspathKind,
     ) -> MavenClasspathPaths {
         let started = Instant::now();
+        let refused = |error: String| MavenClasspathPaths {
+            artifacts: Vec::new(),
+            paths: Vec::new(),
+            incomplete: false,
+            paths_incomplete: false,
+            build: MavenBuildResult::from_run(self.runner_error(started, error)),
+        };
         let mut arguments = match self.base_arguments(module, false) {
             Ok(arguments) => arguments,
-            Err(error) => {
-                return MavenClasspathPaths {
-                    artifacts: Vec::new(),
-                    paths: Vec::new(),
-                    incomplete: false,
-                    paths_incomplete: false,
-                    build: MavenBuildResult::from_run(
-                        self.runner_error(started, error.to_string()),
-                    ),
-                };
-            }
+            Err(error) => return refused(error.to_string()),
         };
         arguments.push(OsString::from("dependency:build-classpath"));
         arguments.push(OsString::from(match kind {
             ClasspathKind::Build => "-DincludeScope=compile",
             ClasspathKind::Test => "-DincludeScope=test",
         }));
+        arguments.push(OsString::from("-Dmdep.outputAbsoluteArtifactFilename=true"));
+        let (_permit, wait) = match self.acquire_permit(MavenOperation::Classpath).await {
+            Ok(acquired) => acquired,
+            Err(error) => return refused(error.to_string()),
+        };
+        // The project is only written after the permit wait, which it may have changed in.
+        // Without a usable output directory the classpath is read from stdout.
+        let output = ClasspathOutput::prepare(self).ok();
+        arguments.extend(output.as_ref().map(ClasspathOutput::argument));
         let executed = self
-            .execute_with_raw_stdout(MavenOperation::Classpath, arguments)
+            .execute_permitted(
+                MavenOperation::Classpath,
+                arguments,
+                Instant::now(),
+                wait,
+                output.as_ref().map(|output| output as &dyn ProjectOutput),
+                &mut |_| {},
+            )
             .await;
         let run = executed.result;
-        let (artifacts, normalization_incomplete) = parse_classpath(&run.stdout);
-        let (paths, path_incomplete) = parse_classpath_paths(&executed.raw_stdout);
+        // A run that ended in `runner_error` has no output of its own to read.
+        let files = match &output {
+            Some(output) if run.status != MavenRunStatus::RunnerError => output.read(),
+            _ => ClasspathFiles::default(),
+        };
+        drop(output);
+        self.classpath_of_run(run, &executed.raw_stdout, &files)
+    }
+
+    /// The classpath of the files that the run wrote. A dependency plugin that ignores the
+    /// output file property writes none and prints every classpath to stdout instead.
+    fn classpath_of_run(
+        &self,
+        run: MavenRunResult,
+        raw_stdout: &str,
+        files: &ClasspathFiles,
+    ) -> MavenClasspathPaths {
+        let stdout = strip_ansi(&run.stdout);
+        let redacted: Vec<String>;
+        // `raw` holds the paths to index, `shown` the same lines as the result may name them.
+        let (raw, shown, missing) = if files.count == 0 && !files.unreadable {
+            let (raw, missing) = classpath_lines(raw_stdout);
+            (raw, classpath_lines(&stdout).0, missing)
+        } else {
+            let raw: Vec<&str> = files
+                .contents
+                .iter()
+                .map(|content| content.trim())
+                .collect();
+            redacted = raw.iter().map(|line| self.redacted(line)).collect();
+            // A log without goal lines, such as with `-q`, cannot show that a file is missing.
+            let executed = executed_modules(raw_stdout);
+            let missing = files.unreadable || executed == 0 || files.count < executed;
+            (raw, redacted.iter().map(String::as_str).collect(), missing)
+        };
+        let (artifacts, not_coordinates) = parse_classpath(&shown);
+        let (paths, relative) = parse_classpath_paths(&raw);
+        let paths_incomplete = run.stdout_truncated || missing || relative;
         MavenClasspathPaths {
             artifacts,
             paths,
-            incomplete: run.stdout_truncated || normalization_incomplete || path_incomplete,
-            paths_incomplete: run.stdout_truncated || path_incomplete,
+            incomplete: paths_incomplete || not_coordinates,
+            paths_incomplete,
             build: MavenBuildResult::from_run(run),
         }
     }
@@ -1965,7 +2021,7 @@ impl MavenRunner {
         arguments: Vec<OsString>,
         started: Instant,
         wait: Duration,
-        output: Option<&EffectivePomOutput<'_>>,
+        output: Option<&dyn ProjectOutput>,
         observe_stdout: &mut (dyn FnMut(&[u8]) + Send),
     ) -> ExecutedMaven {
         let trace = MavenRunTrace::start(operation, wait, self.timeout);
@@ -1994,7 +2050,7 @@ impl MavenRunner {
         &self,
         arguments: Vec<OsString>,
         started: Instant,
-        output: Option<&EffectivePomOutput<'_>>,
+        output: Option<&dyn ProjectOutput>,
         observe_stdout: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<ExecutedMaven, (RunFailure, String)> {
         // The caller may have waited for the permit, and jenv runs in the project too.
@@ -2101,7 +2157,7 @@ impl MavenRunner {
         let failed = !matches!(&status, MavenRunStatus::Success);
         let stdout_truncated = stdout.truncated;
         let stderr_truncated = stderr.truncated;
-        let raw_stdout = String::from_utf8_lossy(&stdout.bytes).into_owned();
+        let raw_stdout = strip_ansi(&String::from_utf8_lossy(&stdout.bytes)).into_owned();
         let stream_tails = StreamTails {
             stdout: self.redacted_tail(&stdout, failed),
             stderr: self.redacted_tail(&stderr, failed),
@@ -2166,6 +2222,8 @@ impl MavenRunner {
         let mut arguments = vec![
             OsString::from("--batch-mode"),
             OsString::from("--no-transfer-progress"),
+            // Overrides colors that `.mvn/maven.config` or `MAVEN_ARGS` force.
+            OsString::from("-Dstyle.color=never"),
         ];
         arguments.extend(self.policy_arguments());
         if let Some(module) = module {
@@ -2242,10 +2300,10 @@ impl MavenRunner {
     /// POM output that the child writes and the executable, whose canonical path is returned.
     fn validated_spawn(
         &self,
-        output: Option<&EffectivePomOutput<'_>>,
+        output: Option<&dyn ProjectOutput>,
     ) -> Result<PathBuf, (RunFailure, String)> {
         self.require_unchanged_root()
-            .and_then(|()| output.map_or(Ok(()), EffectivePomOutput::require_contained))
+            .and_then(|()| output.map_or(Ok(()), |output| output.require_contained()))
             .map_err(|error| (RunFailure::ProjectRoot, error.to_string()))?;
         self.validated_executable()
             .map_err(|error| (RunFailure::Executable, error.to_string()))
@@ -2526,7 +2584,7 @@ impl TestGoalScanner {
             TestKind::Unit => ("surefire", "maven-surefire-plugin", "test"),
             TestKind::Integration => ("failsafe", "maven-failsafe-plugin", "integration-test"),
         };
-        let line = String::from_utf8_lossy(&self.line);
+        let line = strip_ansi(&String::from_utf8_lossy(&self.line)).into_owned();
         let line = line.trim_end();
         if let Some(header) = line.strip_prefix("[INFO] --- ") {
             let mut mojo = header.split_whitespace().next().unwrap_or("").split(':');
@@ -4090,10 +4148,11 @@ fn parse_dependency_tree(output: &str) -> Vec<DependencyNode> {
         .collect()
 }
 
-fn parse_classpath(output: &str) -> (Vec<String>, bool) {
-    let (classpath_lines, mut incomplete) = classpath_lines(output);
-    let mut artifacts = classpath_lines
-        .into_iter()
+/// The coordinates of the classpath `lines`; whether an entry is no repository artifact.
+fn parse_classpath(lines: &[&str]) -> (Vec<String>, bool) {
+    let mut incomplete = false;
+    let mut artifacts = lines
+        .iter()
         .flat_map(|classpath| classpath.split(':'))
         .filter(|item| !item.is_empty())
         .filter_map(|item| match coordinate_from_repository_path(item) {
@@ -4109,10 +4168,11 @@ fn parse_classpath(output: &str) -> (Vec<String>, bool) {
     (artifacts, incomplete)
 }
 
-fn parse_classpath_paths(output: &str) -> (Vec<PathBuf>, bool) {
-    let (classpath_lines, mut incomplete) = classpath_lines(output);
-    let mut paths = classpath_lines
-        .into_iter()
+/// The files of the classpath `lines`; whether an entry is a relative path.
+fn parse_classpath_paths(lines: &[&str]) -> (Vec<PathBuf>, bool) {
+    let mut incomplete = false;
+    let mut paths = lines
+        .iter()
         .flat_map(|classpath| classpath.split(':'))
         .filter(|item| !item.is_empty())
         .filter_map(|item| {

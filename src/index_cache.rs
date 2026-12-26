@@ -51,7 +51,7 @@ use maven_environment::{ReferenceFiles, environment_digest, referenced_digest};
 
 /// Version of the database layout and of every payload; bump it whenever a stored shape or
 /// the derivation of a stored record changes. Each format uses its own database file.
-pub const INDEX_CACHE_FORMAT: u32 = 9;
+pub const INDEX_CACHE_FORMAT: u32 = 10;
 /// SQLite lock wait of one cache operation before persistence is skipped.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Wait for the recovery `flock` before persistence is skipped.

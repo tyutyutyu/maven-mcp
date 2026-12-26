@@ -1,0 +1,28 @@
+[[1;34mINFO[m] Scanning for projects...
+[[1;34mINFO[m]
+[[1;34mINFO[m] [1m---------------------< [0;36morg.example.compiled:core[0;1m >----------------------[m
+[[1;34mINFO[m] [1mBuilding core 1.0-SNAPSHOT[m
+[[1;34mINFO[m]   from pom.xml
+[[1;34mINFO[m] [1m--------------------------------[ jar ]---------------------------------[m
+[[1;34mINFO[m]
+[[1;34mINFO[m] [1m--- [0;32mdependency:3.8.1:tree[m [1m(default-cli)[m @ [36mcore[0;1m ---[m
+[[1;34mINFO[m] org.example.compiled:core:jar:1.0-SNAPSHOT
+[[1;34mINFO[m] +- org.jspecify:jspecify:jar:1.0.0:compile
+[[1;34mINFO[m] \- org.junit.jupiter:junit-jupiter:jar:5.14.5:test
+[[1;34mINFO[m]    +- org.junit.jupiter:junit-jupiter-api:jar:5.14.5:test
+[[1;34mINFO[m]    |  +- org.opentest4j:opentest4j:jar:1.3.0:test
+[[1;34mINFO[m]    |  +- org.junit.platform:junit-platform-commons:jar:1.14.5:test
+[[1;34mINFO[m]    |  \- org.apiguardian:apiguardian-api:jar:1.1.2:test
+[[1;34mINFO[m]    +- org.junit.jupiter:junit-jupiter-params:jar:5.14.5:test
+[[1;34mINFO[m]    \- org.junit.jupiter:junit-jupiter-engine:jar:5.14.5:test
+[[1;34mINFO[m]       \- org.junit.platform:junit-platform-engine:jar:1.14.5:test
+[[1;34mINFO[m]
+[[1;34mINFO[m] [1m--- [0;32mdependency:3.8.1:build-classpath[m [1m(default-cli)[m @ [36mcore[0;1m ---[m
+[[1;34mINFO[m] Dependencies classpath:
+/work/repository/org/jspecify/jspecify/1.0.0/jspecify-1.0.0.jar:/work/repository/org/junit/jupiter/junit-jupiter/5.14.5/junit-jupiter-5.14.5.jar:/work/repository/org/junit/jupiter/junit-jupiter-api/5.14.5/junit-jupiter-api-5.14.5.jar:/work/repository/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/work/repository/org/junit/platform/junit-platform-commons/1.14.5/junit-platform-commons-1.14.5.jar:/work/repository/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/work/repository/org/junit/jupiter/junit-jupiter-params/5.14.5/junit-jupiter-params-5.14.5.jar:/work/repository/org/junit/jupiter/junit-jupiter-engine/5.14.5/junit-jupiter-engine-5.14.5.jar:/work/repository/org/junit/platform/junit-platform-engine/1.14.5/junit-platform-engine-1.14.5.jar
+[[1;34mINFO[m] [1m------------------------------------------------------------------------[m
+[[1;34mINFO[m] [1;32mBUILD SUCCESS[m
+[[1;34mINFO[m] [1m------------------------------------------------------------------------[m
+[[1;34mINFO[m] Total time:  0.615 s
+[[1;34mINFO[m] Finished at: 2026-12-26T05:06:28+01:00
+[[1;34mINFO[m] [1m------------------------------------------------------------------------[m

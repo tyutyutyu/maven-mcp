@@ -10,7 +10,7 @@ use rmcp::ErrorData;
 
 use crate::config::MavenExecutionConfig;
 use crate::index::UnindexedReason;
-use crate::project::{MavenBuildOutcome, MavenBuildResult};
+use crate::project::{MavenBuildOutcome, MavenBuildResult, strip_ansi};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ClasspathFailure {
@@ -83,7 +83,7 @@ impl ClasspathFailure {
             ),
             Self::OutputTruncated => "Raise MAX_MAVEN_OUTPUT_BYTES in the MCP server environment and restart the server.".to_owned(),
             Self::MalformedOutput => format!(
-                "Call run_maven with arguments [{offline}\"dependency:build-classpath\"]{repository} and check that an absolute classpath follows every \"Dependencies classpath:\" line."
+                "Call run_maven with arguments [{offline}\"dependency:build-classpath\"]{repository} and check that an absolute classpath follows every \"Dependencies classpath:\" line and that no POM configures an outputFile for that goal and no -q option hides Maven's goal lines."
             ),
             Self::MixedRepositories => "Set MAVEN_EXECUTION_REPO_PATH to the one local repository that Maven resolves from and restart the server.".to_owned(),
             Self::NoIndexableEntries => "Make sure that the project declares dependencies, and set MAVEN_EXECUTION_REPO_PATH when its local repository is not recognized.".to_owned(),
@@ -122,6 +122,7 @@ pub(super) fn classify_maven_failure(
         _ => {}
     }
     let output = format!("{}\n{}", build.run.stdout, build.run.stderr);
+    let output = strip_ansi(&output);
     // A plugin prefix cannot be resolved offline without downloaded plugin metadata.
     let offline = build.policy_notice.is_some()
         || (!network_enabled && output.contains("No plugin found for prefix"));
