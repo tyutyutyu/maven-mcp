@@ -18,7 +18,7 @@ use cafebabe::{
     },
     constant_pool::ConstantPoolItem,
 };
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -44,8 +44,8 @@ use bounded_read::{ArchiveLimit, BoundedEntryReader, InflateBudget, take};
 use declaration_source::{SliceOutcome, SourceLanguage, SourceOutline};
 pub use persisted::{PersistableRecord, PersistedRecords, SETTLED_AGE, is_settled, was_settled_at};
 
-/// How many classes or hierarchy edges a search over the in-memory facts visits between two
-/// cancellation checkpoints; one unit costs a few comparisons. A search that reads class
+/// How many classes, hierarchy edges or JAR entries a search over the in-memory facts visits
+/// between two cancellation checkpoints; one unit costs a few comparisons. A search that reads class
 /// files checks before every one.
 const SCAN_CHECKPOINT_INTERVAL: usize = 256;
 
@@ -477,13 +477,17 @@ pub struct SourceMatch {
         description = "The matched source was only partly read because of MAX_SOURCE_BYTES; the match is a partial result"
     )]
     pub truncated: bool,
+    #[schemars(
+        description = "The sources JAR of this match was not searched completely (result limit, its share of the size budget, or a partly read source); it may hold further matches"
+    )]
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct SourceSearch {
     pub results: Vec<SourceMatch>,
     #[schemars(
-        description = "The search stopped early (result limit or size budget) or a source was only partly read; the results are a partial result and an empty list does not prove absence"
+        description = "Some sources JAR was not searched completely (result limit, size budget, or a partly read source), also one without a match; the results are a partial result and an empty list does not prove absence"
     )]
     pub incomplete: bool,
     pub scanned_bytes: usize,
@@ -1923,10 +1927,14 @@ impl MavenIndex {
             .collect())
     }
 
+    /// Searches the sources JARs within an aggregate read budget. Each round splits what is
+    /// left of it evenly between the JARs that are not yet read to the end, and what a JAR
+    /// leaves of its share passes to the following ones and to the next round.
     pub fn search_source(
         &self,
         query: &str,
         regex: bool,
+        case_sensitive: bool,
         jar_selector: Option<&str>,
         context_lines: usize,
         limit: Option<usize>,
@@ -1935,72 +1943,120 @@ impl MavenIndex {
         if query.is_empty() {
             bail!("source query must not be empty");
         }
-        let pattern = regex.then(|| Regex::new(query)).transpose()?;
+        let matcher = LineMatcher::new(query, regex, case_sensitive)?;
         let context_lines = context_lines.min(10);
         let limit = self.limit(limit);
-        let total_budget = self.max_source_bytes.saturating_mul(self.max_results);
-        let mut results = Vec::new();
+        let mut budget = self.max_source_bytes.saturating_mul(self.max_results);
+        let mut scans = Vec::new();
+        for (source_index, jar) in self.jars.iter().enumerate() {
+            crate::blocking::checkpoint()?;
+            if jar.is_source() && self.source_matches_selector(source_index, jar, jar_selector) {
+                scans.extend(SourceScan::new(jar)?);
+            }
+        }
+        let mut found = 0usize;
         let mut scanned_bytes = 0usize;
-        let mut incomplete = false;
-        'jars: for (_, source_jar) in self.jars.iter().enumerate().filter(|(source_index, jar)| {
-            jar.is_source() && self.source_matches_selector(*source_index, jar, jar_selector)
-        }) {
-            let mut archive = ZipArchive::new(ArchiveFile::open(&source_jar.path)?)?;
-            let mut inflated = InflateBudget::of_archive(&source_jar.path);
-            for entry_path in source_jar
-                .entries
-                .iter()
-                .filter(|entry| entry.ends_with(".java") || entry.ends_with(".kt"))
-            {
-                crate::blocking::checkpoint()?;
-                let mut entry = BoundedEntryReader::new(
-                    ArchiveEntry::Zip(archive.by_name(entry_path)?),
-                    &mut inflated,
-                );
-                let declared_size = usize::try_from(entry.size()).unwrap_or(usize::MAX);
-                if scanned_bytes.saturating_add(declared_size) > total_budget {
-                    incomplete = true;
-                    break 'jars;
+        let mut advanced = true;
+        while advanced && found < limit {
+            advanced = false;
+            // The JARs of this round that may still use a share of the budget.
+            let mut waiting = scans.iter().filter(|scan| !scan.is_finished()).count();
+            for scan in scans.iter_mut().filter(|scan| !scan.is_finished()) {
+                let share = budget / waiting;
+                waiting -= 1;
+                if scan.next_cost > share {
+                    continue;
                 }
-                let mut bytes = Vec::with_capacity(declared_size.min(self.max_source_bytes));
-                entry.read_bounded(self.max_source_bytes, &mut bytes)?;
-                let truncated = bytes.len() > self.max_source_bytes;
-                incomplete |= truncated;
-                bytes.truncate(self.max_source_bytes);
-                if truncated {
-                    bytes.truncate(complete_utf8_prefix_len(&bytes));
-                }
-                scanned_bytes = scanned_bytes.saturating_add(bytes.len());
-                let text = String::from_utf8_lossy(&bytes);
-                let lines = text.lines().collect::<Vec<_>>();
-                for (line_index, line) in lines.iter().enumerate() {
-                    let matched = pattern
-                        .as_ref()
-                        .map_or_else(|| line.contains(query), |pattern| pattern.is_match(line));
-                    if !matched {
-                        continue;
-                    }
-                    let start = line_index.saturating_sub(context_lines);
-                    let end = (line_index + context_lines + 1).min(lines.len());
-                    results.push(SourceMatch {
-                        source_jar: self.summary(source_jar),
-                        entry: entry_path.clone(),
-                        line: line_index + 1,
-                        context: lines[start..end].join("\n"),
-                        truncated,
-                    });
-                    if results.len() == limit {
-                        incomplete = true;
-                        break 'jars;
-                    }
+                let (next, matches) = (scan.next, scan.matches.len());
+                let used =
+                    self.scan_source_jar(scan, share, &matcher, context_lines, limit - found)?;
+                found += scan.matches.len() - matches;
+                budget = budget.saturating_sub(used);
+                scanned_bytes = scanned_bytes.saturating_add(used);
+                advanced |= scan.next > next;
+                if found == limit {
+                    break;
                 }
             }
         }
+        let incomplete = scans.iter().any(SourceScan::is_incomplete);
+        let results = scans
+            .into_iter()
+            .flat_map(|scan| {
+                let incomplete = scan.is_incomplete();
+                scan.matches.into_iter().map(move |found| SourceMatch {
+                    incomplete,
+                    ..found
+                })
+            })
+            .collect();
         Ok(SourceSearch {
             results,
             incomplete,
             scanned_bytes,
         })
+    }
+
+    /// Reads further entries of one sources JAR until the next one does not fit into `share`
+    /// bytes or `room` further matches are collected; returns the bytes searched. `scan.next`
+    /// stays at an entry at which the matches fill `room`, so the JAR counts as incomplete.
+    fn scan_source_jar(
+        &self,
+        scan: &mut SourceScan<'_>,
+        share: usize,
+        matcher: &LineMatcher,
+        context_lines: usize,
+        room: usize,
+    ) -> Result<usize> {
+        let source_jar = scan.jar;
+        let room = scan.matches.len() + room;
+        let mut archive = ZipArchive::new(ArchiveFile::open(&source_jar.path)?)?;
+        let mut used = 0usize;
+        while let Some(entry_path) = scan.entries.get(scan.next) {
+            crate::blocking::checkpoint()?;
+            let mut entry = BoundedEntryReader::new(
+                ArchiveEntry::Zip(archive.by_name(entry_path)?),
+                &mut scan.inflated,
+            );
+            let declared_size = usize::try_from(entry.size()).unwrap_or(usize::MAX);
+            let cost = declared_size.min(self.max_source_bytes);
+            if cost > share.saturating_sub(used) {
+                scan.next_cost = cost;
+                break;
+            }
+            let mut bytes = Vec::with_capacity(cost);
+            entry.read_bounded(self.max_source_bytes, &mut bytes)?;
+            let truncated = bytes.len() > self.max_source_bytes;
+            scan.truncated |= truncated;
+            bytes.truncate(self.max_source_bytes);
+            if truncated {
+                bytes.truncate(complete_utf8_prefix_len(&bytes));
+            }
+            used = used.saturating_add(bytes.len());
+            let text = String::from_utf8_lossy(&bytes);
+            let lines = text.lines().collect::<Vec<_>>();
+            for (line_index, line) in lines.iter().enumerate() {
+                if !matcher.is_match(line) {
+                    continue;
+                }
+                let start = line_index.saturating_sub(context_lines);
+                let end = (line_index + context_lines + 1).min(lines.len());
+                scan.matches.push(SourceMatch {
+                    source_jar: self.summary(source_jar),
+                    entry: (*entry_path).to_owned(),
+                    line: line_index + 1,
+                    context: lines[start..end].join("\n"),
+                    truncated,
+                    // Known only when the whole search is over.
+                    incomplete: false,
+                });
+                if scan.matches.len() == room {
+                    return Ok(used);
+                }
+            }
+            scan.next += 1;
+        }
+        Ok(used)
     }
 
     pub fn get_declaration_source(
@@ -4317,6 +4373,89 @@ impl SourceBudgets {
         self.by_source
             .entry(source_index)
             .or_insert_with(|| InflateBudget::within_jar(path, self.jar_limit))
+    }
+}
+
+/// Compiles a `search_source` regular expression; the server validates a request with it too.
+pub(crate) fn source_regex(query: &str, case_sensitive: bool) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(query)
+        .case_insensitive(!case_sensitive)
+        .build()
+}
+
+/// How `search_source` matches one source line.
+enum LineMatcher {
+    Exact(String),
+    /// A lower-cased substring, compared with the lower-cased line.
+    Folded(String),
+    Pattern(Regex),
+}
+
+impl LineMatcher {
+    fn new(query: &str, regex: bool, case_sensitive: bool) -> Result<Self, regex::Error> {
+        Ok(if regex {
+            Self::Pattern(source_regex(query, case_sensitive)?)
+        } else if case_sensitive {
+            Self::Exact(query.to_owned())
+        } else {
+            Self::Folded(query.to_lowercase())
+        })
+    }
+
+    fn is_match(&self, line: &str) -> bool {
+        match self {
+            Self::Exact(query) => line.contains(query),
+            Self::Folded(query) => line.to_lowercase().contains(query),
+            Self::Pattern(pattern) => pattern.is_match(line),
+        }
+    }
+}
+
+/// The progress of `search_source` in one sources JAR.
+struct SourceScan<'a> {
+    jar: &'a JarRecord,
+    /// The Java and Kotlin entries, in the order in which they are read.
+    entries: Vec<&'a str>,
+    /// The first entry that is not yet searched.
+    next: usize,
+    /// The budget that the entry at `next` needs; `0` before it is known.
+    next_cost: usize,
+    /// Some entry was only partly read.
+    truncated: bool,
+    inflated: InflateBudget,
+    matches: Vec<SourceMatch>,
+}
+
+impl<'a> SourceScan<'a> {
+    /// `None` for a sources JAR without a source to search, which takes no budget share.
+    fn new(jar: &'a JarRecord) -> Result<Option<Self>, Cancelled> {
+        let mut entries = Vec::new();
+        for (position, entry) in jar.entries.iter().enumerate() {
+            if position.is_multiple_of(SCAN_CHECKPOINT_INTERVAL) {
+                crate::blocking::checkpoint()?;
+            }
+            note_scanned_unit();
+            if entry.ends_with(".java") || entry.ends_with(".kt") {
+                entries.push(entry.as_str());
+            }
+        }
+        Ok((!entries.is_empty()).then(|| Self {
+            jar,
+            entries,
+            next: 0,
+            next_cost: 0,
+            truncated: false,
+            inflated: InflateBudget::of_archive(&jar.path),
+            matches: Vec::new(),
+        }))
+    }
+
+    fn is_finished(&self) -> bool {
+        self.next == self.entries.len()
+    }
+
+    fn is_incomplete(&self) -> bool {
+        self.truncated || !self.is_finished()
     }
 }
 

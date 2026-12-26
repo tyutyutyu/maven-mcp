@@ -20,6 +20,10 @@ becomes the GitHub Release notes.
 
 ### Fixed
 
+- `search_source` no longer stops at the first sources JAR that exhausts the
+  aggregate scan budget: every selected sources JAR gets a share of it, and unused
+  budget passes to the others. Each result has a new `incomplete` field that says
+  whether its sources JAR was searched completely.
 - Classes whose names differ only in letter case are each listed once by
   `search_classes`, counted in `unique_class_count`, and addressable by their
   exact name. `describe_class`, `get_class_source` and `get_declaration_source`
@@ -33,6 +37,9 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- **Behavior change:** `search_source` now ignores letter case by default, for
+  substrings and regular expressions, like the other searches. Set the new
+  `case_sensitive` argument to `true` for the previous exact matching.
 - A project index is built on several threads, so a cold first query answers
   sooner on a multi-core machine, and each JAR's central directory is read once.
   The new `MAX_INDEX_WORKERS` variable (default: the available CPU cores, at

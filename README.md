@@ -283,10 +283,12 @@ The server exposes the following MCP tools:
   capped at `MAX_SOURCE_BYTES`, and the aggregate scan at
   `MAX_SOURCE_BYTES × MAX_RESULTS`; binary and unsupported entries are skipped.
 - `search_source` – searches Java/Kotlin sources from local source artifacts by
-  substring or regular expression, with line numbers and bounded context. Each
-  source is read up to `MAX_SOURCE_BYTES` (the aggregate scan up to
-  `MAX_SOURCE_BYTES × MAX_RESULTS`); `incomplete` is `true` whenever any part of
-  a source was not searched, even with no matches (see below).
+  substring or regular expression, with line numbers and bounded context. Both
+  ignore letter case unless `case_sensitive` is `true` (default `false`). Each
+  source is read up to `MAX_SOURCE_BYTES`, and every sources JAR gets a share of
+  the aggregate `MAX_SOURCE_BYTES × MAX_RESULTS` scan budget; `incomplete` is
+  `true` whenever any part of a source was not searched, even with no matches,
+  and `results[].incomplete` says so for the sources JAR of a match (see below).
 - `get_declaration_source` – returns a focused source excerpt for a class, field,
   or method; overloads are selected by their JVM descriptor, and a declaration
   whose source cannot be proven is reported in `unresolved` (see
@@ -926,16 +928,31 @@ limited by `MAX_SOURCE_BYTES`, while the aggregate read budget is
 `MAX_SOURCE_BYTES × MAX_RESULTS`. The `incomplete` field reports when size or
 result limits prevented a complete search.
 
-`search_source` reads each source up to `MAX_SOURCE_BYTES` (cut at a UTF-8
-character boundary), within the aggregate `MAX_SOURCE_BYTES × MAX_RESULTS` read
-budget; `scanned_bytes` counts the bytes actually searched. Its `incomplete`
-field describes the search, not response paging: it is `true` when any source
-was only partly read (the per-match `truncated` field marks the matches in such
-a source), when the aggregate budget stopped the scan, or when the result
-`limit` was reached; it is `false` only when every source was read completely
-and the result limit was not reached. An empty `results` list with
-`incomplete: true` therefore does not prove that the query is absent. A source
-read error fails the request instead of being reported as a missing match.
+`search_source` matches a substring or a regular expression against each source
+line and ignores letter case by default, so `logger` finds `Logger`. With
+`case_sensitive: true` both match the exact letter case; an inline flag such as
+`(?-i)` in a regular expression overrides the request.
+
+It reads each source up to `MAX_SOURCE_BYTES` (cut at a UTF-8 character
+boundary), within the aggregate `MAX_SOURCE_BYTES × MAX_RESULTS` read budget;
+`scanned_bytes` counts the bytes actually searched. The budget is split evenly
+between the selected sources JARs, so a large JAR cannot keep the later ones
+from being searched: what a JAR does not use of its share passes to the others,
+including JARs that had to stop at their own share. A JAR is read in whole
+source files, in a fixed order, and results are listed in JAR path order.
+
+The `incomplete` field describes the search, not response paging: it is `true`
+when any source was only partly read (the per-match `truncated` field marks the
+matches in such a source), when the budget left part of a sources JAR
+unsearched, or when the result `limit` was reached; it is `false` only when
+every source was read completely and the result limit was not reached. An empty
+`results` list with `incomplete: true` therefore does not prove that the query is
+absent. `results[].incomplete` is `true` when the sources JAR of that match was
+not searched completely, so it may hold further matches; search it alone with
+`jar` to give it the whole budget. A JAR without a match is reported only
+through the top-level field. The result `limit` is not split between JARs, so
+once it is reached the remaining JARs are not searched further. A source read
+error fails the request instead of being reported as a missing match.
 
 `search_providers` interprets `META-INF/services/*`, JPMS `module-info.class`
 `uses`/`provides`, `META-INF/spring.factories`, and
@@ -2547,8 +2564,8 @@ the project index, so the next request sees the new files; after downloading
 them outside the server, call
 `refresh_maven_project`. An unreadable
 sources archive is an MCP error, not an empty result. `incomplete: true` from
-`search_source` means that `MAX_SOURCE_BYTES` or the aggregate scan limit cut
-off part of a source.
+`search_source` means that `MAX_SOURCE_BYTES`, the scan budget or the result
+limit left part of a source or of a sources JAR unsearched.
 
 **Partial diagnostics.** Maven-backed errors quote Maven's own output after
 redaction. That output can be partial:
