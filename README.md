@@ -1195,8 +1195,8 @@ hard glibc 2.39 requirement.
 The binaries link only `libc`, `libm`, `libgcc_s`, and the dynamic loader;
 SQLite is compiled in. `scripts/check-linux-binary.sh` fails CI when a release
 binary needs a newer glibc symbol version or links another shared library. The
-test suite itself runs on the Ubuntu 26.04 CI runners only. Maven runs in its own process group, which is killed on timeout,
-cancellation, EOF, SIGINT, and SIGTERM; `maven-mcp stats` decides whether an
+test suite itself runs on the Ubuntu 26.04 CI runners only. Maven runs in its own process group, which is killed when the
+run ends, on timeout, cancellation, EOF, SIGINT, and SIGTERM; `maven-mcp stats` decides whether an
 instance is live from `/proc/<pid>` and its start time in `/proc/<pid>/stat`,
 and reads RSS from `/proc/self/status`. It deletes a status file only for a
 process proven gone; an unknown liveness keeps the file (see
@@ -1809,6 +1809,28 @@ is removed on success, failure, timeout or request cancellation.
 Native execution is not a sandbox: Maven plugins and tests run with the local
 user's permissions.
 
+### Processes that Maven leaves behind
+
+A plugin or a test can leave a process running after Maven has exited, for
+example a server that `spring-boot:start` or a Docker plugin started, or a forked
+daemon. Such a process usually keeps Maven's `stdout` or `stderr` open. The
+server waits 2 seconds for both streams to end, then stops Maven's process group
+and returns the result:
+
+- `status` and `exit_code` are those of Maven, so a failed build stays a
+  `build_failure` and a successful one stays `success`.
+- `output_cut_short` is `true` (`build.run.output_cut_short` in the results that
+  have a `build` object). `stdout` and `stderr` hold what was written until then.
+
+These 2 seconds are added after Maven's exit, also when `MAVEN_TIMEOUT_SECONDS`
+passes meanwhile. A Maven process that does not exit still ends as `timeout`.
+The next Maven run can start as soon as the result is final.
+
+Long-lived child processes are not supported: every process that is left in
+Maven's process group is stopped when the run ends. Start a server that must
+outlive the build outside the MCP server. A process that leaves the process group
+(for example through `setsid`) is not stopped.
+
 ### Structured Maven runs and the classpath
 
 Every Maven run that the server builds itself, that is every Maven-backed tool
@@ -2278,6 +2300,8 @@ Maven's filesystem or network access.
 
 The response is an object with `status` (`success`, `build_failure`, `timeout`
 or `runner_error`), optional `exit_code`, `duration_ms`, `timed_out`,
+`output_cut_short` (see
+[Processes that Maven leaves behind](#processes-that-maven-leaves-behind)),
 `stdout_truncated`, `stderr_truncated`, `redaction_count`, `stdout` and
 `stderr`. The optional `output` request field (`none`, `tail` by default, or
 `full`) selects how much of `stdout` and `stderr` a successful run returns; see

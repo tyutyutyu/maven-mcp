@@ -1359,20 +1359,24 @@ impl BenchmarkProject {
     }
 }
 
-/// Owns the recorded processes even when a regression assertion unwinds.
+/// A wrapper that writes `before-exit` to both streams and leaves a descendant holding
+/// the pipes that `redirections` does not redirect. It exits with `exit_code`, or waits for
+/// the descendant without one. Owns the recorded processes even when a regression
+/// assertion unwinds.
 pub struct PipeHolder {
     project: PathBuf,
 }
 
 impl PipeHolder {
-    pub fn new(project: &Path, redirections: &str) -> Result<Self> {
+    pub fn new(project: &Path, redirections: &str, exit_code: Option<i32>) -> Result<Self> {
+        let finish = exit_code.map_or_else(|| "wait".to_owned(), |code| format!("exit {code}"));
         let guard = Self {
             project: project.to_owned(),
         };
         write_executable(
             &project.join("mvnw"),
             &format!(
-                "#!/bin/sh\nprintf '%s' \"$$\" > holder-parent.pid\nsleep 30 {redirections} &\nprintf '%s' \"$!\" > holder-child.pid\nexit 0\n"
+                "#!/bin/sh\nprintf '%s' \"$$\" > holder-parent.pid\necho before-exit\necho before-exit >&2\nsleep 30 {redirections} &\nprintf '%s' \"$!\" > holder-child.pid\n{finish}\n"
             ),
         )?;
         Ok(guard)

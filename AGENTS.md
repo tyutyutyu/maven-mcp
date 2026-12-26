@@ -523,6 +523,11 @@ scripts/run-inspector.sh --cli --method tools/list
   existing structured tools. Output parsers still ignore ANSI sequences.
 - EOF, SIGINT, and SIGTERM must stop the server and every active Maven process
   group without leaving an orphan.
+- `MAVEN_TIMEOUT_SECONDS` bounds Maven itself. Once Maven exited, its status is
+  final: the output pipes get 2 more seconds, then the process group is killed and
+  the result has `output_cut_short`. Keep reading the pipes while Maven runs, and
+  keep the captured bytes outside the reader futures, so a pipe that never ends
+  cannot discard them.
 
 ## Documentation and Handoff
 
