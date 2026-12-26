@@ -69,6 +69,8 @@ agent-specific development rules.
 - `src/server/result_store.rs`: the bounded, project-scoped, process-local store
   of oversized tool results (16 results, byte budget, 300 s sliding TTL up to 1800 s,
   oldest first).
+- `src/project/reactor_modules.rs`: reactor module discovery from the POMs:
+  relative, POM-file and profile modules, and the skipped ones.
 - `src/project/argument_policy.rs`: the arguments that `run_maven` rejects unless
   arbitrary execution is allowed.
 - `src/project/wrapper_distribution.rs`: whether the Maven Wrapper can start
@@ -455,6 +457,13 @@ scripts/run-inspector.sh --cli --method tools/list
 - The canonical project root must be equal to or nested below a configured
   trusted directory; use component-aware path containment after canonicalizing
   both sides, so symlinks cannot escape the directory tree.
+- A reactor module may lie outside the project root: its directory and POM must
+  be inside the project root or a trusted directory tree
+  (`src/project/reactor_modules.rs`), and its sources, build outputs and reports
+  are read there. POM content must not reveal anything about other paths:
+  resolve a module path like a request path, and report a symbolic link that
+  does not resolve as outside. Read from a module directory only while it still
+  resolves to itself or after the model was revalidated.
 - Decide trust before reporting anything about a path: resolve a request path
   only with `resolve_trusted_path`, which looks up nothing that is neither
   inside a trusted directory nor on the way to one, and answer every other path

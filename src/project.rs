@@ -35,6 +35,7 @@ use crate::redaction::{
 
 mod argument_policy;
 mod coverage_selection;
+mod reactor_modules;
 mod report_files;
 mod run_trace;
 mod stack_frames;
@@ -42,6 +43,7 @@ mod test_classes;
 mod wrapper_distribution;
 
 use coverage_selection::{CoverageClass, CoverageOwner, LoadedReport};
+use reactor_modules::{ModuleLocation, discover_project};
 use run_trace::{MavenOperation, MavenRunTrace, RunFailure};
 use stack_frames::{ProjectFrame, ReactorSources};
 pub use test_classes::{TestClassList, TestClassSource};
@@ -106,6 +108,27 @@ pub struct MavenModule {
     pub artifact_id: String,
     pub packaging: String,
     pub modules: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "Id of the profile that declares the module or one of its aggregators; absent for a module that needs no profile"
+    )]
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SkippedModuleReason {
+    /// The module directory or POM does not exist.
+    Missing,
+    /// The module leaves the project root and every trusted directory tree.
+    OutsideTrustedDirectory,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct SkippedModule {
+    #[schemars(description = "The declared module directory or POM file, from the project root")]
+    pub path: String,
+    pub reason: SkippedModuleReason,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
@@ -114,6 +137,8 @@ pub struct MavenProject {
     pub packaging: String,
     pub wrapper: bool,
     pub modules: Vec<MavenModule>,
+    #[schemars(description = "Declared modules that are not part of modules")]
+    pub skipped_modules: Vec<SkippedModule>,
 }
 
 #[derive(Debug, Clone)]
@@ -982,6 +1007,11 @@ pub struct MavenRunner {
     executable: MavenExecutable,
     project: MavenProject,
     reactor_coordinates: ReactorCoordinates,
+    module_locations: BTreeMap<String, ModuleLocation>,
+    missing_module_paths: Vec<PathBuf>,
+    /// Canonical module directories outside the root and their project-relative spelling,
+    /// innermost first, which output redaction replaces.
+    outside_directories: Vec<(PathBuf, String)>,
     timeout: Duration,
     max_output_bytes: usize,
     max_results: usize,
@@ -1040,8 +1070,12 @@ impl MavenRunner {
             &config.child_environment,
         )
         .map_err(UnusableExecutable)?;
-        let (project, reactor_coordinates) =
-            discover_project(&root, matches!(executable, MavenExecutable::Wrapper(_)))?;
+        let reactor = discover_project(
+            &root,
+            matches!(executable, MavenExecutable::Wrapper(_)),
+            &config.trusted_project_directories,
+        )?;
+        let outside_directories = outside_directories(&root, &reactor.locations);
         let execution_repository = config
             .execution_repository
             .as_ref()
@@ -1050,8 +1084,11 @@ impl MavenRunner {
         Ok(Self {
             root,
             executable,
-            project,
-            reactor_coordinates,
+            project: reactor.project,
+            reactor_coordinates: reactor.coordinates,
+            module_locations: reactor.locations,
+            missing_module_paths: reactor.missing_paths,
+            outside_directories,
             timeout: config.timeout,
             max_output_bytes: config.max_output_bytes,
             max_results: config.max_results,
@@ -1097,23 +1134,37 @@ impl MavenRunner {
         self.last_test_result_bytes.load(Ordering::Relaxed)
     }
 
-    /// Directories of the root project and every discovered reactor module.
-    pub fn module_directories(&self) -> Vec<PathBuf> {
-        let mut directories = vec![self.root.clone()];
-        directories.extend(self.project.modules.iter().map(|module| {
-            let directory = self.root.join(&module.selector);
-            directory.canonicalize().unwrap_or(directory)
-        }));
-        directories.sort();
-        directories.dedup();
-        directories
+    /// The root project and every discovered reactor module as
+    /// [`crate::index::ReactorLayout`] names them.
+    pub fn module_layout(&self) -> Vec<PathBuf> {
+        let mut layout = vec![self.root.clone()];
+        let locations = self.module_locations.values();
+        layout.extend(locations.map(ModuleLocation::layout_path));
+        layout.sort();
+        layout.dedup();
+        layout
+    }
+
+    /// The POMs of the root project and every discovered reactor module.
+    pub fn reactor_poms(&self) -> Vec<PathBuf> {
+        let locations = self.module_locations.values();
+        std::iter::once(self.root.join("pom.xml"))
+            .chain(locations.map(|location| location.declared_pom.clone()))
+            .collect()
+    }
+
+    /// The directory of the root project (`.`) or of a reactor module.
+    fn module_directory(&self, selector: &str) -> PathBuf {
+        self.module_locations
+            .get(selector)
+            .map_or_else(|| self.root.clone(), |location| location.directory.clone())
     }
 
     /// Files whose content defines the reactor model and the Maven invocation: every module
-    /// POM, the selected executable, the Maven Wrapper and the `.mvn` project configuration.
+    /// POM, also a missing one, the selected executable, the Maven Wrapper and the `.mvn`
+    /// project configuration.
     pub fn fingerprint_paths(&self) -> Vec<PathBuf> {
         let mut paths = vec![
-            self.root.join("pom.xml"),
             self.executable.path().to_owned(),
             self.root.join("mvnw"),
             self.root.join(".mvn/wrapper/maven-wrapper.properties"),
@@ -1121,12 +1172,8 @@ impl MavenRunner {
             self.root.join(".mvn/jvm.config"),
             self.root.join(".mvn/extensions.xml"),
         ];
-        paths.extend(
-            self.project
-                .modules
-                .iter()
-                .map(|module| self.root.join(&module.selector).join("pom.xml")),
-        );
+        paths.extend(self.reactor_poms());
+        paths.extend(self.missing_module_paths.iter().cloned());
         paths.sort();
         paths.dedup();
         paths
@@ -1321,26 +1368,26 @@ impl MavenRunner {
     }
 
     fn reactor_sources(&self) -> ReactorSources<'_> {
-        let modules = self.project.modules.iter();
-        ReactorSources::new(&self.root, modules.map(|module| module.selector.as_str()))
+        let modules = self.module_locations.iter();
+        ReactorSources::new(
+            &self.root,
+            modules.map(|(selector, location)| (selector.as_str(), location.directory.as_path())),
+        )
     }
 
-    /// Selector and directory of the root project and every reactor module whose directory is
-    /// inside the project, for report discovery.
+    /// Selector and directory of the root project and every reactor module, for report
+    /// discovery. A directory that no longer resolves to itself is left out, because it may
+    /// now lead outside the trusted directory trees.
     fn report_modules(&self) -> Vec<(String, PathBuf)> {
         let mut seen = BTreeSet::new();
-        let modules = self.project.modules.iter();
-        std::iter::once(".")
-            .chain(modules.map(|module| module.selector.as_str()))
-            .filter_map(|selector| {
-                let directory = if selector == "." {
-                    self.root.clone()
-                } else {
-                    self.root.join(selector).canonicalize().ok()?
-                };
-                (directory.starts_with(&self.root) && seen.insert(directory.clone()))
-                    .then(|| (selector.to_owned(), directory))
-            })
+        let modules = self.module_locations.iter();
+        std::iter::once((".", self.root.as_path()))
+            .chain(
+                modules
+                    .map(|(selector, location)| (selector.as_str(), location.directory.as_path())),
+            )
+            .filter(|(_, directory)| is_in_place(directory) && seen.insert(directory.to_path_buf()))
+            .map(|(selector, directory)| (selector.to_owned(), directory.to_owned()))
             .collect()
     }
 
@@ -1419,10 +1466,9 @@ impl MavenRunner {
         let selected = module
             .map(|module| {
                 self.require_module(module)?;
-                let directory = self.root.join(module).canonicalize();
-                let directory = directory.context("cannot read the selected module")?;
-                if !directory.starts_with(&self.root) {
-                    bail!("module path escapes project_path");
+                let directory = self.module_directory(module);
+                if !is_in_place(&directory) {
+                    bail!("cannot read the selected module");
                 }
                 Ok(directory)
             })
@@ -1806,7 +1852,7 @@ impl MavenRunner {
             let module_root = if owner.is_group {
                 self.root.clone()
             } else {
-                self.root.join(&owner.name)
+                self.module_directory(&owner.name)
             };
             let mut stale = false;
             for source in &data {
@@ -1841,8 +1887,11 @@ impl MavenRunner {
             modules.insert(".".to_owned(), self.root.clone());
         }
         for module in &self.project.modules {
-            if module.packaging != "pom" {
-                modules.insert(module.selector.clone(), self.root.join(&module.selector));
+            let directory = self.module_directory(&module.selector);
+            // An inactive profile module is never built, so it has no report to miss.
+            let built = module.profile.is_none() || directory.join("target").is_dir();
+            if module.packaging != "pom" && built {
+                modules.insert(module.selector.clone(), directory);
             }
         }
         modules
@@ -2227,6 +2276,13 @@ impl MavenRunner {
             );
         }
         count += replace_path(&mut output, &self.root.to_string_lossy(), "<PROJECT_ROOT>");
+        for (directory, relative) in &self.outside_directories {
+            count += replace_path(
+                &mut output,
+                &directory.to_string_lossy(),
+                &format!("<PROJECT_ROOT>/{relative}"),
+            );
+        }
         if let Some(home) = std::env::var_os("HOME") {
             count += replace_home_path(&mut output, &home.to_string_lossy());
         }
@@ -2574,6 +2630,21 @@ pub const UNTRUSTED_PROJECT: &str = "project_path is not a trusted project: it m
 /// inside a `trusted` directory, and never looks up an entry that is neither inside one nor on
 /// the way to one. Otherwise `<outside>/name/../..` would tell whether `name` exists.
 pub fn resolve_trusted_path(path: &Path, trusted: &[PathBuf]) -> Option<PathBuf> {
+    resolve_within(path, trusted).ok()
+}
+
+/// Why [`resolve_within`] cannot resolve a path.
+#[derive(Debug)]
+enum Unresolved {
+    /// The path leaves the trusted directories, or a symbolic link in it leads nowhere, so
+    /// that where it points stays unknown.
+    Outside,
+    Missing,
+    Unreadable(std::io::Error),
+}
+
+/// Like [`resolve_trusted_path`], and tells why a path does not resolve.
+fn resolve_within(path: &Path, trusted: &[PathBuf]) -> Result<PathBuf, Unresolved> {
     let reachable = |candidate: &Path| {
         trusted
             .iter()
@@ -2583,24 +2654,68 @@ pub fn resolve_trusted_path(path: &Path, trusted: &[PathBuf]) -> Option<PathBuf>
     for component in path.components() {
         if component == Component::ParentDir {
             if !resolved.is_dir() {
-                return None;
+                return Err(Unresolved::Missing);
             }
             resolved.pop();
             continue;
         }
         resolved.push(component);
         if !reachable(&resolved) {
-            return None;
+            return Err(Unresolved::Outside);
         }
-        resolved = resolved.canonicalize().ok()?;
+        resolved = match resolved.canonicalize() {
+            Ok(canonical) => canonical,
+            Err(_) if resolved.is_symlink() => return Err(Unresolved::Outside),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(Unresolved::Missing);
+            }
+            Err(error) => return Err(Unresolved::Unreadable(error)),
+        };
         if !reachable(&resolved) {
-            return None;
+            return Err(Unresolved::Outside);
         }
     }
-    trusted
+    if trusted
         .iter()
         .any(|directory| resolved.starts_with(directory))
-        .then_some(resolved)
+    {
+        Ok(resolved)
+    } else {
+        Err(Unresolved::Outside)
+    }
+}
+
+/// Whether the canonical `directory` still resolves to itself.
+fn is_in_place(directory: &Path) -> bool {
+    directory
+        .canonicalize()
+        .is_ok_and(|current| current == directory)
+}
+
+/// The directories of `locations` outside `root`, each with its spelling from `root`,
+/// innermost first.
+fn outside_directories(
+    root: &Path,
+    locations: &BTreeMap<String, ModuleLocation>,
+) -> Vec<(PathBuf, String)> {
+    let mut directories = locations
+        .values()
+        .map(|location| &location.directory)
+        // A filesystem root or a top-level directory would match unrelated paths.
+        .filter(|directory| !directory.starts_with(root) && directory.components().count() > 2)
+        .map(|directory| {
+            let relative = crate::index::relative_slash_path(root, directory);
+            (directory.clone(), relative)
+        })
+        .collect::<Vec<_>>();
+    directories.sort_by_key(|(directory, _)| std::cmp::Reverse(directory.components().count()));
+    directories.dedup();
+    directories
 }
 
 /// The project checks of `canonical_project_root` for a `root` that passed the trust check.
@@ -2638,152 +2753,9 @@ pub fn canonical_project_root(project_path: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct RawProject {
-    group_id: Option<String>,
-    #[serde(default)]
-    artifact_id: String,
-    version: Option<String>,
-    parent: Option<RawParent>,
-    packaging: Option<String>,
-    #[serde(default)]
-    modules: RawModules,
-}
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct RawParent {
-    group_id: Option<String>,
-    version: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct RawModules {
-    #[serde(rename = "module", default)]
-    modules: Vec<String>,
-}
-
 /// `groupId:artifactId` of the root and every reactor module that declares or inherits a
 /// `groupId`, with the version it declares or inherits, or `None` when that is not a literal.
 pub type ReactorCoordinates = BTreeMap<String, Option<String>>;
-
-/// A reactor project and its entry in [`ReactorCoordinates`], if it has one.
-type DiscoveredModule = (MavenModule, Option<(String, Option<String>)>);
-
-fn discover_project(root: &Path, wrapper: bool) -> Result<(MavenProject, ReactorCoordinates)> {
-    let mut discovered = BTreeMap::new();
-    discover_module(
-        root,
-        root,
-        ".",
-        &mut discovered,
-        &mut BTreeSet::new(),
-        &mut crate::config::XmlBudget::default(),
-        0,
-    )?;
-    let coordinates = discovered
-        .values()
-        .filter_map(|(_, coordinate)| coordinate.clone())
-        .collect();
-    let (root_module, _) = discovered
-        .remove(".")
-        .context("root project was not discovered")?;
-    let project = MavenProject {
-        artifact_id: root_module.artifact_id,
-        packaging: root_module.packaging,
-        wrapper,
-        modules: discovered.into_values().map(|(module, _)| module).collect(),
-    };
-    Ok((project, coordinates))
-}
-
-fn discover_module(
-    root: &Path,
-    directory: &Path,
-    selector: &str,
-    discovered: &mut BTreeMap<String, DiscoveredModule>,
-    visited: &mut BTreeSet<PathBuf>,
-    xml_budget: &mut crate::config::XmlBudget,
-    depth: usize,
-) -> Result<()> {
-    if depth > crate::config::MAX_XML_DEPTH {
-        bail!("module discovery exceeds MAX_XML_DEPTH");
-    }
-    let directory = directory.canonicalize()?;
-    if !directory.starts_with(root) {
-        bail!("module path escapes project_path");
-    }
-    if !visited.insert(directory.clone()) {
-        return Ok(());
-    }
-    let xml = xml_budget
-        .read(&directory.join("pom.xml"))
-        .map_err(|error| anyhow::anyhow!("module {selector} has no readable pom.xml: {error:#}"))?;
-    let raw: RawProject = quick_xml::de::from_str(&xml)
-        .with_context(|| format!("cannot parse module POM for {selector}"))?;
-    let child_selectors = raw
-        .modules
-        .modules
-        .iter()
-        .map(|module| normalize_module_selector(selector, module))
-        .collect::<Result<Vec<_>>>()?;
-    let (parent_group_id, parent_version) = raw
-        .parent
-        .map_or((None, None), |parent| (parent.group_id, parent.version));
-    let version = raw
-        .version
-        .or(parent_version)
-        .map(|version| version.trim().to_owned())
-        .filter(|version| !version.is_empty() && !version.contains("${"));
-    let coordinate = raw.group_id.or(parent_group_id).map(|group_id| {
-        let coordinate = format!("{}:{}", group_id.trim(), raw.artifact_id.trim());
-        (coordinate, version)
-    });
-    let discovered_module = MavenModule {
-        selector: selector.to_owned(),
-        artifact_id: raw.artifact_id,
-        packaging: raw.packaging.unwrap_or_else(|| "jar".to_owned()),
-        modules: child_selectors.clone(),
-    };
-    discovered.insert(selector.to_owned(), (discovered_module, coordinate));
-    for (module, child_selector) in raw.modules.modules.iter().zip(child_selectors) {
-        let child = directory
-            .join(module)
-            .canonicalize()
-            .with_context(|| format!("module {child_selector} is not a readable directory"))?;
-        if !child.starts_with(root) {
-            bail!("module path escapes project_path");
-        }
-        discover_module(
-            root,
-            &child,
-            &child_selector,
-            discovered,
-            visited,
-            xml_budget,
-            depth + 1,
-        )?;
-    }
-    Ok(())
-}
-
-fn normalize_module_selector(parent: &str, module: &str) -> Result<String> {
-    let path = Path::new(module);
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        bail!("module selector must remain inside project_path");
-    }
-    let normalized = if parent == "." {
-        module.to_owned()
-    } else {
-        format!("{parent}/{module}")
-    };
-    Ok(normalized.replace('\\', "/"))
-}
 
 /// Neither the project's Maven Wrapper nor `MAVEN_EXECUTABLE` yields a Maven to run. Unlike
 /// a rejected project path or POM, the request did not cause this.
@@ -3876,7 +3848,9 @@ fn module_selector(project: &MavenProject, artifact_id: &str) -> String {
     project
         .modules
         .iter()
-        .find(|module| module.artifact_id == artifact_id)
+        .filter(|module| module.artifact_id == artifact_id)
+        // A module that needs no profile wins over a profile's variant of it.
+        .min_by_key(|module| module.profile.is_some())
         .map_or_else(|| ".".to_owned(), |module| module.selector.clone())
 }
 

@@ -2443,6 +2443,76 @@ async fn inspect_reports_the_trusted_wrapper_project() -> Result<()> {
 }
 
 #[tokio::test]
+async fn inspect_reports_relative_file_profile_and_skipped_modules() -> Result<()> {
+    let (_server, client, project_path) = project_client().await?;
+    let project = Path::new(&project_path);
+    let pom = |relative: &str, artifact_id: &str, body: &str| -> Result<()> {
+        let path = project.join(relative);
+        std::fs::create_dir_all(path.parent().expect("a POM has a directory"))?;
+        std::fs::write(
+            path,
+            format!("<project><artifactId>{artifact_id}</artifactId>{body}</project>"),
+        )?;
+        Ok(())
+    };
+    let inspect = || {
+        call(
+            &client,
+            "inspect_maven_project",
+            json!({ "project_path": project_path }),
+        )
+    };
+    pom(
+        "pom.xml",
+        "fixture-project",
+        "<packaging>pom</packaging>\
+         <modules><module>../shared</module><module>sub/pom-x.xml</module>\
+         <module>generated</module><module>../../../../outside</module></modules>\
+         <profiles><profile><id>it</id><modules><module>integration</module></modules>\
+         </profile></profiles>",
+    )?;
+    pom("../shared/pom.xml", "shared", "")?;
+    pom("sub/pom-x.xml", "sub-x", "")?;
+    pom("integration/pom.xml", "integration", "")?;
+
+    let inspected = inspect().await?;
+
+    assert_eq!(
+        inspected["modules"],
+        json!([
+            { "selector": "../shared", "artifact_id": "shared", "packaging": "jar", "modules": [] },
+            {
+                "selector": "integration",
+                "artifact_id": "integration",
+                "packaging": "jar",
+                "modules": [],
+                "profile": "it"
+            },
+            { "selector": "sub/pom-x.xml", "artifact_id": "sub-x", "packaging": "jar", "modules": [] }
+        ])
+    );
+    assert_eq!(
+        inspected["skipped_modules"],
+        json!([
+            { "path": "../../../../outside", "reason": "outside_trusted_directory" },
+            { "path": "generated", "reason": "missing" }
+        ])
+    );
+
+    // A module that appears, as one that a profile generates does, is read by the next call.
+    pom("generated/pom.xml", "generated", "")?;
+    let inspected = inspect().await?;
+    assert_eq!(inspected["modules"][1]["selector"], "generated");
+    assert_eq!(
+        inspected["skipped_modules"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn project_tools_reject_projects_outside_the_trusted_tree() -> Result<()> {
     let (_server, client, _) = project_client().await?;
     let other_server = TestServer::start_with_project().await?;
@@ -4610,6 +4680,39 @@ async fn reactor_outputs_are_indexed_and_unselected_artifacts_are_not() -> Resul
     assert_eq!(support::controlled_classpath_runs(&project), runs + 1);
     class_names(&client, &project, "One").await?;
     assert_eq!(support::controlled_classpath_runs(&project), runs + 1);
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn outputs_of_an_external_pom_file_module_are_indexable_on_their_own() -> Result<()> {
+    let (server, project) = controlled_project().await?;
+    std::fs::write(
+        project.join("pom.xml"),
+        "<project><groupId>org.example</groupId><artifactId>fixture-project</artifactId>\
+         <version>1.0</version><packaging>pom</packaging>\
+         <modules><module>../shared/pom-x.xml</module></modules></project>",
+    )?;
+    let shared = project
+        .parent()
+        .expect("the project has a parent")
+        .join("shared");
+    std::fs::create_dir_all(&shared)?;
+    std::fs::write(
+        shared.join("pom-x.xml"),
+        "<project><groupId>org.example</groupId><artifactId>shared</artifactId>\
+         <version>1.0</version></project>",
+    )?;
+    let classes = shared.join("target/classes");
+    support::write_class_directory(&classes, &class_list(&["org/example/SharedOne"]))?;
+    support::set_controlled_classpath(&project, &[classes])?;
+    let client = server.connect().await?;
+
+    assert_eq!(
+        class_names(&client, &project, "One").await?,
+        names(&["org.example.SharedOne"])
+    );
 
     client.cancel().await?;
     Ok(())

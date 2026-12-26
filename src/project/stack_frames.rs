@@ -1,12 +1,12 @@
 //! Locates the first frame of a test stack trace that belongs to a reactor module.
 //!
 //! Report content is untrusted: a frame only names a source file below a conventional source
-//! root of a reactor module, and a file outside the canonical project root is never matched.
+//! root of a reactor module, and a file outside both the canonical project root and that
+//! module's directory is never matched.
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::Path};
+
+use crate::index::relative_slash_path;
 
 /// Source roots of a reactor module that stack frames are matched against.
 const SOURCE_ROOTS: [&str; 4] = [
@@ -21,7 +21,8 @@ const SOURCE_ROOTS: [&str; 4] = [
 pub(super) struct ProjectFrame {
     /// Selector of the reactor module, `.` for the root project.
     pub module: String,
-    /// Source file relative to the canonical project root.
+    /// Source file relative to the canonical project root, starting with `../` for a module
+    /// outside it.
     pub file: String,
     pub line: u32,
 }
@@ -30,17 +31,20 @@ pub(super) struct ProjectFrame {
 /// library frames that repeat in every trace are looked up once.
 pub(super) struct ReactorSources<'a> {
     root: &'a Path,
-    /// Module selectors, `.` for the root project.
-    modules: Vec<&'a str>,
+    /// Module selectors, `.` for the root project, and their canonical directories.
+    modules: Vec<(&'a str, &'a Path)>,
     /// Module and project-relative file of every match of a package-relative source path.
     found: BTreeMap<String, Vec<(&'a str, String)>>,
 }
 
 impl<'a> ReactorSources<'a> {
-    pub(super) fn new(root: &'a Path, modules: impl IntoIterator<Item = &'a str>) -> Self {
+    pub(super) fn new(
+        root: &'a Path,
+        modules: impl IntoIterator<Item = (&'a str, &'a Path)>,
+    ) -> Self {
         Self {
             root,
-            modules: std::iter::once(".").chain(modules).collect(),
+            modules: std::iter::once((".", root)).chain(modules).collect(),
             found: BTreeMap::new(),
         }
     }
@@ -64,7 +68,11 @@ impl<'a> ReactorSources<'a> {
                 .or_insert_with_key(|source| find_source(root, modules, source));
             let (module, file) = matches
                 .iter()
-                .find(|(module, _)| report_module == Some(&module_directory(root, module)))
+                .find(|(module, _)| {
+                    modules.iter().any(|(selector, directory)| {
+                        selector == module && report_module == Some(*directory)
+                    })
+                })
                 .or_else(|| matches.first())?;
             Some(ProjectFrame {
                 module: (*module).to_owned(),
@@ -75,28 +83,24 @@ impl<'a> ReactorSources<'a> {
     }
 }
 
-fn module_directory(root: &Path, module: &str) -> PathBuf {
-    if module == "." {
-        root.to_owned()
-    } else {
-        root.join(module)
-    }
-}
-
-fn find_source<'a>(root: &Path, modules: &[&'a str], source: &str) -> Vec<(&'a str, String)> {
+fn find_source<'a>(
+    root: &Path,
+    modules: &[(&'a str, &Path)],
+    source: &str,
+) -> Vec<(&'a str, String)> {
     modules
         .iter()
-        .filter_map(|module| {
-            let directory = module_directory(root, module);
+        .filter_map(|(module, directory)| {
             SOURCE_ROOTS.iter().find_map(|source_root| {
                 let file = directory
                     .join(source_root)
                     .join(source)
                     .canonicalize()
                     .ok()
-                    .filter(|file| file.is_file())?;
-                let relative = file.strip_prefix(root).ok()?.to_str()?;
-                Some((*module, relative.to_owned()))
+                    .filter(|file| file.is_file())
+                    .filter(|file| file.starts_with(root) || file.starts_with(directory))?;
+                file.to_str()?;
+                Some((*module, relative_slash_path(root, &file)))
             })
         })
         .collect()

@@ -20,6 +20,15 @@ becomes the GitHub Release notes.
 
 ### Fixed
 
+- One unusual `<module>` no longer makes every tool fail for the whole project.
+  A module outside the project root is read when it is inside a trusted
+  directory tree, a `<module>` may name a POM file, and a module that is missing
+  or outside every trusted directory tree is skipped.
+  `inspect_maven_project` lists the skipped ones in the new `skipped_modules`
+  field (`path`, `reason`: `missing` or `outside_trusted_directory`).
+- Modules that profiles declare are now part of the reactor model, with the new
+  `profile` field, instead of failing with `unknown reactor module`. Their test
+  and coverage reports are read too. Profiles are not activated for Maven runs.
 - `MAX_PROJECT_INDEX_BYTES` now bounds what an index build retains. A build
   claims the estimated size of each JAR as it reads it, starting with an upper
   bound from its entry count and name bytes, instead of the size of the

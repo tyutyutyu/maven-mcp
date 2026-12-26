@@ -461,7 +461,13 @@ fn xml_limits_reach_pom_effective_pom_jacoco_and_surefire_parsers() {
         for path in [&root.path().join("pom.xml"), &effective, &jacoco, &surefire] {
             fs::write(path, &xml).unwrap();
         }
-        assert!(format!("{:#}", discover_project(root.path(), true).unwrap_err()).contains(limit));
+        assert!(
+            format!(
+                "{:#}",
+                discover_project(root.path(), true, &[]).unwrap_err()
+            )
+            .contains(limit)
+        );
         assert!(format!("{:#}", parse_effective_pom(&effective).unwrap_err()).contains(limit));
         assert!(format!("{:#}", runner.read_jacoco_reports().err().unwrap()).contains(limit));
         let errors = parse_test_reports(
@@ -594,31 +600,6 @@ fn selects_an_absolute_system_maven_without_a_wrapper() {
     let runner = MavenRunner::discover(&config).unwrap();
     assert!(!runner.project().wrapper);
     assert_eq!(runner.project().artifact_id, "single");
-}
-
-#[test]
-fn rejects_module_paths_outside_the_configured_root() {
-    let parent = TempDir::new().unwrap();
-    let root = parent.path().join("project");
-    let outside = parent.path().join("outside");
-    write_pom(&root.join("pom.xml"), "root", "pom", &["../outside"]);
-    write_pom(&outside.join("pom.xml"), "outside", "jar", &[]);
-    write_wrapper_properties(&root);
-    write_executable(&root.join("mvnw"), "#!/bin/sh\nexit 0\n");
-    let config = ProjectExecutionConfig {
-        project_root: root,
-        maven_executable: None,
-        execution_repository: None,
-        timeout: Duration::from_secs(1),
-        max_output_bytes: 1024,
-        max_results: 100,
-        network_enabled: false,
-        allow_arbitrary_execution: false,
-        java_environment: JavaEnvironment::Inherit,
-        child_environment: ChildEnvironment::default(),
-    };
-
-    assert!(MavenRunner::discover(&config).is_err());
 }
 
 #[tokio::test]
@@ -3439,7 +3420,8 @@ fn stack_frames_resolve_only_source_files_inside_the_project() {
         root_path.join("core/src/test/java/org/escape"),
     )
     .unwrap();
-    let mut sources = ReactorSources::new(&root_path, ["core"]);
+    let core = root_path.join("core");
+    let mut sources = ReactorSources::new(&root_path, [("core", core.as_path())]);
     let report = root_path.join("core/target/surefire-reports/TEST-FooTest.xml");
 
     for ignored in [
