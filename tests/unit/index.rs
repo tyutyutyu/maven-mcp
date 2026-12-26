@@ -4514,6 +4514,51 @@ fn scoped_index_without_a_repository_indexes_reactor_outputs_only() {
 }
 
 #[test]
+fn reactor_outputs_outside_the_root_and_of_pom_file_modules_are_indexed() {
+    let workspace = TempDir::new().unwrap();
+    let workspace = workspace.path().canonicalize().unwrap();
+    let root = workspace.join("app");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("pom.xml"),
+        "<project><groupId>org.reactor</groupId><artifactId>app</artifactId><version>1</version></project>",
+    )
+    .unwrap();
+    let shared = workspace.join("shared");
+    write_module_pom(&shared, "shared", "2.0");
+    let shared_classes = shared.join("target/classes");
+    write_class_directory(&shared_classes, &[("org/reactor/Shared.class", b"x")]);
+    // A module that names its POM file, which `pom.xml` of the same directory does not replace.
+    let sub = root.join("sub");
+    write_module_pom(&sub, "variant", "3.0");
+    std::fs::rename(sub.join("pom.xml"), sub.join("pom-x.xml")).unwrap();
+    let variant_jar = sub.join("target/variant-3.0.jar");
+    write_jar(&variant_jar, &[("org/reactor/Variant.class", b"x")]);
+
+    let modules = [root.clone(), shared.clone(), sub.join("pom-x.xml")];
+    let scoped = MavenIndex::build_scoped(
+        None,
+        &ReactorLayout {
+            root: &root,
+            modules: &modules,
+        },
+        &[shared_classes.clone(), variant_jar],
+        50,
+        1024,
+    )
+    .unwrap();
+
+    assert!(scoped.unindexed.is_empty(), "{:?}", scoped.unindexed);
+    let jar = &scoped.index.search_jars("shared", None)[0];
+    assert_eq!(jar.coordinate, "org.reactor:shared:2.0");
+    assert_eq!(jar.path, "../shared/target/classes");
+    assert_eq!(
+        scoped.index.search_jars("variant", None)[0].coordinate,
+        "org.reactor:variant:3.0"
+    );
+}
+
+#[test]
 fn estimated_index_bytes_grow_with_indexed_content() {
     let empty = TempDir::new().unwrap();
     let (_root, small) = fixture();

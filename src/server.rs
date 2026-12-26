@@ -1142,7 +1142,7 @@ impl MavenMcpServer {
                     let context = classpath_context(&ContextSources {
                         root: &root,
                         config: &config,
-                        reactor_poms: &reactor_poms(&runner),
+                        reactor_poms: &runner.reactor_poms(),
                         installation: &runner.installation_configuration(),
                     });
                     let reader = reusable.then(|| cache.reader()).flatten();
@@ -1260,7 +1260,7 @@ impl MavenMcpServer {
             let inputs = match (&repository_root, capture) {
                 // A mixed classpath fails the build explicitly; the inputs are not needed then.
                 (Ok(repository_root), true) => {
-                    let reactor_poms = reactor_poms(&runner);
+                    let reactor_poms = runner.reactor_poms();
                     let installation = runner.installation_configuration();
                     resolution_inputs(&ResolutionSources {
                         root: &root,
@@ -1312,13 +1312,17 @@ impl MavenMcpServer {
                 ));
             }
         };
-        if !has_indexable_jars(&classpath.paths, root, repository_root.is_some()) {
+        let modules = snapshot.runner.module_layout();
+        let reactor = ReactorLayout {
+            root,
+            modules: &modules,
+        };
+        if !has_indexable_jars(&classpath.paths, &reactor, repository_root.is_some()) {
             return BuildOutcome::Failed(ClasspathFailure::NoIndexableEntries.into_error(
                 "Maven classpath did not contain indexable local repository JARs",
                 &self.config.execution,
             ));
         }
-        let modules = snapshot.runner.module_directories();
         // Class directories are stamped file by file, so editing a nested class invalidates.
         let stamped_paths = classpath.paths.clone();
         let stamped_repository = repository_root.clone();
@@ -2023,15 +2027,6 @@ fn maven_failure_detail(build: &MavenBuildResult) -> String {
     bounded
 }
 
-/// Every reactor POM among the runner's fingerprinted files.
-fn reactor_poms(runner: &MavenRunner) -> Vec<PathBuf> {
-    runner
-        .fingerprint_paths()
-        .into_iter()
-        .filter(|path| path.file_name().is_some_and(|name| name == "pom.xml"))
-        .collect()
-}
-
 fn repository_root_for(
     paths: &[PathBuf],
     project_root: &Path,
@@ -2046,8 +2041,15 @@ fn repository_root_for(
 
 /// A classpath is indexable when it names repository artifacts below a recognized repository
 /// root, or reactor outputs of the project. Entries that are neither fail the build later.
-fn has_indexable_jars(paths: &[PathBuf], project_root: &Path, has_repository: bool) -> bool {
-    has_repository || paths.iter().any(|path| path.starts_with(project_root))
+fn has_indexable_jars(
+    paths: &[PathBuf],
+    reactor: &ReactorLayout<'_>,
+    has_repository: bool,
+) -> bool {
+    has_repository
+        || paths
+            .iter()
+            .any(|path| path.starts_with(reactor.root) || reactor.output_module(path).is_some())
 }
 
 const MAX_REPORTED_UNINDEXED_ENTRIES: usize = 3;
@@ -2544,7 +2546,7 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "Return the validated root POM, packaging, Maven Wrapper, and reactor module model of the canonical project root without starting Maven",
+        description = "Return the validated root POM, packaging, Maven Wrapper, and reactor module model of the canonical project root without starting Maven. Profile modules carry their profile id; modules that are missing or outside every trusted directory tree are listed in skipped_modules",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

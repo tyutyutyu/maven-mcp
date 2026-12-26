@@ -87,8 +87,8 @@ pub(super) struct TestClassFilter<'a> {
     pub(super) limit: usize,
 }
 
-/// Lists the test classes below the canonical `root`, whose reactor module directories
-/// (the root included) are `modules`. Blocking.
+/// Lists the test classes of the canonical `root`, whose reactor module directories
+/// (the root included) are `modules`. A module may lie outside `root`. Blocking.
 pub(super) fn list(
     root: &Path,
     modules: &[PathBuf],
@@ -221,7 +221,22 @@ fn source_classes(
     skipped: &mut usize,
 ) -> Result<bool> {
     let mut found = false;
-    for entry in WalkDir::new(filter.module.unwrap_or(root)).follow_links(false) {
+    // Modules outside the root are walked on their own; an ancestor of the root is not.
+    let trees = match filter.module {
+        Some(module) => vec![module],
+        None => std::iter::once(root)
+            .chain(
+                modules
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .filter(|module| !module.starts_with(root) && !root.starts_with(module)),
+            )
+            .collect(),
+    };
+    let entries = trees
+        .into_iter()
+        .flat_map(|tree| WalkDir::new(tree).follow_links(false));
+    for entry in entries {
         crate::blocking::checkpoint()?;
         let entry = match entry {
             Ok(entry) => entry,
@@ -252,7 +267,7 @@ fn source_classes(
         }
         if !path
             .canonicalize()
-            .is_ok_and(|canonical| canonical.starts_with(root))
+            .is_ok_and(|canonical| modules.iter().any(|module| canonical.starts_with(module)))
         {
             *skipped += 1;
             continue;

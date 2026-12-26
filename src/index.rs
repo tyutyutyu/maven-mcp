@@ -5,7 +5,7 @@ use std::{
     mem::size_of,
     num::NonZeroU32,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -2967,9 +2967,19 @@ fn repository_identity(root: &Path, path: &Path) -> Option<JarIdentity> {
     })
 }
 
-fn relative_slash_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
+/// `path` as written from `root`, both absolute and without `.` or `..` components: a path
+/// outside `root` starts with `../`.
+pub(crate) fn relative_slash_path(root: &Path, path: &Path) -> String {
+    let shared = root
+        .components()
+        .zip(path.components())
+        .take_while(|(left, right)| left == right)
+        .count();
+    root.components()
+        .skip(shared)
+        .map(|_| Component::ParentDir)
+        .chain(path.components().skip(shared))
+        .collect::<PathBuf>()
         .to_string_lossy()
         .replace('\\', "/")
 }
@@ -2985,14 +2995,15 @@ fn scoped_identity(
         return repository_identity(repository_root, path)
             .ok_or(UnindexedReason::NotMavenRepositoryLayout);
     }
-    let Some(module_directory) = reactor.output_module(path) else {
+    let Some(module_pom) = reactor.output_module(path) else {
         return Err(UnindexedReason::OutsideRepositoryAndReactor);
     };
-    reactor_identity(reactor.root, module_directory, path)
-        .ok_or(UnindexedReason::UnresolvedReactorCoordinate)
+    reactor_identity(reactor, &module_pom, path).ok_or(UnindexedReason::UnresolvedReactorCoordinate)
 }
 
-/// The project root and its reactor module directories, as discovered from the POMs.
+/// The project root and its reactor modules, as discovered from the POMs: each module is its
+/// directory, or its POM file when that is not the directory's `pom.xml`. A module may lie
+/// outside the root.
 #[derive(Debug, Clone, Copy)]
 pub struct ReactorLayout<'a> {
     pub root: &'a Path,
@@ -3000,15 +3011,33 @@ pub struct ReactorLayout<'a> {
 }
 
 impl ReactorLayout<'_> {
-    /// The innermost module whose `target` build directory contains `path`.
-    fn output_module(&self, path: &Path) -> Option<&Path> {
+    /// The POM of the innermost module whose `target` build directory contains `path`. A
+    /// directory's `pom.xml` wins over other POM files of the same directory.
+    pub(crate) fn output_module(&self, path: &Path) -> Option<PathBuf> {
         self.modules
             .iter()
-            .filter(|module| {
-                module.starts_with(self.root) && path.starts_with(module.join("target"))
+            .filter_map(|module| {
+                let is_pom_file =
+                    module.extension().is_some_and(|value| value == "xml") && module.is_file();
+                let (directory, pom) = if is_pom_file {
+                    (module.parent()?, module.clone())
+                } else {
+                    (module.as_path(), module.join("pom.xml"))
+                };
+                path.starts_with(directory.join("target"))
+                    .then(|| ((directory.components().count(), !is_pom_file), pom))
             })
-            .max_by_key(|module| module.components().count())
-            .map(PathBuf::as_path)
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, pom)| pom)
+    }
+
+    /// Whether `pom` is the root's or that of a module directory, so it may be read.
+    fn holds(&self, pom: &Path) -> bool {
+        pom.starts_with(self.root)
+            || self
+                .modules
+                .iter()
+                .any(|module| pom.parent() == Some(module.as_path()) || pom == module)
     }
 }
 
@@ -3092,7 +3121,7 @@ fn read_reactor_pom(path: &Path) -> Option<ReactorPom> {
 
 /// Properties visible to a module POM: its own over those of its parents inside the reactor.
 fn inherited_properties(
-    reactor_root: &Path,
+    reactor: &ReactorLayout<'_>,
     module_pom: &Path,
     pom: &ReactorPom,
 ) -> BTreeMap<String, String> {
@@ -3119,7 +3148,7 @@ fn inherited_properties(
         let Ok(candidate) = candidate.canonicalize() else {
             break;
         };
-        if !candidate.starts_with(reactor_root) || candidate == current {
+        if !reactor.holds(&candidate) || candidate == current {
             break;
         }
         let Some(parent_pom) = read_reactor_pom(&candidate) else {
@@ -3182,9 +3211,11 @@ fn interpolate(value: &str, lookup: &BTreeMap<String, String>, depth: usize) -> 
 /// Resolves a module's coordinate the way Maven interpolates it for CI-friendly versions:
 /// inherited groupId/version, POM properties of the module and its in-reactor parents, and
 /// `.mvn/maven.config` user properties.
-fn reactor_module_coordinate(reactor_root: &Path, module_directory: &Path) -> Option<ArtifactKey> {
-    let module_pom = module_directory.join("pom.xml");
-    let pom = read_reactor_pom(&module_pom)?;
+fn reactor_module_coordinate(
+    reactor: &ReactorLayout<'_>,
+    module_pom: &Path,
+) -> Option<ArtifactKey> {
+    let pom = read_reactor_pom(module_pom)?;
     let parent = pom.parent.as_ref();
     let raw_group = pom
         .group_id
@@ -3195,7 +3226,7 @@ fn reactor_module_coordinate(reactor_root: &Path, module_directory: &Path) -> Op
         .clone()
         .or_else(|| parent.and_then(|parent| parent.version.clone()))?;
     let raw_artifact = pom.artifact_id.clone()?;
-    let mut lookup = inherited_properties(reactor_root, &module_pom, &pom);
+    let mut lookup = inherited_properties(reactor, module_pom, &pom);
     for (name, value) in [
         ("groupId", &raw_group),
         ("artifactId", &raw_artifact),
@@ -3217,7 +3248,7 @@ fn reactor_module_coordinate(reactor_root: &Path, module_directory: &Path) -> Op
             }
         }
     }
-    lookup.extend(maven_config_properties(reactor_root));
+    lookup.extend(maven_config_properties(reactor.root));
     let resolve = |value: &str| {
         interpolate(value.trim(), &lookup, MAX_INTERPOLATION_DEPTH)
             .filter(|value| !value.is_empty() && !value.contains("${"))
@@ -3260,11 +3291,11 @@ fn documented_classifier(classifier: Option<&str>) -> Option<Option<&str>> {
 /// Identifies a reactor module output: a JAR (conventionally or `finalName`-named) or a
 /// class directory below the module build directory. `test-classes` maps to `tests`.
 fn reactor_identity(
-    reactor_root: &Path,
-    module_directory: &Path,
+    reactor: &ReactorLayout<'_>,
+    module_pom: &Path,
     path: &Path,
 ) -> Option<JarIdentity> {
-    let key = reactor_module_coordinate(reactor_root, module_directory)?;
+    let key = reactor_module_coordinate(reactor, module_pom)?;
     let file_name = path.file_name()?.to_str()?;
     let classifier = if path.is_dir() {
         (file_name == "test-classes").then(|| "tests".to_owned())
@@ -3283,7 +3314,7 @@ fn reactor_identity(
     Some(JarIdentity {
         key,
         classifier,
-        relative_path: relative_slash_path(reactor_root, path),
+        relative_path: relative_slash_path(reactor.root, path),
     })
 }
 
@@ -4226,7 +4257,7 @@ pub(crate) fn directory_entry_path(root: &Path, name: &str) -> Option<PathBuf> {
     if name.is_empty()
         || !relative
             .components()
-            .all(|component| matches!(component, std::path::Component::Normal(_)))
+            .all(|component| matches!(component, Component::Normal(_)))
     {
         return None;
     }

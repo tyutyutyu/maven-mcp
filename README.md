@@ -154,6 +154,8 @@ continue at step 3 with `<root>/stable/maven-mcp` as the binary path.
   a symlink cannot escape a tree. Trust is decided before anything else about
   the path is reported, and it is checked again immediately before Maven starts.
   Neither the requested path nor the client's working directory grants trust.
+  [Reactor modules](#reactor-modules) may lie outside the project root, but only
+  inside a trusted directory tree.
   Without the variable, every project tool is refused (see
   [Opt-in Project Execution](#opt-in-project-execution)).
 - **Lazy project index.** The first index-dependent request of a project builds
@@ -302,6 +304,40 @@ The server exposes the following MCP tools:
 - `read_tool_result_page` – returns the next bounded page of a tool result that
   was too large for one MCP response and came back as a `deferred_result`
   marker (see [Oversized results and paging](#oversized-results-and-paging)).
+
+### Reactor modules
+
+The server reads the reactor model from the `<modules>` elements of the POMs,
+also those inside `<profiles>`, without starting Maven. A `<module>` value is a
+directory with a `pom.xml`, or a POM file whose name ends with `.xml`. It is
+resolved from the directory of the declaring POM, as Maven resolves it.
+
+The `selector` of a module is that path from the canonical project root, for
+example `core`, `../shared` or `sub/pom-x.xml`. It is the value of the `module`
+argument of other tools.
+
+A module may lie outside the project root when it stays inside a trusted
+directory tree. The server then reads its POM, sources, build outputs and
+reports like those of any other module.
+
+A module that only profiles declare, and every module below it, has a `profile`
+field with the id of the declaring profile (`default` for a profile without an
+id). The server does not evaluate or activate profiles: it lists the modules of
+every profile, and Maven rejects a `module` selector whose profile is not active
+in the run.
+
+A module that cannot be read does not fail the project. It is listed in
+`skipped_modules` as `{ "path", "reason" }`; the modules that it would declare
+stay unknown.
+
+| `reason` | Meaning |
+| --- | --- |
+| `missing` | The module directory or its POM does not exist, for example one that a profile generates. |
+| `outside_trusted_directory` | The module path leaves the project root and every trusted directory tree, or goes through a symbolic link that leads nowhere. |
+
+A module POM that exists and cannot be read or parsed, and a POM above an XML
+limit, still fail the request. So do more than 16384 `<module>` elements that
+wait to be resolved, and a profile with modules whose id is above 1024 bytes.
 
 ### Tool annotations and untrusted content
 
@@ -491,7 +527,7 @@ reported as `not_found`; `get_class_source` returns the whole file.
 Project inspection and execution use the same request `project_path`:
 
 - `inspect_maven_project` – models the root project, Maven Wrapper, and recursive
-  reactor modules.
+  reactor modules (see [Reactor modules](#reactor-modules)).
 - `refresh_maven_project` – explicitly refreshes one project: drops its cached
   model and index, abandons a running index build, re-reads the POMs, wrapper and
   Maven configuration, and rebuilds the index (see [Explicit refresh](#explicit-refresh)).
@@ -551,7 +587,8 @@ They are listed under the module's coordinate, resolved from its POM, its parent
 POMs inside the project and `.mvn/maven.config` `-D` properties, so CI-friendly
 versions such as `${revision}` work; `test-classes` and `*-tests.jar` use the
 `tests` classifier, and a class directory is addressed by its project-relative
-path (for example `core/target/classes`). The local repository is located from the
+path (for example `core/target/classes`, or `../shared/target/classes` for a
+[module outside the root](#reactor-modules)). The local repository is located from the
 classpath itself, wherever Maven keeps it (a symlinked or renamed directory is fine):
 `MAVEN_EXECUTION_REPO_PATH` when an entry lies below it, otherwise the innermost
 directory named `repository` shared by all entries, otherwise the common ancestor of
@@ -663,7 +700,8 @@ No file watcher or background refresh runs. Every check happens inside a request
 ### Project index cache
 
 The runner (reactor model) and the index of one project share a validity check
-on every request. A cached index is reused while the root and module POMs, the
+on every request. A cached index is reused while the root and module POMs
+(including the absence of a `missing` module POM), the
 Maven executable and Maven Wrapper files (`mvnw`,
 `.mvn/wrapper/maven-wrapper.properties`), `.mvn/maven.config`, `.mvn/jvm.config`,
 `.mvn/extensions.xml` and every classpath JAR (and its `-sources.jar`) keep their
@@ -2056,7 +2094,7 @@ when the report does not give it.
 | `exception_type` | Optional. The `type` that the report gives the thrown exception. |
 | `duration_ms` | Optional. The duration of the test case. |
 | `module` | Optional. The reactor module of `location`, `.` for the root project. |
-| `location` | Optional. `file` (relative to the canonical project root) and `line` of the first project frame of the stack trace. |
+| `location` | Optional. `file` (relative to the canonical project root, starting with `../` for a module outside it) and `line` of the first project frame of the stack trace. |
 | `message` | The failure message of the report, or its stack trace when it has no message; at most 2000 characters. |
 | `stack_trace` | Optional. The start of the stack trace, at most 64 lines and 8000 characters. |
 
@@ -2072,7 +2110,7 @@ does not follow its package.
 #### Report locations
 
 Test and coverage reports are read from fixed locations below the root project
-and every reactor module that the `<modules>` elements of the POMs declare.
+and every discovered [reactor module](#reactor-modules).
 Nothing else of the project is searched, and a symbolic link below a module
 directory is not followed. A named pipe at a report location is read until it
 is written and closed, for at most 10 seconds per report set; after that the
@@ -2085,8 +2123,9 @@ file counts as unreadable.
 | JaCoCo | `target/site/jacoco-aggregate/jacoco.xml`, `target/site/jacoco/jacoco.xml`, `target/site/jacoco-it/jacoco.xml`, `target/jacoco.xml` |
 
 The server does not evaluate `project.build.directory` or plugin output
-directories, so reports that a POM writes elsewhere are not found. The same
-applies to modules that only a profile declares.
+directories, so reports that a POM writes elsewhere are not found. A module
+that only a profile declares counts as missing coverage only once it has a
+`target` directory.
 
 ### Coverage reports
 
