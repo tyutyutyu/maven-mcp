@@ -1427,7 +1427,7 @@ impl PipeHolder {
     }
 }
 
-fn process_is_live(pid: i32) -> bool {
+pub fn process_is_live(pid: i32) -> bool {
     // An orphan may be a zombie until the host's init reaps it; it cannot run
     // or retain pipe descriptors in that state.
     #[cfg(target_os = "linux")]

@@ -1,3 +1,5 @@
+#[path = "stdio_lifecycle/orphan_protection.rs"]
+mod orphan_protection;
 mod support;
 
 use std::{
@@ -575,11 +577,19 @@ async fn a_cancelled_index_build_stops_reporting_building_once_its_work_stops() 
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sigterm_stops_the_stdio_server_cleanly() -> Result<()> {
-    use nix::{
-        sys::signal::{Signal, kill},
-        unistd::Pid,
-    };
+async fn sigterm_and_sighup_stop_the_stdio_server_cleanly() -> Result<()> {
+    use nix::sys::signal::Signal;
+
+    for signal in [Signal::SIGTERM, Signal::SIGHUP] {
+        stop_cleanly_with(signal)
+            .await
+            .with_context(|| format!("{signal}"))?;
+    }
+    Ok(())
+}
+
+async fn stop_cleanly_with(signal: nix::sys::signal::Signal) -> Result<()> {
+    use nix::{sys::signal::kill, unistd::Pid};
 
     let runtime = tempfile::tempdir()?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_maven-mcp"))
@@ -625,26 +635,33 @@ async fn sigterm_stops_the_stdio_server_cleanly() -> Result<()> {
         .await?;
     let process_id = child.id().context("missing server process id")?;
     assert!(status_file(runtime.path(), process_id).exists());
-    kill(Pid::from_raw(i32::try_from(process_id)?), Signal::SIGTERM)?;
+    kill(Pid::from_raw(i32::try_from(process_id)?), signal)?;
     let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
         .await
-        .context("server did not stop after SIGTERM")??;
+        .context("server did not stop after the signal")??;
     assert!(status.success(), "server exited with {status}");
     assert!(
         !status_file(runtime.path(), process_id).exists(),
-        "SIGTERM removes the instance's status although the exit skips destructors"
+        "the signal removes the instance's status although the exit skips destructors"
     );
     Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sigterm_does_not_leave_an_active_maven_process_group() -> Result<()> {
-    use nix::{
-        errno::Errno,
-        sys::signal::{Signal, kill},
-        unistd::Pid,
-    };
+async fn sigterm_and_sighup_do_not_leave_an_active_maven_process_group() -> Result<()> {
+    use nix::sys::signal::Signal;
+
+    for signal in [Signal::SIGTERM, Signal::SIGHUP] {
+        stop_during_a_maven_run_with(signal)
+            .await
+            .with_context(|| format!("{signal}"))?;
+    }
+    Ok(())
+}
+
+async fn stop_during_a_maven_run_with(signal: nix::sys::signal::Signal) -> Result<()> {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
     use std::os::unix::fs::PermissionsExt;
 
     let fixture = TestServer::start_with_project().await?;
@@ -685,10 +702,7 @@ async fn sigterm_does_not_leave_an_active_maven_process_group() -> Result<()> {
     .await
     .context("Maven child did not start")??;
 
-    kill(
-        Pid::from_raw(i32::try_from(server_process_id)?),
-        Signal::SIGTERM,
-    )?;
+    kill(Pid::from_raw(i32::try_from(server_process_id)?), signal)?;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), call)
         .await
         .context("MCP call did not stop with the server")?;

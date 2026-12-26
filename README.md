@@ -140,7 +140,10 @@ continue at step 3 with `<root>/stable/maven-mcp` as the binary path.
   MCP JSON-RPC with it over stdin and stdout, and stops it when the session
   ends. stdout carries only protocol messages; diagnostics go to stderr. There
   is no port, daemon, container image, or manual server lifecycle. EOF, SIGINT,
-  and SIGTERM stop the server together with every running Maven process group.
+  SIGTERM, and SIGHUP stop the server together with every running Maven process
+  group; a server that is killed or crashes does not leave Maven running either,
+  within the limits in
+  [Maven processes after an abrupt server end](#maven-processes-after-an-abrupt-server-end).
 - **Request-scoped projects.** Startup reads only the environment: it scans no
   Maven repository and selects no project. Every tool call names its project
   through `project_path`, which the server resolves to the canonical project
@@ -1048,7 +1051,7 @@ every one of them. Short work does not use these slots: the
 validation of a cached index against its classpath artifacts and the in-memory
 class name lookup of `search_classes` run on a separate pool of four threads, so
 `search_classes` on a cached index answers while long scans and builds occupy
-every heavy slot. Cancelling a request, EOF, SIGINT or SIGTERM cancels the job:
+every heavy slot. Cancelling a request, EOF, SIGINT, SIGTERM or SIGHUP cancels the job:
 long loops of the index build and of the source, content, class member, type
 hierarchy and class reference searches stop at their next checkpoint, which frees
 the slot, a cancelled build is never published to the cache, and a
@@ -1234,7 +1237,8 @@ The binaries link only `libc`, `libm`, `libgcc_s`, and the dynamic loader;
 SQLite is compiled in. `scripts/check-linux-binary.sh` fails CI when a release
 binary needs a newer glibc symbol version or links another shared library. The
 test suite itself runs on the Ubuntu 26.04 CI runners only. Maven runs in its own process group, which is killed when the
-run ends, on timeout, cancellation, EOF, SIGINT, and SIGTERM; `maven-mcp stats` decides whether an
+run ends, on timeout, cancellation, EOF, SIGINT, SIGTERM, and SIGHUP, and by the
+kernel when the server ends without cleanup; `maven-mcp stats` decides whether an
 instance is live from `/proc/<pid>` and its start time in `/proc/<pid>/stat`,
 and reads RSS from `/proc/self/status`. It deletes a status file only for a
 process proven gone; an unknown liveness keeps the file (see
@@ -1628,7 +1632,7 @@ invalidations are written immediately. Cache hits only change the counters and
 the last-use time, so an instance writes them at most once per second. The file
 therefore lags behind cache hits by at most one second, and a burst of hits
 costs one write instead of one per hit. An instance removes its file on EOF,
-SIGINT and SIGTERM.
+SIGINT, SIGTERM and SIGHUP.
 
 Runtime statistics are diagnostic only. When the status file cannot be created,
 because the directory is not writable or not owned by you, or because none of
@@ -1870,6 +1874,34 @@ Long-lived child processes are not supported: every process that is left in
 Maven's process group is stopped when the run ends. Start a server that must
 outlive the build outside the MCP server. A process that leaves the process group
 (for example through `setsid`) is not stopped.
+
+### Maven processes after an abrupt server end
+
+On EOF, SIGINT, SIGTERM and SIGHUP the server stops Maven's process group itself.
+A server that is killed with `SIGKILL` or by the out-of-memory killer, or that
+crashes, runs no cleanup. The Linux kernel then stops Maven, so that a new server
+does not start a second Maven next to an orphaned one:
+
+- The whole Maven process group gets `SIGKILL`. The group inherits the read end
+  of a pipe whose write end only the server holds, and the kernel signals the
+  group when that end closes.
+- The direct child, the Maven Wrapper or Maven executable, also gets `SIGTERM`
+  as its parent-death signal.
+
+Limits of this protection:
+
+- A process that left the process group (for example through `setsid`) is not
+  stopped.
+- The group is signalled only while one of its processes still holds the
+  inherited pipe. Maven keeps it; processes that Java starts do not inherit it,
+  but are members of the group. If a wrapper script or program closes all
+  inherited descriptors before it runs Maven, only the direct child gets
+  `SIGTERM`, which it can handle or ignore, and its descendants keep running.
+- A process that changed its user, such as a set-user-ID program, may not receive
+  the signal.
+- `SIGKILL` leaves Maven no time for shutdown hooks, so files in `target` can be
+  incomplete.
+- The protection covers Maven runs, not the short `jenv` lookup of `--jenv`.
 
 ### Structured Maven runs and the classpath
 
@@ -2476,7 +2508,7 @@ for the events and their privacy limits.
 
 The default filter is `maven_mcp=info`: startup (`MCP server ready for
 request-scoped Maven projects`, `MCP server ready`), `shutdown requested` on
-SIGINT or SIGTERM, and warnings. An unset or invalid `RUST_LOG` falls back to
+SIGINT, SIGTERM or SIGHUP, and warnings. An unset or invalid `RUST_LOG` falls back to
 this default. stderr is never protocol output; stdout carries only JSON-RPC at
 every level. Colors are used only when stderr is a terminal and `NO_COLOR` is
 unset, so a host log file contains plain `key=value` fields.
@@ -3255,8 +3287,9 @@ The integration contract verifies that all project-dependent tools require
 directory tree, and execution occurs through a real STDIO MCP client. Each
 independent public contract (the tool catalog, each output schema rule, each
 error class, and each project tool) is its own test, so a failure names the
-broken contract. Lifecycle tests ensure EOF and SIGTERM stop the process, even
-while index work is blocked, and stdout contains JSON-RPC only.
+broken contract. Lifecycle tests ensure EOF, SIGTERM and SIGHUP stop the process,
+EOF and SIGTERM also while index work is blocked, and stdout contains JSON-RPC
+only.
 
 There are four separate verification levels:
 

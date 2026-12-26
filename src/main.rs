@@ -213,9 +213,11 @@ async fn shutdown_signal() {
 
     let mut terminate =
         signal(SignalKind::terminate()).expect("SIGTERM handler must be installable");
+    let mut hangup = signal(SignalKind::hangup()).expect("SIGHUP handler must be installable");
     tokio::select! {
         _ = tokio::signal::ctrl_c() => tracing::info!(signal = "SIGINT", "shutdown requested"),
         _ = terminate.recv() => tracing::info!(signal = "SIGTERM", "shutdown requested"),
+        _ = hangup.recv() => tracing::info!(signal = "SIGHUP", "shutdown requested"),
     }
 }
 
