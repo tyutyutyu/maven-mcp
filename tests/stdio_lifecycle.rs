@@ -815,6 +815,17 @@ async fn eof_does_not_leave_an_active_maven_process_group() -> Result<()> {
     Ok(())
 }
 
+/// The server itself kills a pipe holder 2 s after Maven exited, so only an earlier stop
+/// shows that SIGTERM or the cancellation killed it. EOF lets the request finish first.
+async fn assert_stopped_before_the_grace_period(holder: &support::PipeHolder) -> Result<()> {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        holder.assert_stopped(),
+    )
+    .await
+    .context("pipe-holding descendant lived until the grace period")?
+}
+
 #[tokio::test]
 async fn exited_parent_pipe_holders_stop_on_eof_sigterm_and_request_cancellation() -> Result<()> {
     use nix::{
@@ -827,7 +838,7 @@ async fn exited_parent_pipe_holders_stop_on_eof_sigterm_and_request_cancellation
         for redirections in ["", ">/dev/null", "2>/dev/null"] {
             let fixture = TestServer::start_with_project().await?;
             let project = fixture.project_path().unwrap();
-            let holder = support::PipeHolder::new(project, redirections)?;
+            let holder = support::PipeHolder::new(project, redirections, Some(0))?;
             let other = fixture.add_trusted_project("recovery")?;
             let mut child = Command::new(env!("CARGO_BIN_EXE_maven-mcp"))
                 .env("MAVEN_MCP_INDEX_CACHE", "false")
@@ -878,9 +889,11 @@ async fn exited_parent_pipe_holders_stop_on_eof_sigterm_and_request_cancellation
             holder.wait_started().await?;
             if action == "cancel" {
                 stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":2,\"reason\":\"regression\"}}\n").await?;
-                holder.assert_stopped().await.with_context(|| {
-                    format!("descendant cleanup: {action}, pipes: {redirections}")
-                })?;
+                assert_stopped_before_the_grace_period(&holder)
+                    .await
+                    .with_context(|| {
+                        format!("descendant cleanup: {action}, pipes: {redirections}")
+                    })?;
                 stdin
                     .write_all(
                         format!(
@@ -916,6 +929,13 @@ async fn exited_parent_pipe_holders_stop_on_eof_sigterm_and_request_cancellation
             }
             if action != "sigterm" {
                 drop(stdin);
+            }
+            if action == "sigterm" {
+                assert_stopped_before_the_grace_period(&holder)
+                    .await
+                    .with_context(|| {
+                        format!("descendant cleanup: {action}, pipes: {redirections}")
+                    })?;
             }
             let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
                 .await

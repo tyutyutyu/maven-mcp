@@ -55,6 +55,9 @@ pub use test_classes::{TestClassList, TestClassSource};
 use wrapper_distribution::WrapperEnvironment;
 
 const JENV_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the output pipes may stay open after Maven exited, before the processes that
+/// Maven left in its group are killed.
+const PIPE_HOLDER_GRACE: Duration = Duration::from_secs(2);
 /// A `-Dtest` value that matches no class, so an integration-test run executes no unit test.
 const NO_UNIT_TEST_SELECTOR: &str = "MavenMcpNoUnitTest";
 const FAILSAFE_SUMMARY_FILE: &str = "failsafe-summary.xml";
@@ -275,6 +278,10 @@ pub struct MavenRunResult {
     pub duration_ms: u64,
     #[schemars(description = "The run reached MAVEN_TIMEOUT_SECONDS and was stopped")]
     pub timed_out: bool,
+    #[schemars(
+        description = "Maven exited, but another process kept stdout or stderr open beyond the grace period, so the server stopped Maven's process group and output written afterwards is missing; status and exit_code are those of Maven"
+    )]
+    pub output_cut_short: bool,
     #[schemars(
         description = "The returned stdout is partial: it reached MAX_MAVEN_OUTPUT_BYTES and was cut, or the output selector shortened it"
     )]
@@ -2091,69 +2098,82 @@ impl MavenRunner {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let max_output = self.max_output_bytes;
-        // Keep readers in the request future so cancellation closes both pipes.
+        // Keep readers in the request future so cancellation closes both pipes. The buffers
+        // live outside of it, so what was read survives a pipe that never reaches its end.
         // join! retains a completed reader's result while the other is pending.
+        let mut stdout_output = BoundedOutput::default();
+        let mut stderr_output = BoundedOutput::default();
+        let (stdout_buffer, stderr_buffer) = (&mut stdout_output, &mut stderr_output);
         let mut readers = Box::pin(async move {
             tokio::join!(
-                read_bounded(stdout, max_output, observe_stdout),
-                read_bounded(stderr, max_output, |_| {})
+                read_bounded(stdout, stdout_buffer, max_output, observe_stdout),
+                read_bounded(stderr, stderr_buffer, max_output, |_| {})
             )
         });
 
-        let deadline = tokio::time::Instant::now() + self.timeout;
-        let mut wait_result = None;
+        // The deadline is for Maven itself. The pipes are drained meanwhile, so Maven never
+        // blocks on a full one.
         let mut pipe_results = None;
-        let timed_out = tokio::time::timeout_at(deadline, async {
-            tokio::join!(async { wait_result = Some(child.wait().await) }, async {
-                pipe_results = Some((&mut readers).await)
-            });
+        let wait_result = tokio::time::timeout(self.timeout, async {
+            let wait = child.wait();
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    status = &mut wait => break status,
+                    results = &mut readers, if pipe_results.is_none() => {
+                        pipe_results = Some(results);
+                    }
+                }
+            }
         })
         .await
-        .is_err();
+        .ok();
+        let timed_out = wait_result.is_none();
+        let mut output_cut_short = false;
+        if !timed_out && pipe_results.is_none() {
+            match tokio::time::timeout(PIPE_HOLDER_GRACE, &mut readers).await {
+                Ok(results) => pipe_results = Some(results),
+                Err(_) => output_cut_short = true,
+            }
+        }
         let _ = terminate_process_group(process_id);
         let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        if wait_result.is_none() {
-            wait_result = Some(
-                tokio::time::timeout_at(cleanup_deadline, child.wait())
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "Maven did not exit after process-group termination",
-                        ))
-                    }),
-            );
-        }
-        // Await only unfinished readers. The pinned join retains either pipe's result.
-        let (stdout, stderr) = match pipe_results {
-            Some(outputs) => outputs,
+        let wait_result = match wait_result {
+            Some(result) => result,
+            None => tokio::time::timeout_at(cleanup_deadline, child.wait())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Maven did not exit after process-group termination",
+                    ))
+                }),
+        };
+        // Await only unfinished readers. The pinned join retains either pipe's result. A
+        // process that left the group can still hold a pipe; the buffers keep what was read.
+        let (stdout_read, stderr_read) = match pipe_results {
+            Some(results) => results,
             None => tokio::time::timeout_at(cleanup_deadline, &mut readers)
                 .await
-                .unwrap_or_else(|_| (Ok(BoundedOutput::default()), Ok(BoundedOutput::default()))),
+                .unwrap_or((Ok(()), Ok(()))),
         };
         let (status, exit_code) = match wait_result {
-            Some(Ok(_)) if timed_out => (MavenRunStatus::Timeout, None),
-            Some(Ok(status)) if status.success() => (MavenRunStatus::Success, status.code()),
-            Some(Ok(status)) => (MavenRunStatus::BuildFailure, status.code()),
-            Some(Err(error)) => {
+            Ok(_) if timed_out => (MavenRunStatus::Timeout, None),
+            Ok(status) if status.success() => (MavenRunStatus::Success, status.code()),
+            Ok(status) => (MavenRunStatus::BuildFailure, status.code()),
+            Err(error) => {
                 return Err((RunFailure::Wait, format!("cannot wait for Maven: {error}")));
             }
-            None => return Err((RunFailure::Wait, "missing Maven exit status".to_owned())),
         };
         drop(readers);
         process_group.disarm();
-        let mut pipe_outputs = Vec::new();
-        for joined in [stdout, stderr] {
-            let output = joined.map_err(|error| {
-                (
-                    RunFailure::OutputRead,
-                    format!("cannot read Maven output: {error}"),
-                )
-            })?;
-            pipe_outputs.push(output);
-        }
-        let stderr = pipe_outputs.pop().unwrap_or_default();
-        let stdout = pipe_outputs.pop().unwrap_or_default();
+        stdout_read.and(stderr_read).map_err(|error| {
+            (
+                RunFailure::OutputRead,
+                format!("cannot read Maven output: {error}"),
+            )
+        })?;
+        let (stdout, stderr) = (stdout_output, stderr_output);
         let failed = !matches!(&status, MavenRunStatus::Success);
         let stdout_truncated = stdout.truncated;
         let stderr_truncated = stderr.truncated;
@@ -2170,6 +2190,7 @@ impl MavenRunner {
                 exit_code,
                 duration_ms: elapsed_ms(started),
                 timed_out,
+                output_cut_short,
                 stdout: stdout_text,
                 stderr: stderr_text,
                 stdout_truncated,
@@ -2408,6 +2429,7 @@ impl MavenRunner {
             exit_code: None,
             duration_ms: elapsed_ms(started),
             timed_out: false,
+            output_cut_short: false,
             stdout: String::new(),
             stderr,
             stdout_truncated: false,
@@ -2949,24 +2971,23 @@ impl BoundedOutput {
     }
 }
 
-/// `observe` sees every byte of the stream, including the bytes beyond `limit`.
+/// `observe` sees every byte of the stream, including the bytes beyond `limit`. `output`
+/// holds everything read so far whenever this future is dropped before the stream ends.
 async fn read_bounded<R>(
     reader: Option<R>,
+    output: &mut BoundedOutput,
     limit: usize,
     mut observe: impl FnMut(&[u8]),
-) -> Result<BoundedOutput>
+) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     let Some(mut reader) = reader else {
-        return Ok(BoundedOutput::default());
+        return Ok(());
     };
     let tail_limit = limit.saturating_add(1);
-    let mut output = BoundedOutput {
-        bytes: Vec::with_capacity(limit),
-        tail: VecDeque::with_capacity(tail_limit),
-        truncated: false,
-    };
+    output.bytes.reserve_exact(limit);
+    output.tail.reserve_exact(tail_limit);
     let mut buffer = [0_u8; 8192];
     loop {
         let read = reader.read(&mut buffer).await?;
@@ -2990,7 +3011,7 @@ where
             .extend_from_slice(&buffer[..read.min(remaining)]);
         output.truncated |= read > remaining;
     }
-    Ok(output)
+    Ok(())
 }
 
 /// `validate` runs immediately before every attempt, so also after each wait for a retry.

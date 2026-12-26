@@ -875,6 +875,31 @@ async fn enforces_timeout_and_output_limits() {
 }
 
 #[tokio::test]
+async fn a_pipe_holder_outside_the_process_group_does_not_discard_the_captured_output() {
+    let (root, config) = wrapper_project(
+        "#!/bin/sh\necho to-stdout\necho to-stderr >&2\nsetsid sleep 30 &\nprintf '%s' \"$!\" > escaped.pid\nexit 3\n",
+    );
+    let runner = MavenRunner::discover(&config).unwrap();
+
+    let result = runner
+        .run(&MavenInvocation {
+            phase: LifecyclePhase::Compile,
+            module: None,
+            also_make: false,
+        })
+        .await;
+
+    let escaped = std::fs::read_to_string(root.path().join("escaped.pid")).unwrap();
+    let _ = nix::sys::signal::kill(Pid::from_raw(escaped.parse().unwrap()), Signal::SIGKILL);
+    assert_eq!(result.status, MavenRunStatus::BuildFailure, "{result:#?}");
+    assert_eq!(result.exit_code, Some(3));
+    assert!(!result.timed_out);
+    assert!(result.output_cut_short);
+    assert_eq!(result.stdout, "to-stdout\n");
+    assert_eq!(result.stderr, "to-stderr\n");
+}
+
+#[tokio::test]
 async fn the_default_tail_of_a_successful_run_beyond_the_capture_limit_is_the_end_of_the_stream() {
     let (_root, mut config) = wrapper_project(
         "#!/bin/sh\nprintf 'abcdefghijklmnopqr\\nstuvwxyz'\nprintf 'ABCDEFGHIJKLMNOPQRSTUVWXYZ-fi\\nnal-line' >&2\nexit 0\n",
@@ -942,6 +967,7 @@ fn explains_offline_artifact_resolution_without_misclassifying_other_runs() {
             exit_code: Some(1),
             duration_ms: 1,
             timed_out: false,
+            output_cut_short: false,
             stdout: "[ERROR] Cannot access central in offline mode and the artifact org.example:demo:jar:1.0 has not been downloaded from it before."
                 .to_owned(),
             stderr: String::new(),
@@ -962,6 +988,7 @@ fn explains_offline_artifact_resolution_without_misclassifying_other_runs() {
         exit_code: Some(1),
         duration_ms: 1,
         timed_out: false,
+        output_cut_short: false,
         stdout: "[ERROR] Failed to execute goal: invalid configuration".to_owned(),
         stderr: String::new(),
         stdout_truncated: false,
@@ -976,6 +1003,7 @@ fn explains_offline_artifact_resolution_without_misclassifying_other_runs() {
         exit_code: Some(0),
         duration_ms: 1,
         timed_out: false,
+        output_cut_short: false,
         stdout: "Cannot access central in offline mode".to_owned(),
         stderr: String::new(),
         stdout_truncated: false,
@@ -2648,6 +2676,7 @@ fn classifies_compiler_test_and_reactor_results() {
             exit_code: Some(1),
             duration_ms: 10,
             timed_out: false,
+            output_cut_short: false,
             stdout: "[INFO] Reactor Summary:\n[INFO] core .... SUCCESS [ 1.0 s ]\n[INFO] web ..... FAILURE [ 0.2 s ]\n[INFO] BUILD FAILURE".to_owned(),
             stderr: "[ERROR] COMPILATION ERROR\n[ERROR] <PROJECT_ROOT>/src/Foo.java:[2,3] missing symbol".to_owned(),
             stdout_truncated: false,
@@ -2676,6 +2705,7 @@ fn classifies_compiler_test_and_reactor_results() {
         exit_code: Some(1),
         duration_ms: 1,
         timed_out: false,
+        output_cut_short: false,
         stdout: "Tests run: 2, Failures: 1, Errors: 0, Skipped: 0".to_owned(),
         stderr: String::new(),
         stdout_truncated: false,
@@ -2884,6 +2914,7 @@ fn run_with_output(status: MavenRunStatus, stdout: &str, stderr: &str) -> MavenR
         exit_code: Some(0),
         duration_ms: 1,
         timed_out: false,
+        output_cut_short: false,
         stdout_truncated: false,
         stderr_truncated: false,
         redaction_count: 0,

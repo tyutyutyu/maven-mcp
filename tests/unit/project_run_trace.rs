@@ -9,6 +9,7 @@ fn run_result(status: MavenRunStatus, exit_code: Option<i32>) -> MavenRunResult 
         exit_code,
         duration_ms: 42,
         timed_out: false,
+        output_cut_short: false,
         stdout: "synthetic-stdout-marker".to_owned(),
         stderr: "synthetic-stderr-marker".to_owned(),
         stdout_truncated: true,

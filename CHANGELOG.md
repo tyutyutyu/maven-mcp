@@ -76,6 +76,12 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- **Behavior change:** a Maven run that exits while another process still holds
+  its output open, such as after `spring-boot:start`, no longer ends as `timeout`
+  after `MAVEN_TIMEOUT_SECONDS`. Two seconds after Maven's exit the server stops
+  Maven's process group and returns Maven's own `status` and `exit_code`, with
+  the new `output_cut_short` field set to `true`. Every Maven run result has this
+  field. Processes that Maven leaves behind are not kept running.
 - **Breaking:** the server now checks `MAVEN_EXECUTABLE` and
   `MAVEN_EXECUTION_REPO_PATH` at startup and stops with a message that names the
   variable, also when no project needs it. `MAVEN_EXECUTABLE` must be the

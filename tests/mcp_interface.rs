@@ -641,13 +641,14 @@ fn missing_descriptions(
     definitions: &Map<String, Value>,
     missing: &mut Vec<String>,
 ) {
-    const DESCRIBED_PROPERTIES: [&str; 9] = [
+    const DESCRIBED_PROPERTIES: [&str; 10] = [
         "report_status",
         "incomplete",
         "truncated",
         "outcome",
         "status",
         "timed_out",
+        "output_cut_short",
         "stdout_truncated",
         "stderr_truncated",
         "paths_incomplete",
@@ -888,6 +889,7 @@ async fn run_maven_schema_takes_an_argument_array_and_reports_the_raw_run() -> R
             "exit_code",
             "duration_ms",
             "timed_out",
+            "output_cut_short",
             "stdout",
             "stderr",
             "stdout_truncated",
@@ -3708,20 +3710,25 @@ fn resource_limit_configuration_rejects_unbounded_values() {
 }
 
 #[tokio::test]
-async fn pipe_timeouts_clean_up_and_release_the_global_permit() -> Result<()> {
-    use std::time::{Duration, Instant};
+async fn pipe_holders_are_stopped_after_a_grace_period_and_keep_the_maven_exit_status() -> Result<()>
+{
+    use std::time::Duration;
 
-    for redirections in ["", ">/dev/null", "2>/dev/null"] {
+    for (redirections, exit_code, status) in [
+        ("", 3, "build_failure"),
+        (">/dev/null", 3, "build_failure"),
+        ("2>/dev/null", 0, "success"),
+    ] {
         let server = TestServer::start_with_project().await?;
         let project = server.project_path().unwrap();
-        let holder = support::PipeHolder::new(project, redirections)?;
-        let other = server.add_trusted_project("after-timeout")?;
+        let holder = support::PipeHolder::new(project, redirections, Some(exit_code))?;
+        let other = server.add_trusted_project("after-holder")?;
         std::fs::write(
             other.join("mvnw"),
             "#!/bin/sh\ntouch started\necho recovered\n",
         )?;
         let (client, _) = server
-            .connect_with_limits(&[("MAVEN_TIMEOUT_SECONDS", "1")])
+            .connect_with_limits(&[("MAVEN_TIMEOUT_SECONDS", "30")])
             .await?;
         let first = CallToolRequestParams::new("run_maven").with_arguments(arguments(json!({
             "project_path": project, "arguments": []
@@ -3729,14 +3736,13 @@ async fn pipe_timeouts_clean_up_and_release_the_global_permit() -> Result<()> {
         let second = CallToolRequestParams::new("run_maven").with_arguments(arguments(json!({
             "project_path": other, "arguments": []
         })));
-        let started = Instant::now();
         let first_call = client.call_tool(first);
         let second_call = async {
             holder.wait_started().await?;
-            let call = client.call_tool(second.clone());
+            let call = client.call_tool(second);
             tokio::pin!(call);
             tokio::select! {
-                result = &mut call => panic!("second project ran before timeout: {result:?}"),
+                result = &mut call => panic!("second project ran during the grace period: {result:?}"),
                 _ = tokio::time::sleep(Duration::from_millis(150)) => {}
             }
             assert!(
@@ -3745,30 +3751,56 @@ async fn pipe_timeouts_clean_up_and_release_the_global_permit() -> Result<()> {
             );
             call.await.map_err(anyhow::Error::from)
         };
-        let (first, second) = tokio::time::timeout(Duration::from_secs(3), async {
+        // Far below the timeout and the 30 s lifetime of the pipe holder.
+        let (first, second) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(first_call, second_call)
         })
         .await?;
-        assert!(started.elapsed() < Duration::from_secs(3));
         let first = structured(first?);
-        assert_eq!(first["status"], "timeout", "{first}");
-        assert_eq!(first["timed_out"], true);
+        assert_eq!(first["status"], status, "{first}");
+        assert_eq!(first["exit_code"], exit_code, "{first}");
+        assert_eq!(first["timed_out"], false, "{first}");
+        assert_eq!(first["output_cut_short"], true, "{first}");
+        for stream in ["stdout", "stderr"] {
+            assert!(
+                first[stream].as_str().unwrap().contains("before-exit"),
+                "{first}"
+            );
+        }
         holder.assert_stopped().await?;
         let second = structured(second?);
         assert_eq!(second["status"], "success", "{second}");
+        assert_eq!(second["output_cut_short"], false, "{second}");
         assert!(second["stdout"].as_str().unwrap().contains("recovered"));
-        let after = tokio::time::timeout(
-            Duration::from_secs(3),
-            client.call_tool(
-                CallToolRequestParams::new("run_maven").with_arguments(arguments(json!({
-                    "project_path": other, "arguments": ["after-timeout"]
-                }))),
-            ),
-        )
-        .await??;
-        assert_eq!(structured(after)["status"], "success");
         client.cancel().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_maven_that_never_exits_times_out_and_its_process_group_is_killed() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap();
+    let holder = support::PipeHolder::new(project, "", None)?;
+    let (client, _) = server
+        .connect_with_limits(&[("MAVEN_TIMEOUT_SECONDS", "1")])
+        .await?;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.call_tool(
+            CallToolRequestParams::new("run_maven").with_arguments(arguments(json!({
+                "project_path": project, "arguments": []
+            }))),
+        ),
+    )
+    .await??;
+    let result = structured(result);
+    assert_eq!(result["status"], "timeout", "{result}");
+    assert_eq!(result["timed_out"], true, "{result}");
+    assert_eq!(result["output_cut_short"], false, "{result}");
+    assert!(result.get("exit_code").is_none(), "{result}");
+    holder.assert_stopped().await?;
+    client.cancel().await?;
     Ok(())
 }
 
@@ -8338,6 +8370,7 @@ async fn a_failing_large_run_pages_failures_and_summary_before_the_full_output()
             "exit_code",
             "duration_ms",
             "timed_out",
+            "output_cut_short",
             "stdout_truncated",
             "stderr_truncated",
             "redaction_count",

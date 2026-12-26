@@ -10,6 +10,7 @@ fn build(status: MavenRunStatus, stdout: &str) -> MavenBuildResult {
         exit_code: Some(1),
         duration_ms: 1,
         timed_out: false,
+        output_cut_short: false,
         stdout_truncated: false,
         stderr_truncated: false,
         redaction_count: 0,
