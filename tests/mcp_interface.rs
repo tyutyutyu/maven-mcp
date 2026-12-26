@@ -3249,6 +3249,30 @@ async fn resource_limits_are_visible_to_stdio_clients() -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_archive_limit_is_an_invalid_params_error_that_names_the_archive() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap();
+    let arguments = json!({ "project_path": project, "query": "Foo" });
+
+    let (client, _) = server
+        .connect_with_limits(&[("MAX_JAR_ENTRIES", "1")])
+        .await?;
+    let message = call_error(&client, "search_classes", arguments).await;
+    client.cancel().await?;
+
+    assert_contains_all(
+        &message,
+        &[
+            "-32602",
+            "archive `helper-2.0.jar` exceeds `MAX_JAR_ENTRIES` (2 > 1)",
+        ],
+    );
+    assert_no_secret_or_host_path(&Value::String(message.clone()), project);
+    assert_no_secret_or_host_path(&Value::String(message), &project.canonicalize()?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_index_worker_count_does_not_change_the_index() -> Result<()> {
     let server = TestServer::start_with_project().await?;
     let arguments = json!({"project_path": server.project_path().unwrap().display().to_string()});

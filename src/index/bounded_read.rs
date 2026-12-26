@@ -4,7 +4,7 @@
 
 use std::{
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -17,27 +17,70 @@ use anyhow::Result;
 /// size. The crate version is pinned, and a unit test fails when the text changes.
 const ZIP_DECLARED_SIZE_EXCEEDED: &str = "File is larger than its declared uncompressed size";
 
+/// An archive that exceeds a resource limit. It names the archive by its file name only, so
+/// the message can be returned to the caller.
 #[derive(Debug)]
-pub(super) enum ArchiveLimit {
-    /// A limit that is checked before any entry is read.
-    Preflight(&'static str),
-    /// Reading an entry of the archive with the file name `archive` went past `limit`.
-    Read {
-        limit: &'static str,
-        archive: String,
+pub(crate) struct ArchiveLimit {
+    archive_file_name: String,
+    excess: Excess,
+}
+
+#[derive(Debug)]
+enum Excess {
+    /// The limit of an environment variable or of a fixed bound. `observed` is the value
+    /// that went past `maximum`; where counting or reading stops there, the archive can
+    /// hold more.
+    Bound {
+        limit_variable: &'static str,
+        observed: u64,
+        maximum: u64,
     },
+    /// An entry inflated past the size its archive declares.
+    DeclaredSize,
+}
+
+impl ArchiveLimit {
+    pub(super) fn new(
+        path: &Path,
+        limit_variable: &'static str,
+        observed: u64,
+        maximum: u64,
+    ) -> Self {
+        Self {
+            archive_file_name: super::file_label(path).into_owned(),
+            excess: Excess::Bound {
+                limit_variable,
+                observed,
+                maximum,
+            },
+        }
+    }
 }
 
 impl std::fmt::Display for ArchiveLimit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Preflight(limit) => write!(f, "archive/index resource limit exceeded: {limit}"),
-            Self::Read { limit, archive } => {
+        let archive = &self.archive_file_name;
+        match self.excess {
+            Excess::Bound {
+                limit_variable,
+                observed,
+                maximum,
+            } => {
+                // The `MAX_INDEX_*` limits bound a total, not the named archive alone.
+                let scope = if limit_variable.starts_with("MAX_INDEX_") {
+                    ", counted over all archives"
+                } else {
+                    ""
+                };
                 write!(
                     f,
-                    "archive/index resource limit exceeded: {limit} in {archive}"
+                    "archive `{archive}` exceeds `{limit_variable}` ({observed} > {maximum}{scope})"
                 )
             }
+            Excess::DeclaredSize => write!(
+                f,
+                "archive `{archive}` exceeds its declared uncompressed entry size"
+            ),
         }
     }
 }
@@ -57,23 +100,38 @@ pub(super) fn take(remaining: &AtomicU64, amount: u64) -> bool {
     false
 }
 
+/// What a shared limit of `maximum` would be used up to by `amount` more than it has given out.
+pub(super) fn total_with(maximum: u64, remaining: &AtomicU64, amount: u64) -> u64 {
+    maximum
+        .saturating_sub(remaining.load(Ordering::Relaxed))
+        .saturating_add(amount)
+}
+
 /// The bytes that the entry reads of one archive may still inflate, within what is left of
 /// the total of its index build or API comparison. The archives of one build share that
 /// total, also across threads.
 #[derive(Debug)]
 pub(super) struct InflateBudget {
-    archive: String,
+    path: PathBuf,
     jar_limit: u64,
     jar_remaining: u64,
+    total_limit: u64,
     total_remaining: Arc<AtomicU64>,
 }
 
 impl InflateBudget {
-    pub(super) fn new(path: &Path, jar_limit: u64, total_remaining: Arc<AtomicU64>) -> Self {
+    /// `total_remaining` is what is left of `total_limit`.
+    pub(super) fn new(
+        path: &Path,
+        jar_limit: u64,
+        total_limit: u64,
+        total_remaining: Arc<AtomicU64>,
+    ) -> Self {
         Self {
-            archive: super::file_label(path).into_owned(),
+            path: path.to_owned(),
             jar_limit,
             jar_remaining: jar_limit,
+            total_limit,
             total_remaining,
         }
     }
@@ -85,7 +143,12 @@ impl InflateBudget {
 
     /// A budget with a per-archive limit only.
     pub(super) fn within_jar(path: &Path, jar_limit: u64) -> Self {
-        Self::new(path, jar_limit, Arc::new(AtomicU64::new(u64::MAX)))
+        Self::new(
+            path,
+            jar_limit,
+            u64::MAX,
+            Arc::new(AtomicU64::new(u64::MAX)),
+        )
     }
 
     /// The bytes read from this archive so far.
@@ -93,22 +156,33 @@ impl InflateBudget {
         self.jar_limit - self.jar_remaining
     }
 
-    fn exceeded(&self, limit: &'static str) -> io::Error {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            ArchiveLimit::Read {
-                limit,
-                archive: self.archive.clone(),
-            },
-        )
+    fn error(limit: ArchiveLimit) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, limit)
+    }
+
+    fn declared_size_exceeded(&self) -> io::Error {
+        Self::error(ArchiveLimit {
+            archive_file_name: super::file_label(&self.path).into_owned(),
+            excess: Excess::DeclaredSize,
+        })
     }
 
     fn charge(&mut self, bytes: u64) -> io::Result<()> {
         let Some(jar_remaining) = self.jar_remaining.checked_sub(bytes) else {
-            return Err(self.exceeded("MAX_JAR_INFLATED_BYTES"));
+            return Err(Self::error(ArchiveLimit::new(
+                &self.path,
+                "MAX_JAR_INFLATED_BYTES",
+                self.inflated().saturating_add(bytes),
+                self.jar_limit,
+            )));
         };
         if !take(&self.total_remaining, bytes) {
-            return Err(self.exceeded("MAX_INDEX_INFLATED_BYTES"));
+            return Err(Self::error(ArchiveLimit::new(
+                &self.path,
+                "MAX_INDEX_INFLATED_BYTES",
+                total_with(self.total_limit, &self.total_remaining, bytes),
+                self.total_limit,
+            )));
         }
         self.jar_remaining = jar_remaining;
         Ok(())
@@ -162,7 +236,7 @@ impl<R: Read> Read for BoundedEntryReader<'_, R> {
             .min(buffer.len());
         let read = self.entry.read(&mut buffer[..length]).map_err(|error| {
             if error.to_string() == ZIP_DECLARED_SIZE_EXCEEDED {
-                self.budget.exceeded("declared uncompressed entry size")
+                self.budget.declared_size_exceeded()
             } else {
                 error
             }

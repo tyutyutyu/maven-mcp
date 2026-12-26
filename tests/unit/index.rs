@@ -155,6 +155,37 @@ fn archive_preflight_enforces_entry_and_name_boundaries_including_directories() 
 }
 
 #[test]
+fn an_archive_limit_names_the_archive_file_the_variable_and_the_observed_value() {
+    let root = TempDir::new().unwrap();
+    let jar = root.path().join("org/example/demo/1.0/demo-1.0.jar");
+    write_jar(&jar, &[("a", b""), ("b", b""), ("c", b"")]);
+    let classes = root.path().join("classes");
+    fs::create_dir(&classes).unwrap();
+    fs::write(classes.join("a"), b"").unwrap();
+    fs::write(classes.join("b"), b"").unwrap();
+    let mut budget = ArchiveLimits {
+        jar_entries: 1,
+        ..ArchiveLimits::configured()
+    }
+    .budget();
+    let cancel = CancellationToken::new();
+
+    let error = preflight_archive(&jar, &mut budget, &cancel).unwrap_err();
+    assert!(error.is::<ArchiveLimit>(), "{error:#}");
+    assert_eq!(
+        error.to_string(),
+        "archive `demo-1.0.jar` exceeds `MAX_JAR_ENTRIES` (3 > 1)"
+    );
+    // A class directory is counted only until it is past the limit.
+    assert_eq!(
+        preflight_directory(&classes, &mut budget, &cancel)
+            .unwrap_err()
+            .to_string(),
+        "archive `classes` exceeds `MAX_JAR_ENTRIES` (2 > 1)"
+    );
+}
+
+#[test]
 fn archive_preflight_supports_zip64_and_bounds_central_directory_bytes() {
     let root = TempDir::new().unwrap();
     let path = root.path().join("zip64.jar");
@@ -6717,7 +6748,7 @@ fn demo_identity() -> JarIdentity {
 }
 
 const FORGED_SIZE_ERROR: &str =
-    "archive/index resource limit exceeded: declared uncompressed entry size in demo-1.0.jar";
+    "archive `demo-1.0.jar` exceeds its declared uncompressed entry size";
 
 #[test]
 fn a_forged_declared_size_stops_the_build_without_inflating_the_entry() {
@@ -6798,8 +6829,10 @@ fn classifier_jars_sharing_a_sources_jar_share_its_budget_in_one_call() {
     );
     let index = build_index(&root, 10, 64 * 1024);
     let total = 3 * RESULT_KT.len() as u64;
-    let exceeded =
-        "archive/index resource limit exceeded: MAX_JAR_INFLATED_BYTES in demo-1.0-sources.jar";
+    let exceeded = format!(
+        "archive `demo-1.0-sources.jar` exceeds `MAX_JAR_INFLATED_BYTES` ({total} > {})",
+        total - 1
+    );
     let sources = |limit| {
         index.class_source_within(
             "org.example.Success",
@@ -6856,7 +6889,10 @@ fn entries_sharing_one_stream_are_limited_per_archive_and_per_build() {
     assert!(error.is::<ArchiveLimit>(), "{error:#}");
     assert_eq!(
         error.to_string(),
-        "archive/index resource limit exceeded: MAX_JAR_INFLATED_BYTES in demo-1.0.jar"
+        format!(
+            "archive `demo-1.0.jar` exceeds `MAX_JAR_INFLATED_BYTES` ({total} > {})",
+            total - 1
+        )
     );
 
     // The second archive of a build finds one byte less than it needs.
@@ -6864,7 +6900,11 @@ fn entries_sharing_one_stream_are_limited_per_archive_and_per_build() {
     load(&mut build).unwrap();
     assert_eq!(
         load(&mut build).unwrap_err().to_string(),
-        "archive/index resource limit exceeded: MAX_INDEX_INFLATED_BYTES in demo-1.0.jar"
+        format!(
+            "archive `demo-1.0.jar` exceeds `MAX_INDEX_INFLATED_BYTES` ({} > {}, counted over all archives)",
+            2 * total,
+            2 * total - 1
+        )
     );
 
     let api = public_class_api(
@@ -7101,11 +7141,14 @@ fn the_index_workers_of_one_build_charge_the_same_limits() {
     }
     .budget();
     let (mut first, mut second) = (build.for_jar(), build.for_jar());
-    first.reserve(10).unwrap();
-    second.reserve(10).unwrap();
-    first.reserve(10).unwrap();
-    let error = second.reserve(10).unwrap_err().to_string();
-    assert!(error.contains("MAX_INDEX_ENTRIES"), "{error}");
+    let path = Path::new("/repository/demo-1.0.jar");
+    first.reserve(path, 10).unwrap();
+    second.reserve(path, 10).unwrap();
+    first.reserve(path, 10).unwrap();
+    assert_eq!(
+        second.reserve(path, 10).unwrap_err().to_string(),
+        "archive `demo-1.0.jar` exceeds `MAX_INDEX_ENTRIES` (4 > 3, counted over all archives)"
+    );
     assert_eq!((first.charged.entries, second.charged.entries), (2, 1));
 
     const ENTRIES: usize = 100;
@@ -7125,8 +7168,9 @@ fn the_index_workers_of_one_build_charge_the_same_limits() {
         load_jar_record(&jar, demo_identity(), SIZE, &mut build.for_jar(), &cancel)
     })
     .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "archive/index resource limit exceeded: MAX_INDEX_INFLATED_BYTES in demo-1.0.jar"
+    let error = error.to_string();
+    assert!(
+        error.starts_with("archive `demo-1.0.jar` exceeds `MAX_INDEX_INFLATED_BYTES` ("),
+        "{error}"
     );
 }

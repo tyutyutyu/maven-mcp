@@ -21,7 +21,7 @@ use crate::build_info;
 use crate::config::Config;
 use crate::index::repository_root::{MixedRepositories, derive_repository_root};
 use crate::index::{
-    AmbiguousClassName, ArtifactApiDiff, ArtifactHealth, ArtifactOutsideRepository,
+    AmbiguousClassName, ArchiveLimit, ArtifactApiDiff, ArtifactHealth, ArtifactOutsideRepository,
     ClassDescription, ClassList, ClassLocation, ClassMemberMatch, ClassReference,
     ClassReferenceKind, DeclarationSourceLookup, EntryMatch, IndexStats, JarContentSearch,
     JarEntryContent, JarSummary, MavenIndex, PersistedRecords, PomDescriptorLookup,
@@ -671,12 +671,21 @@ fn heavy_work_error(error: HeavyWorkError) -> ErrorData {
     ErrorData::internal_error(error.to_string(), None)
 }
 
-/// An ambiguous class name is the caller's to fix; anything else is a read failure.
+/// An archive limit is a configuration boundary, not a server fault: its message names the
+/// archive file and the limit. Anything else is a read failure.
+fn read_error(error: anyhow::Error) -> ErrorData {
+    match error.downcast_ref::<ArchiveLimit>() {
+        Some(limit) => ErrorData::invalid_params(limit.to_string(), None),
+        None => ErrorData::internal_error(error.to_string(), None),
+    }
+}
+
+/// An ambiguous class name is the caller's to fix.
 fn class_lookup_error(error: anyhow::Error) -> ErrorData {
     if error.is::<AmbiguousClassName>() {
         ErrorData::invalid_params(error.to_string(), None)
     } else {
-        ErrorData::internal_error(error.to_string(), None)
+        read_error(error)
     }
 }
 
@@ -684,7 +693,7 @@ fn artifact_lookup_error(error: anyhow::Error) -> ErrorData {
     if error.is::<ArtifactOutsideRepository>() {
         ErrorData::invalid_params(error.to_string(), None)
     } else {
-        ErrorData::internal_error(error.to_string(), None)
+        read_error(error)
     }
 }
 
@@ -1379,7 +1388,7 @@ impl MavenMcpServer {
         let scoped = match scoped {
             Ok(scoped) => scoped,
             Err(error) => {
-                return BuildOutcome::Failed(ErrorData::internal_error(error.to_string(), None));
+                return BuildOutcome::Failed(read_error(error));
             }
         };
         // The next step follows the first reason in the order the message counts them.
@@ -2071,7 +2080,7 @@ impl MavenMcpServer {
         .await?
         .map(Results::from)
         .map(Json)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+        .map_err(read_error)
     }
 
     #[tool(
@@ -2162,7 +2171,7 @@ impl MavenMcpServer {
         })
         .await?
         .map(|matches| Json(matches.into()))
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+        .map_err(read_error)
     }
 
     #[tool(
@@ -2224,7 +2233,7 @@ impl MavenMcpServer {
         })
         .await?
         .map(Json)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+        .map_err(read_error)
     }
 
     #[tool(
@@ -2286,7 +2295,7 @@ impl MavenMcpServer {
         })
         .await?
         .map(Json)
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+        .map_err(read_error)
     }
 
     #[tool(

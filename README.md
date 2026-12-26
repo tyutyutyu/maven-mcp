@@ -2379,8 +2379,18 @@ Maven child gets the `JAVA_HOME` and `PATH` of the server process.
 
 ## Environment Variables
 
-Archive limit violations fail the requesting tool call with an MCP error; no partial
-index is cached or returned. Malformed JARs may still be skipped with a diagnostic.
+Archive limit violations fail the requesting tool call with an invalid-params error
+(`-32602`); no partial index is cached or returned. The message names the archive
+by its file name only, the exceeded variable or fixed bound, the observed value
+and the limit, for example
+``archive `big.jar` exceeds `MAX_JAR_ENTRIES` (250000 > 200000)``. Where the server
+stops counting or reading at the limit, as with decompressed bytes or the files of a
+class directory, the observed value is a lower bound. For the `MAX_INDEX_*` limits
+it is the total over all archives, and the named archive is the one being read when
+the total went past the limit. An entry that decompresses past its declared size is
+reported without values. To accept the archive, raise the variable in the MCP server
+environment and restart the server; the fixed bounds cannot be raised. Malformed
+JARs may still be skipped with a diagnostic.
 Indexes are built on demand for explicit project requests, never at server startup.
 XML limit violations are errors, never truncated data: project/POM reads fail,
 effective-POM and coverage diagnostics report invalid status with an error, and
@@ -2398,8 +2408,8 @@ Surefire and Failsafe reports follow the report-error contract in
 | `MAX_JAR_INFLATED_BYTES` | `2147483648` | Range 1–1099511627776. Maximum bytes actually decompressed from one archive (or read from one class directory) while it is indexed, or by one tool call that reads its entries. Only entries that are read count. Exceeding it fails project-index construction or the tool call with an MCP error that names the archive file and this variable. |
 | `MAX_INDEX_INFLATED_BYTES` | `8589934592` | Range 1–1099511627776. Maximum bytes actually decompressed from all archives together during one project-index build or one `compare_artifact_api` call. Exceeding it fails the call with an MCP error that names the archive file being read and this variable; with several index workers, the named file can differ between runs. |
 | Declared entry size | the archive's own (fixed) | An entry that decompresses past the size its archive declares fails project-index construction or the tool call with an MCP error that names the archive file. |
-| Entry name bytes | `4096` (fixed) | Maximum bytes in each archive entry name, including directories; checked before ZIP metadata allocation. |
-| Central directory bytes | `67108864` (fixed) | Maximum central-directory size per JAR, including extra fields and comments; checked before ZIP metadata allocation. |
+| Entry name bytes | `4096` (fixed) | Maximum bytes in each archive entry name, including directories; checked before ZIP metadata allocation. Errors name it `MAX_ENTRY_NAME_BYTES`. |
+| Central directory bytes | `67108864` (fixed) | Maximum central-directory size per JAR, including extra fields and comments; checked before ZIP metadata allocation. Errors name it `MAX_CENTRAL_DIRECTORY_BYTES`. |
 | XML nesting / elements | `128` / `200000` (fixed) | Structural preflight before XML deserialization. |
 | XML aggregate bytes / files | `67108864` / `4096` (fixed) | One shared budget per module-discovery or JaCoCo operation, and one per test report set (Surefire or Failsafe) of a run. Report files beyond 4096 are skipped, oldest first, and reported as `incomplete`; see [Report fields](#report-fields). Module traversal also has a depth limit of 128. |
 | `MAX_PROJECT_INDEXES` | `4` | Maximum number of canonical project roots whose index is retained in the in-process project-index cache; the number of retained project runners is four times this value. |
@@ -2596,8 +2606,10 @@ caused by the request arguments, so their JSON-RPC code is `-32603` (internal
 error). A rejected `project_path` (relative, not a Maven project, or outside
 `MAVEN_TRUSTED_PROJECT_DIRECTORIES`) stays `-32602` (invalid params). So does the
 memory budget error of an index build, which is not one of these categories: it
-has no category and names `MAX_PROJECT_INDEX_BYTES`. An index build that fails
-for another reason, such as an archive limit, has no category either.
+has no category and names `MAX_PROJECT_INDEX_BYTES`. An archive limit (see
+[Environment Variables](#environment-variables)) has no category and is
+`-32602` too. An index build that fails for another reason has no category
+either.
 
 | Category | Cause | Next step |
 | --- | --- | --- |

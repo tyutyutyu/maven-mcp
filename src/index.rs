@@ -39,8 +39,9 @@ pub(crate) mod repository_root;
 use crate::blocking::Cancelled;
 #[cfg(test)]
 use archive_scan::MAX_CENTRAL_DIRECTORY_BYTES;
-use archive_scan::{ArchiveFile, ENTRIES_PER_CHECKPOINT, preflight_archive};
-use bounded_read::{ArchiveLimit, BoundedEntryReader, InflateBudget, take};
+use archive_scan::{ArchiveFile, ENTRIES_PER_CHECKPOINT, entry_name_limit, preflight_archive};
+pub(crate) use bounded_read::ArchiveLimit;
+use bounded_read::{BoundedEntryReader, InflateBudget, take, total_with};
 use declaration_source::{SliceOutcome, SourceLanguage, SourceOutline};
 pub use persisted::{PersistableRecord, PersistedRecords, SETTLED_AGE, is_settled, was_settled_at};
 
@@ -3816,6 +3817,7 @@ impl ArchiveLimits {
                 entries: AtomicU64::new(self.entries as u64),
                 names: AtomicU64::new(self.names as u64),
                 inflated: Arc::new(AtomicU64::new(self.inflated)),
+                limits: self,
             }),
             jar_entries: self.jar_entries,
             jar_inflated: self.jar_inflated,
@@ -3830,6 +3832,8 @@ struct BuildRemaining {
     entries: AtomicU64,
     names: AtomicU64,
     inflated: Arc<AtomicU64>,
+    /// The limits the build started with.
+    limits: ArchiveLimits,
 }
 
 /// A handle on the archive limits of one build. Every handle of a build, one per JAR that the
@@ -3868,20 +3872,54 @@ impl ArchiveBudget {
         self.build.entries.load(Ordering::Relaxed)
     }
 
-    fn take_entries(&mut self, entries: usize) -> Result<()> {
+    fn jar_entries_limit(&self, path: &Path, entries: u64) -> ArchiveLimit {
+        ArchiveLimit::new(path, "MAX_JAR_ENTRIES", entries, self.jar_entries as u64)
+    }
+
+    /// The violation of the build-wide entry limit by `entries` more from the archive at `path`.
+    fn index_entries_limit(&self, path: &Path, entries: u64) -> ArchiveLimit {
+        let maximum = self.build.limits.entries as u64;
+        ArchiveLimit::new(
+            path,
+            "MAX_INDEX_ENTRIES",
+            total_with(maximum, &self.build.entries, entries),
+            maximum,
+        )
+    }
+
+    fn take_entries(&mut self, path: &Path, entries: usize) -> Result<()> {
         if !take(&self.build.entries, entries as u64) {
-            return Err(ArchiveLimit::Preflight("MAX_INDEX_ENTRIES").into());
+            return Err(self.index_entries_limit(path, entries as u64).into());
         }
         self.charged.entries += entries;
         Ok(())
     }
 
-    fn take_names(&mut self, name_bytes: usize) -> Result<()> {
+    fn take_names(&mut self, path: &Path, name_bytes: usize) -> Result<()> {
         if !take(&self.build.names, name_bytes as u64) {
-            return Err(ArchiveLimit::Preflight("MAX_INDEX_NAME_BYTES").into());
+            let maximum = self.build.limits.names as u64;
+            return Err(ArchiveLimit::new(
+                path,
+                "MAX_INDEX_NAME_BYTES",
+                total_with(maximum, &self.build.names, name_bytes as u64),
+                maximum,
+            )
+            .into());
         }
         self.charged.name_bytes += name_bytes;
         Ok(())
+    }
+
+    /// The violation of the build-wide inflation limit by `bytes` more from the archive at
+    /// `path`.
+    fn index_inflated_limit(&self, path: &Path, bytes: u64) -> ArchiveLimit {
+        let maximum = self.build.limits.inflated;
+        ArchiveLimit::new(
+            path,
+            "MAX_INDEX_INFLATED_BYTES",
+            total_with(maximum, &self.build.inflated, bytes),
+            maximum,
+        )
     }
 
     /// Takes bytes that a reused record inflated when it was read; `false` when the build
@@ -3894,9 +3932,9 @@ impl ArchiveBudget {
         taken
     }
 
-    fn reserve(&mut self, name_bytes: usize) -> Result<()> {
-        self.take_entries(1)?;
-        self.take_names(name_bytes)
+    fn reserve(&mut self, path: &Path, name_bytes: usize) -> Result<()> {
+        self.take_entries(path, 1)?;
+        self.take_names(path, name_bytes)
     }
 }
 
@@ -4066,6 +4104,7 @@ impl ClassArchive {
         self.inflated = InflateBudget::new(
             path,
             budget.jar_inflated,
+            budget.build.limits.inflated,
             Arc::clone(&budget.build.inflated),
         );
     }
@@ -4178,16 +4217,16 @@ fn preflight_directory(
         }
         entries += 1;
         if entries > budget.jar_entries {
-            return Err(ArchiveLimit::Preflight("MAX_JAR_ENTRIES").into());
+            return Err(budget.jar_entries_limit(path, entries as u64).into());
         }
         let name_bytes = entry
             .path()
             .strip_prefix(path)
             .map_or(0, |relative| relative.as_os_str().len());
         if name_bytes > crate::config::MAX_ENTRY_NAME_BYTES {
-            return Err(ArchiveLimit::Preflight("MAX_ENTRY_NAME_BYTES").into());
+            return Err(entry_name_limit(path, name_bytes).into());
         }
-        budget.reserve(name_bytes)?;
+        budget.reserve(path, name_bytes)?;
     }
     Ok(())
 }
