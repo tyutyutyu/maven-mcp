@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{
@@ -37,6 +37,7 @@ mod argument_policy;
 mod classpath_output;
 mod console_output;
 mod coverage_selection;
+mod orphan_protection;
 mod reactor_modules;
 mod report_files;
 mod run_trace;
@@ -2082,7 +2083,8 @@ impl MavenRunner {
             set_java_home(&mut command, java_home)
                 .map_err(|error| (RunFailure::JavaSelection, error.to_string()))?;
         }
-        command.as_std_mut().process_group(0);
+        let mut lifeline = orphan_protection::protect(&mut command)
+            .map_err(|error| (RunFailure::Spawn, format!("cannot start Maven: {error}")))?;
         let mut child = spawn_maven(&mut command, || {
             if self.validated_spawn(output)? != executable {
                 return Err((
@@ -2093,6 +2095,7 @@ impl MavenRunner {
             Ok(())
         })
         .await?;
+        lifeline.release_reader();
         let process_id = child.id();
         let mut process_group = ProcessGroupGuard::new(process_id);
         let stdout = child.stdout.take();

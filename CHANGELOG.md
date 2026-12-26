@@ -26,6 +26,11 @@ becomes the GitHub Release notes.
 
 ### Fixed
 
+- Maven no longer keeps running after the server was killed (`SIGKILL`, out of
+  memory) or crashed: the kernel stops Maven's process group. See
+  [Maven processes after an abrupt server end](README.md#maven-processes-after-an-abrupt-server-end)
+  for the limits.
+- `SIGHUP` stops the server and its Maven processes like `SIGTERM`.
 - A damaged class file on which the classfile parser stops, such as one with a
   descriptor that is not UTF-8, is skipped and counted in `skipped_classes`
   instead of failing every request that needs the index.

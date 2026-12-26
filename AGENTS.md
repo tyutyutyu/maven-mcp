@@ -90,13 +90,15 @@ agent-specific development rules.
   and merges the unit and integration reports of a module per source line and class.
 - `src/project/test_classes.rs`: lists test classes from the compiled
   `target/test-classes` of a module, else from its test source files.
+- `src/project/orphan_protection.rs`: the parent-death signal and lifeline pipe that
+  stop Maven when the server ends without cleanup.
 - `src/project/run_trace.rs`: debug events of the Maven child lifecycle, keyed by
   a closed operation category.
 - `src/project/stack_frames.rs`: matches the stack frames of test failures against the
   source roots of the reactor modules.
 - `src/log_safety.rs`: stable `error_kind` categories so log events never quote
   error messages or paths.
-- `src/main.rs`: STDIO transport, EOF, SIGINT, and SIGTERM
+- `src/main.rs`: STDIO transport, EOF, SIGINT, SIGTERM, and SIGHUP
   lifecycle.
 - `tests/support/mod.rs`: deterministic temporary Maven fixture repository and a
   real child-process STDIO test server.
@@ -586,6 +588,18 @@ scripts/run-inspector.sh --cli --method tools/list
   directory and executable paths.
 - One Maven process may run at a time across the whole STDIO server, including
   interleaved trusted project contexts.
+- A Maven child must not outlive its server. EOF, SIGINT, SIGTERM and SIGHUP run
+  the server's own process-group cleanup. For a killed or crashed server,
+  `src/project/orphan_protection.rs` arms two kernel mechanisms in `pre_exec`:
+  `PR_SET_PDEATHSIG` (`SIGTERM`, direct child only, with a parent-PID re-check)
+  and a lifeline pipe that sends `SIGKILL` to the whole group. There is no
+  watchdog process. The parent-death signal follows the spawning thread, so spawn
+  Maven only on a thread that lives as long as the child (a Tokio worker thread,
+  never a `spawn_blocking` thread that returns before the child ends), and keep
+  the `Lifeline` until the run ended: dropping it kills the group. `pre_exec` code
+  must be async-signal-safe. Limits: processes that left the group, a group whose
+  processes all closed the inherited pipe (only the direct child gets `SIGTERM`),
+  processes that changed their user, and the `jenv` child.
 - The structured test tools read only the Surefire and Failsafe reports that
   their own run wrote or updated, while holding the Maven permit, and name the
   report set (`surefire` or `failsafe`) of every failure. The lifecycle phases
@@ -623,8 +637,8 @@ scripts/run-inspector.sh --cli --method tools/list
   not confine subsequent execution.
 - Batch mode, `--no-transfer-progress` and `-Dstyle.color=never` belong to the
   existing structured tools. Output parsers still ignore ANSI sequences.
-- EOF, SIGINT, and SIGTERM must stop the server and every active Maven process
-  group without leaving an orphan.
+- EOF, SIGINT, SIGTERM, and SIGHUP must stop the server and every active Maven
+  process group without leaving an orphan.
 - `MAVEN_TIMEOUT_SECONDS` bounds Maven itself. Once Maven exited, its status is
   final: the output pipes get 2 more seconds, then the process group is killed and
   the result has `output_cut_short`. Keep reading the pipes while Maven runs, and

@@ -57,8 +57,9 @@ properties, for example:
   [redaction](README.md#redaction-and-data-minimization) should remove but
   returns, or source code, secrets or tool results that reach logs, disk or
   the runtime status file against the documentation;
-- a Maven child process that survives EOF, SIGINT, SIGTERM, a timeout or a
-  cancellation;
+- a Maven child process that survives EOF, SIGINT, SIGTERM, SIGHUP, a timeout, a
+  cancellation or a killed server, outside the
+  [documented limits](README.md#maven-processes-after-an-abrupt-server-end);
 - non-protocol output on stdout, or a crafted archive or request that crashes
   the server.
 
