@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     env,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -22,12 +22,12 @@ use crate::config::Config;
 use crate::index::repository_root::{MixedRepositories, derive_repository_root};
 use crate::index::{
     AmbiguousClassName, ArchiveLimit, ArtifactApiDiff, ArtifactHealth, ArtifactOutsideRepository,
-    ClassDescription, ClassList, ClassLocation, ClassMemberMatch, ClassReference,
-    ClassReferenceKind, DeclarationSourceLookup, EntryMatch, IndexStats, JarContentSearch,
-    JarEntryContent, JarSummary, MavenIndex, PersistedRecords, PomDescriptorLookup,
-    ProviderDescriptorKind, ProviderFact, ReactorLayout, RecordReuse, ReferenceDirection,
-    SourceResult, SourceSearch, TypeHierarchyMatch, UnindexedClasspathEntry, UnindexedReason,
-    source_regex, validate_exact_coordinate,
+    BuildMemory, BuildResources, ClassDescription, ClassList, ClassLocation, ClassMemberMatch,
+    ClassReference, ClassReferenceKind, DeclarationSourceLookup, EntryMatch, IndexStats,
+    JarContentSearch, JarEntryContent, JarSummary, MavenIndex, MemoryBudgetExceeded,
+    PersistedRecords, PomDescriptorLookup, ProviderDescriptorKind, ProviderFact, ReactorLayout,
+    RecordReuse, ReferenceDirection, SourceResult, SourceSearch, TypeHierarchyMatch,
+    UnindexedClasspathEntry, UnindexedReason, source_regex, validate_exact_coordinate,
 };
 use crate::index_cache::{
     CacheUpdate, ClasspathManifest, ContextSources, PersistentIndexCache, ResolutionInputs,
@@ -44,18 +44,20 @@ use crate::project::{
     UnusableExecutable, canonical_project_root, recheck_project_root, resolve_trusted_path,
 };
 use crate::project_cache::{
-    ArtifactFingerprint, BuildCell, BuildChange, BuildOutcome, BuildOwner, CacheLimits,
-    FinishedBuild, IndexLookup, ProjectCache, ProjectFingerprint, Publication, ReserveError,
-    RunnerSnapshot,
+    ArtifactFingerprint, BuildCell, BuildChange, BuildLedger, BuildOutcome, BuildOwner,
+    CacheLimits, FinishedBuild, IndexLookup, ProjectCache, ProjectFingerprint, Publication,
+    ReserveError, RunnerSnapshot,
 };
 use crate::runtime_stats::{RuntimeCacheStatus, RuntimeStatusPublisher};
 
 mod classpath_failure;
+mod persistence;
 mod response_limit;
 mod result_store;
 mod tool_call;
 
 use classpath_failure::{ClasspathFailure, classify_maven_failure};
+use persistence::Persistence;
 use response_limit::{
     Json, READ_PAGE_TOOL, ToolResultPage, decode_cursor, deferrable_output_schema, deferred_marker,
     fit_page, fits_response, invalid_cursor, result_preview, result_too_large,
@@ -72,6 +74,8 @@ use tracing::Instrument;
 const MAX_INDEX_BUILD_ATTEMPTS: usize = 4;
 /// Pause after a discarded build, so that a running compiler or copy can finish.
 const BUILD_SETTLE_WAIT: Duration = Duration::from_millis(500);
+/// How long a finished server waits for the cache writes of published builds.
+const PERSISTENCE_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Runner entries retained per allowed project index; runners carry the last focused-test
 /// state, so they outlive their indexes.
 const RUNNERS_PER_INDEX: usize = 4;
@@ -603,6 +607,10 @@ pub struct MavenMcpServer {
     heavy_work: HeavyWork,
     /// Cache validation and in-memory class name search, apart from the heavy jobs.
     light_work: HeavyWork,
+    /// The cache writes that follow published builds, apart from the heavy jobs, so that they
+    /// never take a slot that a request waits for.
+    persist_work: HeavyWork,
+    persistence: Persistence,
     projects: Arc<Mutex<ProjectCache>>,
     /// The on-disk index cache shared with other processes, unless disabled.
     index_cache: Option<Arc<PersistentIndexCache>>,
@@ -680,10 +688,19 @@ fn heavy_work_error(error: HeavyWorkError) -> ErrorData {
 /// An archive limit is a configuration boundary, not a server fault: its message names the
 /// archive file and the limit. Anything else is a read failure.
 fn read_error(error: anyhow::Error) -> ErrorData {
-    match error.downcast_ref::<ArchiveLimit>() {
-        Some(limit) => ErrorData::invalid_params(limit.to_string(), None),
-        None => ErrorData::internal_error(error.to_string(), None),
+    if let Some(limit) = error.downcast_ref::<ArchiveLimit>() {
+        ErrorData::invalid_params(limit.to_string(), None)
+    } else if let Some(exceeded) = error.downcast_ref::<MemoryBudgetExceeded>() {
+        ErrorData::invalid_params(exceeded.to_string(), None)
+    } else {
+        ErrorData::internal_error(error.to_string(), None)
     }
+}
+
+fn is_over_budget<T>(built: &anyhow::Result<T>) -> bool {
+    built
+        .as_ref()
+        .is_err_and(|error| error.is::<MemoryBudgetExceeded>())
 }
 
 /// An ambiguous class name is the caller's to fix.
@@ -728,6 +745,8 @@ impl MavenMcpServer {
             execution_permit: Arc::new(Semaphore::new(1)),
             heavy_work,
             light_work: HeavyWork::without_queue_limit(RUNNING_LIGHT_JOBS),
+            persist_work: HeavyWork::without_queue_limit(1),
+            persistence: Persistence::default(),
             projects: Arc::new(Mutex::new(projects)),
             index_cache,
             runtime_status,
@@ -823,6 +842,14 @@ impl MavenMcpServer {
         if let Some(status) = &self.runtime_status {
             status.close();
         }
+    }
+
+    /// Waits until the cache writes of published builds have ended, for at most
+    /// [`PERSISTENCE_SHUTDOWN_GRACE`], and cancels what is left. Call it when no further
+    /// request is served; [`Self::shutdown`] does not stop these writes.
+    pub async fn finish_persistence(&self) {
+        let _ = tokio::time::timeout(PERSISTENCE_SHUTDOWN_GRACE, self.persistence.drained()).await;
+        self.persist_work.shutdown();
     }
 
     /// Runs blocking index, archive or file work outside the async runtime within the bounded
@@ -1327,6 +1354,9 @@ impl MavenMcpServer {
             Ok(captured) => captured,
             Err(error) => return BuildOutcome::Failed(error),
         };
+        // Pending cache writes hold the indexes and payloads of earlier builds.
+        let writes = self.persistence.clone();
+        let earlier_writes = writes.pending();
         let (reservation, (extra_workers, worker_reservation)) = {
             let Ok(mut projects) = self.lock_projects() else {
                 return BuildOutcome::Failed(ErrorData::internal_error(
@@ -1334,23 +1364,31 @@ impl MavenMcpServer {
                     None,
                 ));
             };
-            // Until the index exists, charge one byte per classpath JAR byte: local measurements
-            // found finished indexes at 0.7-0.9 bytes per JAR byte.
-            // The buffers of further index workers come from what is then still free, so a
-            // nearly full budget slows a build down instead of rejecting it.
-            match projects.reserve(root, generation, artifacts.file_bytes()) {
-                Ok(reservation) => (reservation, projects.reserve_spare(&worker_bytes)),
+            // The build claims each artifact's size as it reads it. The buffers of further
+            // index workers come from what is free beyond one byte per classpath JAR byte,
+            // about the size of an index, so a nearly full budget slows a build down
+            // instead of rejecting it.
+            match projects.reserve(root, generation, 0) {
+                Ok(reservation) => (
+                    reservation,
+                    projects.reserve_spare(artifacts.file_bytes(), &worker_bytes),
+                ),
                 Err(ReserveError::Stale) => return BuildOutcome::Stale(BuildChange::Inputs),
+                // The build's first claim decides, after it has waited for the writes.
+                Err(ReserveError::OverBudget { .. }) if earlier_writes.is_some() => (
+                    projects.hold(0),
+                    projects.reserve_spare(artifacts.file_bytes(), &worker_bytes),
+                ),
                 Err(ReserveError::OverBudget { needed, limit }) => {
-                    return BuildOutcome::Failed(ErrorData::invalid_params(
-                        format!(
-                            "building this project index needs an estimated {needed} bytes, which exceeds MAX_PROJECT_INDEX_BYTES ({limit})"
-                        ),
-                        None,
+                    return BuildOutcome::Failed(read_error(
+                        MemoryBudgetExceeded { needed, limit }.into(),
                     ));
                 }
             }
         };
+        // The ledger moves into the job: an abandoned build keeps counting against the memory
+        // budget until its blocking thread has really stopped.
+        let ledger = BuildLedger::new(Arc::clone(&self.projects), root, reservation);
         let project_root = root.to_owned();
         let fingerprint = Arc::clone(&snapshot.fingerprint);
         let max_results = self.config.max_results;
@@ -1364,8 +1402,6 @@ impl MavenMcpServer {
             .filter(|_| !classpath.skip_persistence);
         let classpath_paths = classpath.paths.clone();
         let indexed_repository = repository_root.clone();
-        // The reservation moves into the job: an abandoned build keeps counting against the
-        // memory budget until its blocking thread has really stopped.
         let built = self
             .blocking(move || {
                 let reader = cache.as_deref().and_then(PersistentIndexCache::reader);
@@ -1376,20 +1412,47 @@ impl MavenMcpServer {
                     Some(reader) => Some(reader),
                     None => None,
                 };
-                let scoped = MavenIndex::build_scoped_with(
-                    indexed_repository.as_deref(),
-                    &ReactorLayout {
-                        root: &project_root,
-                        modules: &modules,
-                    },
-                    &classpath_paths,
-                    max_results,
-                    max_source_bytes,
-                    persisted,
-                    1 + extra_workers,
-                );
+                let build = |workers| {
+                    MavenIndex::build_scoped_with(
+                        indexed_repository.as_deref(),
+                        &ReactorLayout {
+                            root: &project_root,
+                            modules: &modules,
+                        },
+                        &classpath_paths,
+                        max_results,
+                        max_source_bytes,
+                        BuildResources {
+                            persisted,
+                            workers,
+                            memory: &ledger,
+                        },
+                    )
+                };
+                let mut scoped = build(1 + extra_workers);
                 // The workers have ended, and their buffers with them.
                 drop(worker_reservation);
+                // Parallel workers claim several artifacts and their buffers at once, so
+                // whether a project fits the budget is decided by a serial build.
+                if extra_workers > 0 && is_over_budget(&scoped) {
+                    ledger.shrink(u64::MAX);
+                    scoped = build(1);
+                }
+                // Nor is it decided while a pending cache write holds memory.
+                if is_over_budget(&scoped)
+                    && let Some(pending) = writes.pending().or(earlier_writes)
+                {
+                    ledger.shrink(u64::MAX);
+                    tracing::debug!("project index build waits for pending cache writes");
+                    let cancel = crate::blocking::current_token();
+                    tokio::runtime::Handle::current().block_on(async {
+                        tokio::select! {
+                            _ = pending.cancelled() => {}
+                            _ = cancel.cancelled() => {}
+                        }
+                    });
+                    scoped = build(1);
+                }
                 // Files that changed while Maven and the indexer ran describe a different project.
                 // The inputs are checked last: walking the class directories takes long, and
                 // an archive replaced during that walk must not be missed.
@@ -1401,12 +1464,12 @@ impl MavenMcpServer {
                     contended,
                     (inputs_changed, classes_changed),
                     artifacts,
-                    reservation,
+                    ledger,
                     ownership,
                 )
             })
             .await;
-        let (scoped, contended, (inputs_changed, classes_changed), artifacts, reservation, _lock) =
+        let (scoped, contended, (inputs_changed, classes_changed), artifacts, ledger, _lock) =
             match built {
                 Ok(built) => built,
                 Err(error) => return BuildOutcome::Failed(error),
@@ -1464,7 +1527,7 @@ impl MavenMcpServer {
                     duration: started.elapsed(),
                 },
                 Arc::clone(&snapshot.fingerprint),
-                reservation,
+                ledger.into_reservation(),
             );
             if publication != Publication::Stale {
                 projects.finish_full_rebuild(root, generation);
@@ -1485,17 +1548,20 @@ impl MavenMcpServer {
         match publication {
             Publication::Stale => BuildOutcome::Stale(BuildChange::Inputs),
             Publication::Retained | Publication::Uncached => {
-                if !(classpath.skip_persistence || contended) {
-                    self.persist_build(PersistedBuild {
-                        root,
+                if self.index_cache.is_some() && !(classpath.skip_persistence || contended) {
+                    let server = self.clone();
+                    let build = PersistedBuild {
+                        root: root.to_owned(),
                         generation,
                         context: classpath.context,
                         fingerprint: Arc::clone(&snapshot.fingerprint),
                         classpath: classpath.paths,
                         inputs: classpath.inputs,
+                        index: Arc::clone(&index),
                         records: scoped.records,
-                    })
-                    .await;
+                    };
+                    self.persistence
+                        .spawn(async move { server.persist_build(build).await });
                 }
                 BuildOutcome::Built(index)
             }
@@ -1503,26 +1569,55 @@ impl MavenMcpServer {
     }
 
     /// Writes a published build's new records, its classpath manifest and the reuse of its
-    /// cached records to the on-disk cache. A failure only loses the cached copy. The
-    /// manifest is written only while every resolution input still has the stamp captured
-    /// with Maven's run. Classpaths that could not be forgotten earlier are deleted first,
-    /// else nothing is written. When Maven invalidated the project while the write ran, the
-    /// manifest is forgotten again.
-    async fn persist_build(&self, build: PersistedBuild<'_>) {
+    /// cached records to the on-disk cache, in the background. A failure only loses the cached
+    /// copy. The compressed payloads are counted in the memory budget until they are written;
+    /// one that does not fit what is free of it is not persisted. The index is released once
+    /// its records are encoded. The manifest is written only while every resolution input
+    /// still has the stamp captured with Maven's run and the project was not invalidated
+    /// since the build. Classpaths that could not be forgotten earlier are deleted first, else
+    /// nothing is written. When the project was invalidated while the write ran, the manifest
+    /// is forgotten again.
+    async fn persist_build(&self, build: PersistedBuild) {
         let Some(cache) = self.index_cache.clone() else {
             return;
         };
+        let started = Instant::now();
         let stale = self
             .lock_projects()
-            .is_ok_and(|projects| projects.has_stale_classpaths(build.root));
-        if stale && !self.forget_persisted_classpaths(build.root).await {
+            .is_ok_and(|projects| projects.has_stale_classpaths(&build.root));
+        if stale
+            && !self
+                .forget_persisted_classpaths(&self.persist_work, &build.root)
+                .await
+        {
             return;
         }
         let config = self.config.clone();
+        let projects = Arc::clone(&self.projects);
+        let root = build.root.clone();
+        let generation = build.generation;
         let written = self
-            .blocking(move || {
+            .persist_work
+            .run(move || {
+                let is_current = || {
+                    projects
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_current(&build.root, build.generation)
+                };
+                let reservation = projects
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .hold(0);
+                let hold = |bytes| {
+                    projects
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .grow_spare(&reservation, bytes)
+                };
                 let manifest = build
                     .inputs
+                    .filter(|_| is_current())
                     .filter(|inputs| inputs.is_current(&config.execution.child_environment))
                     .and_then(|inputs| {
                         ClasspathManifest::settled(
@@ -1532,35 +1627,45 @@ impl MavenMcpServer {
                             build.classpath,
                         )
                     })
-                    .and_then(|manifest| encode_payload(&manifest).ok());
-                let RecordReuse {
-                    reused,
-                    persistable,
-                    ..
-                } = build.records;
-                cache.write(&CacheUpdate {
-                    classpath: manifest.map(|payload| (build.context.as_str(), payload)),
-                    records: &persistable,
-                    reused: &reused,
-                })
+                    .and_then(|manifest| encode_payload(&manifest).ok())
+                    .filter(|payload| hold(payload.len() as u64));
+                let RecordReuse { reused, fresh, .. } = build.records;
+                let records = build.index.persistable_records(&fresh, hold)?;
+                // The write can wait long for the database; the index must not wait with it.
+                drop(build.index);
+                tracing::debug!("index cache records encoded");
+                anyhow::Ok(
+                    cache.write(&CacheUpdate {
+                        classpath: manifest
+                            .filter(|_| is_current())
+                            .map(|payload| (build.context.as_str(), payload)),
+                        records: &records,
+                        reused: &reused,
+                    }),
+                )
             })
             .await;
         match written {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) if is_contended(&error) => log_persistence_skip(&error),
-            Ok(Err(error)) => {
+            Ok(Ok(Ok(()))) => {
+                tracing::debug!(duration_ms = elapsed_ms(started), "index cache written");
+            }
+            Ok(Ok(Err(error))) if is_contended(&error) => log_persistence_skip(&error),
+            Ok(Ok(Err(error))) => {
                 tracing::warn!(
                     error_kind = %error_category(&error),
                     "cannot write the index cache"
                 );
             }
+            // The server is shutting down.
+            Ok(Err(_)) | Err(HeavyWorkError::Cancelled) => return,
             Err(_) => tracing::warn!(error_kind = %"heavy_work", "cannot write the index cache"),
         }
         let current = self
             .lock_projects()
-            .is_ok_and(|projects| projects.is_current(build.root, build.generation));
+            .is_ok_and(|projects| projects.is_current(&root, generation));
         if !current {
-            self.forget_persisted_classpaths(build.root).await;
+            self.forget_persisted_classpaths(&self.persist_work, &root)
+                .await;
         }
     }
 
@@ -1568,13 +1673,13 @@ impl MavenMcpServer {
     /// this process and in every other process sharing the on-disk cache, whatever
     /// environment the stored classpaths were resolved with. `false` when they could not be
     /// deleted: this process then ignores them until a later write has deleted them.
-    async fn forget_persisted_classpaths(&self, root: &Path) -> bool {
+    async fn forget_persisted_classpaths(&self, pool: &HeavyWork, root: &Path) -> bool {
         let Some(cache) = self.index_cache.clone() else {
             return true;
         };
         let project = root.to_owned();
-        let forgotten = match self
-            .blocking(move || cache.forget_project_classpaths(&project))
+        let forgotten = match pool
+            .run(move || cache.forget_project_classpaths(&project))
             .await
         {
             Ok(Ok(())) => true,
@@ -1608,10 +1713,20 @@ impl MavenMcpServer {
     /// The project is named by the canonical root that its runner was trusted for, so the
     /// path the run may have replaced is not resolved again.
     async fn invalidate_project(&self, root: &Path) -> Result<(), ErrorData> {
-        self.lock_projects()?.invalidate_after_maven(root);
+        {
+            let mut projects = self.lock_projects()?;
+            projects.invalidate_after_maven(root);
+            // Until they are deleted, also when this request is cancelled while it waits.
+            if self.index_cache.is_some() {
+                projects.set_stale_classpaths(root, true);
+            }
+        }
         tracing::debug!(reason = %"maven_ran", "project cache invalidated");
         self.publish_runtime_status();
-        self.forget_persisted_classpaths(root).await;
+        // A write that already passed its check must not store the classpath afterwards.
+        self.persistence.drained().await;
+        self.forget_persisted_classpaths(&self.heavy_work, root)
+            .await;
         Ok(())
     }
 
@@ -1628,7 +1743,12 @@ impl MavenMcpServer {
         }
         tracing::debug!(reason = %"refresh", "project cache invalidated");
         self.publish_runtime_status();
-        if !self.forget_persisted_classpaths(&root).await {
+        // The rebuild's records must not be overwritten by those of an earlier build.
+        self.persistence.drained().await;
+        if !self
+            .forget_persisted_classpaths(&self.heavy_work, &root)
+            .await
+        {
             self.lock_projects()?.leave_cache_alone_once(&root);
         }
         let index = self.index_for(project_path).await.map_err(|error| {
@@ -1848,13 +1968,14 @@ impl PersistedRecords for NoPersistedRecords {
 }
 
 /// A published build whose derived data goes to the on-disk cache.
-struct PersistedBuild<'a> {
-    root: &'a Path,
+struct PersistedBuild {
+    root: PathBuf,
     generation: u64,
     context: String,
     fingerprint: Arc<ProjectFingerprint>,
     classpath: Vec<PathBuf>,
     inputs: Option<ResolutionInputs>,
+    index: Arc<MavenIndex>,
     records: RecordReuse,
 }
 

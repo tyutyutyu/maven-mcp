@@ -9,7 +9,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,7 +22,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use walkdir::WalkDir;
 
 use crate::{
-    index::{IndexStats, MavenIndex},
+    index::{BuildMemory, IndexStats, MavenIndex, MemoryBudgetExceeded},
     project::MavenRunner,
     runtime_stats::{IndexState, ProjectIndexStatus, RuntimeCacheStatus, unix_ms},
 };
@@ -265,11 +268,74 @@ pub enum IndexLookup {
     },
 }
 
-/// Memory announced by a running build. It is counted while the holder is alive, even after
-/// the build was invalidated, because the abandoned build still occupies that memory.
+/// Memory announced by a running build or cache write. It is counted while the holder is
+/// alive, even after the build was invalidated, because the abandoned build still occupies
+/// that memory.
 #[derive(Debug)]
 pub struct Reservation {
-    bytes: u64,
+    /// Changed only through the [`ProjectCache`] lock, or downwards.
+    bytes: AtomicU64,
+}
+
+impl Reservation {
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Gives back `bytes`, at most what is held.
+    pub fn shrink(&self, bytes: u64) {
+        let mut held = self.bytes();
+        while let Err(current) = self.bytes.compare_exchange_weak(
+            held,
+            held.saturating_sub(bytes),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            held = current;
+        }
+    }
+}
+
+/// The reservation that one running build grows and shrinks as it reads the classpath.
+#[derive(Debug, Clone)]
+pub struct BuildLedger {
+    projects: Arc<Mutex<ProjectCache>>,
+    root: PathBuf,
+    reservation: Arc<Reservation>,
+}
+
+impl BuildLedger {
+    pub fn new(
+        projects: Arc<Mutex<ProjectCache>>,
+        root: &Path,
+        reservation: Arc<Reservation>,
+    ) -> Self {
+        Self {
+            projects,
+            root: root.to_owned(),
+            reservation,
+        }
+    }
+
+    /// The reservation, for the publication that replaces it with the index.
+    pub fn into_reservation(self) -> Arc<Reservation> {
+        self.reservation
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ProjectCache> {
+        // The accounting stays usable: every holder leaves it consistent.
+        self.projects.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl BuildMemory for BuildLedger {
+    fn grow(&self, bytes: u64) -> Result<(), MemoryBudgetExceeded> {
+        self.lock().grow(&self.root, &self.reservation, bytes)
+    }
+
+    fn shrink(&self, bytes: u64) {
+        self.reservation.shrink(bytes);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -670,26 +736,65 @@ impl ProjectCache {
         if !self.is_current(root, generation) {
             return Err(ReserveError::Stale);
         }
+        self.make_room(root, bytes)
+            .map_err(|exceeded| ReserveError::OverBudget {
+                needed: exceeded.needed,
+                limit: exceeded.limit,
+            })?;
+        Ok(self.hold(bytes))
+    }
+
+    /// Adds `bytes` to the reservation of a running build of the project at `root`, evicting
+    /// like [`Self::reserve`] does.
+    pub fn grow(
+        &mut self,
+        root: &Path,
+        reservation: &Reservation,
+        bytes: u64,
+    ) -> Result<(), MemoryBudgetExceeded> {
+        self.prune();
+        self.make_room(root, bytes)?;
+        reservation.bytes.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Adds `bytes` to `reservation` only when they are free of the budget, without evicting
+    /// anything.
+    pub fn grow_spare(&mut self, reservation: &Reservation, bytes: u64) -> bool {
+        self.prune();
+        let fits = bytes <= self.free_bytes();
+        if fits {
+            reservation.bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        fits
+    }
+
+    /// Evicts until `bytes` more fit into the budget.
+    fn make_room(&mut self, root: &Path, bytes: u64) -> Result<(), MemoryBudgetExceeded> {
         let limit = self.limits.max_bytes;
-        while self.retained_bytes() + bytes > limit {
+        while self.retained_bytes().saturating_add(bytes) > limit {
             if !self.evict_least_recently_used_index(None)
                 && !self.evict_least_recently_used_runner(Some(root))
             {
-                return Err(ReserveError::OverBudget {
-                    needed: self.retained_bytes() + bytes,
+                return Err(MemoryBudgetExceeded {
+                    needed: self.retained_bytes().saturating_add(bytes),
                     limit,
                 });
             }
         }
-        Ok(self.hold(bytes))
+        Ok(())
     }
 
-    /// Reserves as many of the leading `parts` as fit into what is free of the budget, without
-    /// evicting anything, and returns how many that are. A build uses it for what only speeds
-    /// it up, and does without the parts that do not fit.
-    pub fn reserve_spare(&mut self, parts: &[u64]) -> (usize, Arc<Reservation>) {
+    fn free_bytes(&self) -> u64 {
+        self.limits.max_bytes.saturating_sub(self.retained_bytes())
+    }
+
+    /// Reserves as many of the leading `parts` as fit into what is free of the budget beyond
+    /// `headroom`, without evicting anything, and returns how many that are. A build uses it
+    /// for what only speeds it up, and does without the parts that do not fit.
+    pub fn reserve_spare(&mut self, headroom: u64, parts: &[u64]) -> (usize, Arc<Reservation>) {
         self.prune();
-        let free = self.limits.max_bytes.saturating_sub(self.retained_bytes());
+        let free = self.free_bytes().saturating_sub(headroom);
         let (mut count, mut bytes) = (0, 0u64);
         for &part in parts {
             if part > free - bytes {
@@ -701,8 +806,11 @@ impl ProjectCache {
         (count, self.hold(bytes))
     }
 
-    fn hold(&mut self, bytes: u64) -> Arc<Reservation> {
-        let reservation = Arc::new(Reservation { bytes });
+    /// A reservation of `bytes` that the caller already knows to fit, or of nothing yet.
+    pub fn hold(&mut self, bytes: u64) -> Arc<Reservation> {
+        let reservation = Arc::new(Reservation {
+            bytes: AtomicU64::new(bytes),
+        });
         self.reservations.push(Arc::downgrade(&reservation));
         reservation
     }
@@ -792,7 +900,7 @@ impl ProjectCache {
             .reservations
             .iter()
             .filter_map(Weak::upgrade)
-            .map(|reservation| reservation.bytes)
+            .map(|reservation| reservation.bytes())
             .sum::<u64>();
         states + released + released_runners + reserved
     }

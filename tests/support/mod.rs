@@ -268,7 +268,7 @@ impl TestServer {
 
     /// The SQLite database of this server's on-disk index cache.
     pub fn index_cache_database(&self) -> PathBuf {
-        self.index_cache.path().join("index-v8.sqlite3")
+        self.index_cache.path().join("index-v9.sqlite3")
     }
 
     /// Replaces the source entries of the project-scoped `org.libs:helper:2.0` artifact.
@@ -927,7 +927,7 @@ fn variant_class(class_name: &str, super_class: &str, field_name: &str) -> Vec<u
     bytes
 }
 
-fn write_jar(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> {
+pub fn write_jar(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> {
     std::fs::create_dir_all(path.parent().context("JAR path must have a parent")?)?;
     let mut writer = ZipWriter::new(File::create(path)?);
     for (name, content) in entries {

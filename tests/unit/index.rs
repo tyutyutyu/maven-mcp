@@ -539,7 +539,17 @@ pub(super) fn build_with_workers(
         .into_iter()
         .filter_map(|path| repository_identity(root, &path).map(|identity| (path, identity)))
         .collect();
-    MavenIndex::build_from_jars(root, jars, 100, 64 * 1024, persisted, workers)
+    MavenIndex::build_from_jars(
+        root,
+        jars,
+        100,
+        64 * 1024,
+        BuildResources {
+            persisted,
+            workers,
+            memory: &UnlimitedMemory,
+        },
+    )
 }
 
 fn build_index(root: &TempDir, max_results: usize, max_source_bytes: usize) -> MavenIndex {
@@ -1076,10 +1086,19 @@ fn compares_exact_versions_without_indexing_other_repository_artifacts() {
     // Only 1.0 is part of the project search; 2.0 and the unrelated artifact are not.
     let one = root.path().join("org/example/demo/1.0/demo-1.0.jar");
     let identity = repository_identity(root.path(), &one).unwrap();
-    let index =
-        MavenIndex::build_from_jars(root.path(), vec![(one, identity)], 20, 64 * 1024, None, 2)
-            .unwrap()
-            .0;
+    let index = MavenIndex::build_from_jars(
+        root.path(),
+        vec![(one, identity)],
+        20,
+        64 * 1024,
+        BuildResources {
+            persisted: None,
+            workers: 2,
+            memory: &UnlimitedMemory,
+        },
+    )
+    .unwrap()
+    .0;
     assert_eq!(index.search_classes("NewOnly", None).len(), 0);
 
     let diff = MavenIndex::compare_artifact_api_at(
@@ -6869,7 +6888,14 @@ fn entries_sharing_one_stream_are_limited_per_archive_and_per_build() {
     write_shared_stream_jar(&jar, ENTRIES, SIZE);
     let load = |budget: &mut ArchiveBudget| {
         let cancel = CancellationToken::new();
-        load_jar_record(&jar, demo_identity(), SIZE, budget, &cancel)
+        load_jar_record(
+            &jar,
+            demo_identity(),
+            SIZE,
+            budget,
+            &cancel,
+            &UnlimitedMemory,
+        )
     };
     let budget = |jar_inflated, inflated| {
         ArchiveLimits {
@@ -7072,6 +7098,7 @@ fn cancellation_ends_a_jar_without_class_facts_during_its_metadata_phase() {
         1024,
         &mut ArchiveBudget::configured(),
         &token,
+        &UnlimitedMemory,
     )
     .unwrap_err();
     assert!(error.is::<Cancelled>(), "{error:#}");
@@ -7143,11 +7170,11 @@ fn the_index_workers_of_one_build_charge_the_same_limits() {
     .budget();
     let (mut first, mut second) = (build.for_jar(), build.for_jar());
     let path = Path::new("/repository/demo-1.0.jar");
-    first.reserve(path, 10).unwrap();
-    second.reserve(path, 10).unwrap();
-    first.reserve(path, 10).unwrap();
+    first.reserve(path, &[b'x'; 10]).unwrap();
+    second.reserve(path, &[b'x'; 10]).unwrap();
+    first.reserve(path, &[b'x'; 10]).unwrap();
     assert_eq!(
-        second.reserve(path, 10).unwrap_err().to_string(),
+        second.reserve(path, &[b'x'; 10]).unwrap_err().to_string(),
         "archive `demo-1.0.jar` exceeds `MAX_INDEX_ENTRIES` (4 > 3, counted over all archives)"
     );
     assert_eq!((first.charged.entries, second.charged.entries), (2, 1));
@@ -7166,7 +7193,14 @@ fn the_index_workers_of_one_build_charge_the_same_limits() {
     .budget();
     let cancel = CancellationToken::new();
     let error = index_workers::map_in_order(&[(); 4], 4, &cancel, |()| {
-        load_jar_record(&jar, demo_identity(), SIZE, &mut build.for_jar(), &cancel)
+        load_jar_record(
+            &jar,
+            demo_identity(),
+            SIZE,
+            &mut build.for_jar(),
+            &cancel,
+            &UnlimitedMemory,
+        )
     })
     .unwrap_err();
     let error = error.to_string();
@@ -7174,4 +7208,185 @@ fn the_index_workers_of_one_build_charge_the_same_limits() {
         error.starts_with("archive `demo-1.0.jar` exceeds `MAX_INDEX_INFLATED_BYTES` ("),
         "{error}"
     );
+}
+
+/// A build budget of `limit` bytes that remembers what is held.
+pub(super) struct LimitedMemory {
+    limit: u64,
+    held: AtomicU64,
+}
+
+impl LimitedMemory {
+    pub(super) fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            held: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn held(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
+    }
+}
+
+impl BuildMemory for LimitedMemory {
+    fn grow(&self, bytes: u64) -> Result<(), MemoryBudgetExceeded> {
+        let needed = self.held() + bytes;
+        if needed > self.limit {
+            return Err(MemoryBudgetExceeded {
+                needed,
+                limit: self.limit,
+            });
+        }
+        self.held.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn shrink(&self, bytes: u64) {
+        self.held.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn a_build_whose_entry_names_exceed_the_budget_fails_before_collecting_them() {
+    let root = TempDir::new().unwrap();
+    let names = (0..200)
+        .map(|number| format!("org/example/{}/{number}.txt", "n".repeat(1_000)))
+        .collect::<Vec<_>>();
+    let entries = names
+        .iter()
+        .map(|name| (name.as_str(), &b""[..]))
+        .collect::<Vec<_>>();
+    write_jar(
+        &root.path().join("org/example/demo/1.0/demo-1.0.jar"),
+        &entries,
+    );
+    let opened = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&opened);
+    let _observation = probe::observe(root.path(), move |_, event| {
+        if event == probe::Event::Opened {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let build = |memory: &LimitedMemory| {
+        let jar = root.path().join("org/example/demo/1.0/demo-1.0.jar");
+        let identity = repository_identity(root.path(), &jar).unwrap();
+        MavenIndex::build_from_jars(
+            root.path(),
+            vec![(jar, identity)],
+            20,
+            1024,
+            BuildResources {
+                persisted: None,
+                workers: 1,
+                memory,
+            },
+        )
+    };
+
+    let small = LimitedMemory::new(500_000);
+    let error = build(&small).unwrap_err();
+    let exceeded = error.downcast_ref::<MemoryBudgetExceeded>().unwrap();
+    assert!(exceeded.needed > exceeded.limit, "{error:#}");
+    assert!(
+        error.to_string().contains("MAX_PROJECT_INDEX_BYTES"),
+        "{error:#}"
+    );
+    assert_eq!(opened.load(Ordering::Relaxed), 0, "no name was collected");
+    assert_eq!(small.held(), 0);
+
+    let large = LimitedMemory::new(u64::MAX);
+    let index = build(&large).unwrap().0;
+    assert_eq!(opened.load(Ordering::Relaxed), 1);
+    // The upper bound was given back down to the measured size.
+    assert!(
+        large.held() < 2 * index.estimated_bytes(),
+        "{}",
+        large.held()
+    );
+    assert!(
+        large.held() > index.estimated_bytes() / 2,
+        "{}",
+        large.held()
+    );
+}
+
+#[test]
+fn claims_grow_with_uncovered_class_facts_and_are_given_back_unless_settled() {
+    const MIB: u64 = 1 << 20;
+    let memory = LimitedMemory::new(4 * MIB);
+
+    let mut claim = memory::Claim::new(&memory, 1_000).unwrap();
+    claim.cover_facts(MIB).unwrap();
+    assert_eq!(
+        memory.held(),
+        1_000,
+        "a little is left to the measured size"
+    );
+    claim.cover_facts(2 * MIB).unwrap();
+    assert_eq!(memory.held(), 1_000 + 2 * MIB);
+    claim.cover_facts(8 * MIB).unwrap_err();
+    drop(claim);
+    assert_eq!(memory.held(), 0);
+
+    memory::Claim::new(&memory, 1_000)
+        .unwrap()
+        .settle(3_000)
+        .unwrap();
+    assert_eq!(memory.held(), 3_000);
+    memory::Claim::new(&memory, 1_000)
+        .unwrap()
+        .settle(8 * MIB)
+        .unwrap_err();
+    assert_eq!(memory.held(), 3_000);
+}
+
+#[test]
+fn providers_are_claimed_at_their_size_while_they_are_collected() {
+    let root = TempDir::new().unwrap();
+    let jar = root.path().join("org/example/demo/1.0/demo-1.0.jar");
+    // Every provider of a descriptor keeps its own copy of the service and entry names.
+    let descriptor = format!("META-INF/services/{}", "s".repeat(4_000));
+    let providers = (0..2_000)
+        .map(|number| format!("p{number}\n"))
+        .collect::<String>();
+    write_jar(&jar, &[(&descriptor, providers.as_bytes())]);
+    let identity = repository_identity(root.path(), &jar).unwrap();
+    let memory = LimitedMemory::new(2_000_000);
+
+    let error = MavenIndex::build_from_jars(
+        root.path(),
+        vec![(jar, identity)],
+        20,
+        64 * 1024,
+        BuildResources {
+            persisted: None,
+            workers: 1,
+            memory: &memory,
+        },
+    )
+    .unwrap_err();
+
+    let exceeded = error.downcast_ref::<MemoryBudgetExceeded>().unwrap();
+    // The providers take about 16 MB; the build stops at the first claim beyond the limit.
+    assert!(exceeded.needed < 4_000_000, "{exceeded}");
+    assert_eq!(memory.held(), 0);
+}
+
+#[test]
+fn the_fact_string_pool_charges_its_containers() {
+    let mut pool = FactStringPool::default();
+    for number in 0..100_000 {
+        pool.intern(&format!("n{number}"));
+    }
+
+    let strings = pool
+        .values
+        .iter()
+        .map(|value| memory::fact_string_bytes(value))
+        .sum::<usize>();
+    let value_list = pool.values.capacity() * size_of::<Arc<str>>();
+    let lookup_slots = pool.ids.len() * (size_of::<(Arc<str>, FactStringId)>() + 1);
+
+    assert!(pool.held_bytes() >= strings + value_list + lookup_slots);
 }

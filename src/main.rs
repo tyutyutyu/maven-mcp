@@ -110,6 +110,7 @@ async fn run() -> Result<()> {
     tokio::select! {
         result = &mut waiting => {
             lifecycle.shutdown();
+            lifecycle.finish_persistence().await;
             let reason = result.context("STDIO MCP server task failed")?;
             tracing::debug!(transport = %"stdio", reason = %quit_reason_label(&reason), "STDIO connection closed");
         }
@@ -118,6 +119,7 @@ async fn run() -> Result<()> {
             lifecycle.shutdown();
             cancellation.cancel();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), &mut waiting).await;
+            lifecycle.finish_persistence().await;
             exit_after_signal();
         }
     }

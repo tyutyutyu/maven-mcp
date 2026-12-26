@@ -2,7 +2,9 @@ use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
     fs::{self, File},
     io::Read,
+    mem::size_of,
     num::NonZeroU32,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -29,8 +31,11 @@ mod archive_scan;
 mod bounded_read;
 mod declaration_source;
 mod index_workers;
+mod memory;
 mod persisted;
 pub(crate) use index_workers::extra_worker_bytes;
+use memory::Claim;
+pub use memory::{BuildMemory, MemoryBudgetExceeded, UnlimitedMemory};
 #[cfg(test)]
 #[path = "../tests/unit/index_probe.rs"]
 mod probe;
@@ -43,7 +48,9 @@ use archive_scan::{ArchiveFile, ENTRIES_PER_CHECKPOINT, entry_name_limit, prefli
 pub(crate) use bounded_read::ArchiveLimit;
 use bounded_read::{BoundedEntryReader, InflateBudget, take, total_with};
 use declaration_source::{SliceOutcome, SourceLanguage, SourceOutline};
-pub use persisted::{PersistableRecord, PersistedRecords, SETTLED_AGE, is_settled, was_settled_at};
+pub use persisted::{
+    FreshRecord, PersistableRecord, PersistedRecords, SETTLED_AGE, is_settled, was_settled_at,
+};
 
 /// How many classes, hierarchy edges or JAR entries a search over the in-memory facts visits
 /// between two cancellation checkpoints; one unit costs a few comparisons. A search that reads class
@@ -92,6 +99,22 @@ impl JarRecord {
     /// Whether this record is a sources JAR rather than a binary JAR.
     fn is_source(&self) -> bool {
         documented_classifier(self.classifier.as_deref()).is_some()
+    }
+
+    /// Drops the spare capacity that building the lists left, so that the record holds what
+    /// its size estimate counts.
+    fn compact(&mut self) {
+        for list in [&mut self.classes, &mut self.entries] {
+            list.iter_mut().for_each(String::shrink_to_fit);
+            list.shrink_to_fit();
+        }
+        self.fact_strings.shrink_to_fit();
+        for facts in &mut self.class_facts {
+            facts.parents.shrink_to_fit();
+            facts.references.shrink_to_fit();
+        }
+        self.class_facts.shrink_to_fit();
+        self.providers.shrink_to_fit();
     }
 
     fn coordinate(&self) -> String {
@@ -781,6 +804,8 @@ struct FactStringId(NonZeroU32);
 struct FactStringPool {
     ids: HashMap<Arc<str>, FactStringId>,
     values: Vec<Arc<str>>,
+    /// Estimated heap bytes of the pooled strings.
+    string_bytes: usize,
 }
 
 impl FactStringPool {
@@ -794,9 +819,17 @@ impl FactStringPool {
             NonZeroU32::new(raw_id).expect("fact string IDs start at one by construction"),
         );
         let value: Arc<str> = Arc::from(value);
+        self.string_bytes += memory::fact_string_bytes(&value);
         self.ids.insert(Arc::clone(&value), id);
         self.values.push(value);
         id
+    }
+
+    /// Estimated heap bytes of the pooled strings, the lookup map and the value list.
+    fn held_bytes(&self) -> usize {
+        self.string_bytes
+            + memory::hash_table::<(Arc<str>, FactStringId)>(self.ids.len())
+            + memory::array::<Arc<str>>(self.values.capacity())
     }
 
     fn into_values(self) -> Vec<Arc<str>> {
@@ -811,6 +844,27 @@ struct IndexedProvider {
     descriptor_kind: ProviderDescriptorKind,
     entry: String,
 }
+
+/// The providers collected from one artifact with their estimated heap bytes.
+#[derive(Default)]
+struct ProviderPool {
+    values: BTreeSet<IndexedProvider>,
+    bytes: usize,
+}
+
+impl ProviderPool {
+    /// Adds `provider` unless it is already there, and returns what the pool holds then.
+    fn insert(&mut self, provider: IndexedProvider) -> usize {
+        let bytes = memory::provider_bytes(&provider);
+        if self.values.insert(provider) {
+            self.bytes += bytes;
+        }
+        self.bytes
+    }
+}
+
+/// Takes each provider as soon as it is parsed, so it is charged before the next one.
+type AddProvider<'a> = dyn FnMut(IndexedProvider) -> Result<(), MemoryBudgetExceeded> + 'a;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct IndexStats {
@@ -834,6 +888,29 @@ pub struct IndexStats {
         description = "Reactor class directories kept changing while the index was built, so results for them may be outdated or incomplete; the next request builds the index again"
     )]
     pub stale_reactor_outputs: bool,
+}
+
+/// What one build works with besides the classpath and the result limits.
+#[derive(Clone, Copy)]
+pub struct BuildResources<'a> {
+    /// Records of earlier builds to reuse; without them nothing is stamped or persisted.
+    pub persisted: Option<&'a dyn PersistedRecords>,
+    /// Most threads that read artifacts.
+    pub workers: usize,
+    /// Charged with the upper bound of what an artifact adds to the index before it is read,
+    /// and with its measured size afterwards.
+    pub memory: &'a dyn BuildMemory,
+}
+
+impl BuildResources<'_> {
+    /// A build from the artifacts alone, on the configured workers and without a budget.
+    fn standalone() -> Self {
+        Self {
+            persisted: None,
+            workers: crate::config::max_index_workers(),
+            memory: &UnlimitedMemory,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -869,8 +946,7 @@ impl MavenIndex {
             jars,
             max_results,
             max_source_bytes,
-            None,
-            crate::config::max_index_workers(),
+            BuildResources::standalone(),
         )
         .map(|(index, _)| index)
     }
@@ -893,23 +969,20 @@ impl MavenIndex {
             classpath,
             max_results,
             max_source_bytes,
-            None,
-            crate::config::max_index_workers(),
+            BuildResources::standalone(),
         )
     }
 
-    /// Like [`Self::build_scoped`], but reuses every record in `persisted` that was derived
-    /// from exactly the current artifact, and returns the freshly built records that may be
-    /// persisted. Without `persisted` nothing is stamped or encoded. The artifacts are read
-    /// on at most `workers` threads.
+    /// Like [`Self::build_scoped`], but reuses every record in `resources.persisted` that was
+    /// derived from exactly the current artifact, and returns the freshly read artifacts that
+    /// may be persisted.
     pub fn build_scoped_with(
         repository_root: Option<&Path>,
         reactor: &ReactorLayout<'_>,
         classpath: &[PathBuf],
         max_results: usize,
         max_source_bytes: usize,
-        persisted: Option<&dyn PersistedRecords>,
-        workers: usize,
+        resources: BuildResources<'_>,
     ) -> Result<ScopedIndex> {
         // Entries are canonical below, so the root must be too.
         let repository_root = repository_root.map(repository_root::canonicalize_lenient);
@@ -955,8 +1028,7 @@ impl MavenIndex {
             jars.into_iter().collect(),
             max_results,
             max_source_bytes,
-            persisted,
-            workers,
+            resources,
         )?;
         Ok(ScopedIndex {
             index,
@@ -970,9 +1042,13 @@ impl MavenIndex {
         jars: Vec<(PathBuf, JarIdentity)>,
         max_results: usize,
         max_source_bytes: usize,
-        persisted: Option<&dyn PersistedRecords>,
-        workers: usize,
+        resources: BuildResources<'_>,
     ) -> Result<(Self, RecordReuse)> {
+        let BuildResources {
+            persisted,
+            workers,
+            memory,
+        } = resources;
         let mut index = Self {
             root: root.to_owned(),
             jars: Vec::new(),
@@ -1007,6 +1083,7 @@ impl MavenIndex {
                 validity,
                 max_source_bytes,
                 &mut budget,
+                memory,
             )? {
                 reuse.reused.push(path.clone());
                 records.push(Some(record));
@@ -1022,14 +1099,14 @@ impl MavenIndex {
         }
         let cancel = crate::blocking::current_token();
         let built = index_workers::map_in_order(&pending, workers, &cancel, |jar| {
-            build_record(jar, budget.for_jar(), max_source_bytes, &cancel)
+            build_record(jar, budget.for_jar(), max_source_bytes, &cancel, memory)
         })?;
         for (jar, built) in pending.iter().zip(built) {
-            let Some((record, persistable)) = built else {
+            let Some((record, fresh)) = built else {
                 continue;
             };
             reuse.built += usize::from(jar.validity.is_some());
-            reuse.persistable.extend(persistable);
+            reuse.fresh.extend(fresh);
             records[jar.position] = Some(record);
         }
         let mut records = records.into_iter().flatten().collect::<Vec<_>>();
@@ -1069,6 +1146,7 @@ impl MavenIndex {
             }
             index.jars.push(record);
         }
+        index.jars.shrink_to_fit();
         index.order_class_locations();
         index.children_by_parent = build_children_by_parent(&index.jars);
 
@@ -1082,6 +1160,7 @@ impl MavenIndex {
         for entries in self.class_locations.values_mut() {
             // Stable, so equal names keep their JAR order.
             entries.sort_by(|left, right| name(left).cmp(name(right)));
+            entries.shrink_to_fit();
             self.unique_class_count += entries
                 .chunk_by(|left, right| name(left) == name(right))
                 .count();
@@ -1158,110 +1237,6 @@ impl MavenIndex {
                 .sum(),
             stale_reactor_outputs: self.stale_reactor_outputs,
         }
-    }
-
-    /// Deterministic estimate of the heap retained by this index: string payloads plus fixed
-    /// per-container overheads. It is a budgeting figure, not an allocator measurement.
-    pub fn estimated_bytes(&self) -> u64 {
-        use std::mem::size_of;
-        // Header plus a typical hash/B-tree node share for one map or set element.
-        const NODE_OVERHEAD: usize = 32;
-        // Allocator header and size-class rounding of one heap string.
-        const ALLOCATION_OVERHEAD: usize = 16;
-        let text = |value: &str| size_of::<String>() + value.len() + ALLOCATION_OVERHEAD;
-        let mut total = size_of::<Self>() + self.root.as_os_str().len();
-        for jar in &self.jars {
-            total += size_of::<JarRecord>()
-                + jar.key.group_id.len()
-                + jar.key.artifact_id.len()
-                + jar.key.version.len()
-                + jar.classifier.as_deref().map_or(0, str::len)
-                + jar.relative_path.len()
-                + jar.path.as_os_str().len();
-            total += jar.classes.iter().map(|name| text(name)).sum::<usize>();
-            total += jar.entries.iter().map(|name| text(name)).sum::<usize>();
-            total += jar
-                .class_entries
-                .iter()
-                .map(|(logical, physical)| text(logical) + text(physical) + NODE_OVERHEAD)
-                .sum::<usize>();
-            total += jar
-                .fact_strings
-                .iter()
-                .map(|value| {
-                    size_of::<Arc<str>>()
-                        + value.len()
-                        + 2 * size_of::<usize>()
-                        + ALLOCATION_OVERHEAD
-                })
-                .sum::<usize>();
-            total += jar
-                .class_facts
-                .iter()
-                .map(|facts| {
-                    size_of::<IndexedClassFacts>()
-                        + facts.parents.len() * size_of::<IndexedTypeParent>()
-                        + facts.references.len() * size_of::<IndexedReference>()
-                })
-                .sum::<usize>();
-            total += jar
-                .providers
-                .iter()
-                .map(|provider| {
-                    size_of::<IndexedProvider>()
-                        + provider.service.len()
-                        + provider.provider.as_deref().map_or(0, str::len)
-                        + provider.entry.len()
-                })
-                .sum::<usize>();
-        }
-        total += self
-            .source_jars
-            .values()
-            .map(|by_classifier| {
-                size_of::<ArtifactKey>()
-                    + NODE_OVERHEAD
-                    + by_classifier
-                        .keys()
-                        .map(|classifier| {
-                            size_of::<(Option<String>, usize)>()
-                                + classifier.as_deref().map_or(0, str::len)
-                                + NODE_OVERHEAD
-                        })
-                        .sum::<usize>()
-            })
-            .sum::<usize>();
-        total += self
-            .class_locations
-            .iter()
-            .map(|(name, entries)| {
-                text(name) + entries.len() * size_of::<ClassEntry>() + NODE_OVERHEAD
-            })
-            .sum::<usize>();
-        total += self
-            .children_by_parent
-            .iter()
-            .map(|(parent, edges)| {
-                text(parent)
-                    + size_of::<Vec<HierarchyEdge>>()
-                    + edges.len() * size_of::<HierarchyEdge>()
-                    + NODE_OVERHEAD
-            })
-            .sum::<usize>();
-        total += self
-            .artifacts
-            .iter()
-            .map(|((group, artifact), versions)| {
-                text(group)
-                    + text(artifact)
-                    + versions
-                        .iter()
-                        .map(|version| text(version) + NODE_OVERHEAD)
-                        .sum::<usize>()
-                    + NODE_OVERHEAD
-            })
-            .sum::<usize>();
-        total as u64
     }
 
     pub fn search_classes(&self, query: &str, limit: Option<usize>) -> Vec<ClassLocation> {
@@ -2805,29 +2780,30 @@ struct PendingJar<'a> {
     validity: Option<persisted::ArtifactValidity>,
 }
 
-/// A freshly built record with the form to persist; `None` for a skipped JAR.
+/// A freshly built record with what is needed to persist it; `None` for a skipped JAR.
 fn build_record(
     jar: &PendingJar<'_>,
     mut budget: ArchiveBudget,
     max_entry_bytes: usize,
     cancel: &CancellationToken,
-) -> Result<Option<(JarRecord, Option<PersistableRecord>)>> {
+    memory: &dyn BuildMemory,
+) -> Result<Option<(JarRecord, Option<FreshRecord>)>> {
     let Some(record) = load_jar_record(
         jar.path,
         jar.identity.clone(),
         max_entry_bytes,
         &mut budget,
         cancel,
+        memory,
     )?
     else {
         return Ok(None);
     };
-    // Encoding the record is the last long step of a JAR.
-    crate::blocking::checkpoint_token(cancel)?;
-    let persistable = jar.validity.clone().and_then(|validity| {
-        persisted::persistable(&record, validity, budget.charged, max_entry_bytes)
-    });
-    Ok(Some((record, persistable)))
+    let fresh = jar
+        .validity
+        .clone()
+        .and_then(|validity| FreshRecord::settled(jar.path, validity, budget.charged));
+    Ok(Some((record, fresh)))
 }
 
 /// Reads one artifact in one pass: the preflight, the entry index and the class facts.
@@ -2838,6 +2814,7 @@ fn load_jar_record(
     max_entry_bytes: usize,
     budget: &mut ArchiveBudget,
     cancel: &CancellationToken,
+    memory: &dyn BuildMemory,
 ) -> Result<Option<JarRecord>> {
     crate::blocking::checkpoint_token(cancel)?;
     let JarIdentity {
@@ -2863,6 +2840,15 @@ fn load_jar_record(
         }
     };
     crate::blocking::checkpoint_token(cancel)?;
+    // Claimed before the entry names are collected.
+    let mut claim = Claim::new(
+        memory,
+        memory::preflight_bound(
+            path,
+            budget.charged.entries as u64,
+            budget.decoded_name_bytes,
+        ),
+    )?;
     let opened = match file {
         Some(file) => ClassArchive::open_zip(path, file),
         None => ClassArchive::open(path),
@@ -2909,10 +2895,11 @@ fn load_jar_record(
             &class_entries,
             max_entry_bytes,
             cancel,
+            &mut claim,
         )?
     };
     budget.charge_inflated(&archive);
-    Ok(Some(JarRecord {
+    let mut record = JarRecord {
         key,
         classifier,
         relative_path,
@@ -2926,7 +2913,10 @@ fn load_jar_record(
         providers,
         skipped_classes,
         skipped_oversized_classes,
-    }))
+    };
+    record.compact();
+    claim.settle(memory::jar_bytes(&record))?;
+    Ok(Some(record))
 }
 
 /// Public errors name an archive by its file name only, never by its absolute host path; logs
@@ -3036,7 +3026,7 @@ pub struct ScopedIndex {
 pub struct RecordReuse {
     pub reused: Vec<PathBuf>,
     pub built: usize,
-    pub persistable: Vec<PersistableRecord>,
+    pub fresh: Vec<FreshRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3412,14 +3402,16 @@ fn collect_jar_facts(
     class_entries: &BTreeMap<String, String>,
     max_entry_bytes: usize,
     cancel: &CancellationToken,
+    claim: &mut Claim<'_>,
 ) -> Result<JarFacts> {
     let mut skipped_classes = 0;
     let mut skipped_oversized_classes = 0;
     // The category of the first skipped class file stands for the whole warning.
     let mut first_skip = None;
     let mut class_facts = Vec::new();
-    let mut providers = BTreeSet::new();
+    let mut providers = ProviderPool::default();
     let mut strings = FactStringPool::default();
+    let mut fact_bytes = 0;
     for entry_path in class_entries.values() {
         crate::blocking::checkpoint_token(cancel)?;
         #[cfg(test)]
@@ -3443,7 +3435,10 @@ fn collect_jar_facts(
         let source_class_name = binary_name(&parsed.this_class);
         let source_class = strings.intern(&source_class_name);
         if source_class_name == "module-info" {
-            collect_module_providers(&parsed.attributes, entry_path, &mut providers);
+            let other = fact_bytes + strings.held_bytes();
+            collect_module_providers(&parsed.attributes, entry_path, &mut |provider| {
+                claim.cover_facts((other + providers.insert(provider)) as u64)
+            })?;
             continue;
         }
         let mut parents = Vec::new();
@@ -3471,13 +3466,16 @@ fn collect_jar_facts(
         references.dedup();
         let source_file = source_file_name(&parsed.attributes).map(|name| strings.intern(name));
         if source_file.is_some() || !parents.is_empty() || !references.is_empty() {
-            class_facts.push(IndexedClassFacts {
+            let facts = IndexedClassFacts {
                 source_class,
                 source_file,
                 parents,
                 references,
-            });
+            };
+            fact_bytes += size_of::<IndexedClassFacts>() + memory::class_fact_bytes(&facts);
+            class_facts.push(facts);
         }
+        claim.cover_facts((fact_bytes + providers.bytes + strings.held_bytes()) as u64)?;
     }
     for entry_path in entries.iter().filter(|entry| is_provider_descriptor(entry)) {
         crate::blocking::checkpoint_token(cancel)?;
@@ -3495,7 +3493,10 @@ fn collect_jar_facts(
         }
         bytes.truncate(max_entry_bytes);
         if let Ok(text) = String::from_utf8(bytes) {
-            collect_text_providers(entry_path, &text, &mut providers);
+            let other = fact_bytes + strings.held_bytes();
+            collect_text_providers(entry_path, &text, &mut |provider| {
+                claim.cover_facts((other + providers.insert(provider)) as u64)
+            })?;
         }
     }
     if let Some(error_kind) = first_skip {
@@ -3503,7 +3504,7 @@ fn collect_jar_facts(
     }
     Ok(JarFacts {
         class_facts,
-        providers: providers.into_iter().collect(),
+        providers: providers.values.into_iter().collect(),
         fact_strings: strings.into_values(),
         skipped_classes,
         skipped_oversized_classes,
@@ -3662,8 +3663,8 @@ fn normalize_constant_class(class_name: &str) -> Option<String> {
 fn collect_module_providers(
     attributes: &[AttributeInfo<'_>],
     entry: &str,
-    providers: &mut BTreeSet<IndexedProvider>,
-) {
+    add: &mut AddProvider<'_>,
+) -> Result<(), MemoryBudgetExceeded> {
     for module in attributes
         .iter()
         .filter_map(|attribute| match &attribute.data {
@@ -3672,24 +3673,25 @@ fn collect_module_providers(
         })
     {
         for service in &module.uses {
-            providers.insert(IndexedProvider {
+            add(IndexedProvider {
                 service: binary_name(service),
                 provider: None,
                 descriptor_kind: ProviderDescriptorKind::ModuleUses,
                 entry: entry.to_owned(),
-            });
+            })?;
         }
         for provided in &module.provides {
             for provider in &provided.provides_with {
-                providers.insert(IndexedProvider {
+                add(IndexedProvider {
                     service: binary_name(&provided.service_interface_name),
                     provider: Some(binary_name(provider)),
                     descriptor_kind: ProviderDescriptorKind::ModuleProvides,
                     entry: entry.to_owned(),
-                });
+                })?;
             }
         }
     }
+    Ok(())
 }
 
 fn is_provider_descriptor(entry: &str) -> bool {
@@ -3698,17 +3700,21 @@ fn is_provider_descriptor(entry: &str) -> bool {
         || (entry.starts_with("META-INF/spring/") && entry.ends_with(".imports"))
 }
 
-fn collect_text_providers(entry: &str, text: &str, providers: &mut BTreeSet<IndexedProvider>) {
+fn collect_text_providers(
+    entry: &str,
+    text: &str,
+    add: &mut AddProvider<'_>,
+) -> Result<(), MemoryBudgetExceeded> {
     if let Some(service) = entry.strip_prefix("META-INF/services/") {
         collect_line_providers(
             service,
             text,
             ProviderDescriptorKind::ServiceLoader,
             entry,
-            providers,
-        );
+            add,
+        )?;
     } else if entry == "META-INF/spring.factories" {
-        collect_spring_factories(text, entry, providers);
+        collect_spring_factories(text, entry, add)?;
     } else if let Some(service) = entry
         .strip_prefix("META-INF/spring/")
         .and_then(|name| name.strip_suffix(".imports"))
@@ -3718,9 +3724,10 @@ fn collect_text_providers(entry: &str, text: &str, providers: &mut BTreeSet<Inde
             text,
             ProviderDescriptorKind::SpringImports,
             entry,
-            providers,
-        );
+            add,
+        )?;
     }
+    Ok(())
 }
 
 fn collect_line_providers(
@@ -3728,16 +3735,17 @@ fn collect_line_providers(
     text: &str,
     descriptor_kind: ProviderDescriptorKind,
     entry: &str,
-    providers: &mut BTreeSet<IndexedProvider>,
-) {
+    add: &mut AddProvider<'_>,
+) -> Result<(), MemoryBudgetExceeded> {
     for provider in text.lines().filter_map(clean_descriptor_line) {
-        providers.insert(IndexedProvider {
+        add(IndexedProvider {
             service: service.to_owned(),
             provider: Some(provider.to_owned()),
             descriptor_kind,
             entry: entry.to_owned(),
-        });
+        })?;
     }
+    Ok(())
 }
 
 fn clean_descriptor_line(line: &str) -> Option<&str> {
@@ -3745,7 +3753,11 @@ fn clean_descriptor_line(line: &str) -> Option<&str> {
     (!value.is_empty() && !value.chars().any(char::is_whitespace)).then_some(value)
 }
 
-fn collect_spring_factories(text: &str, entry: &str, providers: &mut BTreeSet<IndexedProvider>) {
+fn collect_spring_factories(
+    text: &str,
+    entry: &str,
+    add: &mut AddProvider<'_>,
+) -> Result<(), MemoryBudgetExceeded> {
     let mut logical = String::new();
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -3763,16 +3775,17 @@ fn collect_spring_factories(text: &str, entry: &str, providers: &mut BTreeSet<In
                 .map(str::trim)
                 .filter(|value| !value.is_empty() && !value.chars().any(char::is_whitespace))
             {
-                providers.insert(IndexedProvider {
+                add(IndexedProvider {
                     service: service.to_owned(),
                     provider: Some(provider.to_owned()),
                     descriptor_kind: ProviderDescriptorKind::SpringFactories,
                     entry: entry.to_owned(),
-                });
+                })?;
             }
         }
         logical.clear();
     }
+    Ok(())
 }
 
 fn parse_coordinate(root: &Path, path: &Path) -> Option<(ArtifactKey, Option<String>)> {
@@ -3839,6 +3852,7 @@ impl ArchiveLimits {
             jar_entries: self.jar_entries,
             jar_inflated: self.jar_inflated,
             charged: persisted::PreflightCharge::default(),
+            decoded_name_bytes: 0,
         }
     }
 }
@@ -3862,6 +3876,8 @@ struct ArchiveBudget {
     jar_inflated: u64,
     /// What was charged through this handle; the index cache stores it with a record.
     charged: persisted::PreflightCharge,
+    /// Upper bound of the bytes of the names charged through this handle once decoded.
+    decoded_name_bytes: u64,
 }
 
 impl ArchiveBudget {
@@ -3876,6 +3892,7 @@ impl ArchiveBudget {
             jar_entries: self.jar_entries,
             jar_inflated: self.jar_inflated,
             charged: persisted::PreflightCharge::default(),
+            decoded_name_bytes: 0,
         }
     }
 
@@ -3949,9 +3966,14 @@ impl ArchiveBudget {
         taken
     }
 
-    fn reserve(&mut self, path: &Path, name_bytes: usize) -> Result<()> {
+    /// Charges one entry with the raw bytes of its name.
+    fn reserve(&mut self, path: &Path, name: &[u8]) -> Result<()> {
         self.take_entries(path, 1)?;
-        self.take_names(path, name_bytes)
+        self.take_names(path, name.len())?;
+        // A byte outside ASCII decodes to at most three bytes, in any name encoding.
+        let non_ascii = name.iter().filter(|byte| !byte.is_ascii()).count();
+        self.decoded_name_bytes += (name.len() + 2 * non_ascii) as u64;
+        Ok(())
     }
 }
 
@@ -3994,6 +4016,7 @@ fn build_children_by_parent(jars: &[JarRecord]) -> HashMap<String, Vec<Hierarchy
                 reported.insert((child.to_lowercase(), &jar.key, jar.classifier.as_deref()))
             });
         }
+        edges.shrink_to_fit();
     }
     children
 }
@@ -4236,14 +4259,14 @@ fn preflight_directory(
         if entries > budget.jar_entries {
             return Err(budget.jar_entries_limit(path, entries as u64).into());
         }
-        let name_bytes = entry
+        let name = entry
             .path()
             .strip_prefix(path)
-            .map_or(0, |relative| relative.as_os_str().len());
-        if name_bytes > crate::config::MAX_ENTRY_NAME_BYTES {
-            return Err(entry_name_limit(path, name_bytes).into());
+            .map_or(&[][..], |relative| relative.as_os_str().as_bytes());
+        if name.len() > crate::config::MAX_ENTRY_NAME_BYTES {
+            return Err(entry_name_limit(path, name.len()).into());
         }
-        budget.reserve(path, name_bytes)?;
+        budget.reserve(path, name)?;
     }
     Ok(())
 }

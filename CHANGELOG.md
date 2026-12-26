@@ -20,6 +20,14 @@ becomes the GitHub Release notes.
 
 ### Fixed
 
+- `MAX_PROJECT_INDEX_BYTES` now bounds what an index build retains. A build
+  claims the estimated size of each JAR as it reads it, starting with an upper
+  bound from its entry count and name bytes, instead of the size of the
+  classpath files, so a huge classpath fails with the budget error while it is
+  read instead of exhausting the memory. A project whose index is larger than
+  the budget now fails with that error, although its JAR files would have fit.
+- The reported `estimated_bytes` of an index is now close to its heap
+  allocation; it was about 20% too low, so the same index reports more bytes.
 - Index-backed tools no longer fail with `the project changed repeatedly` while
   an IDE keeps rewriting a reactor class directory such as `target/classes`.
   After one retry the index is published and marked with the new
@@ -52,6 +60,11 @@ becomes the GitHub Release notes.
   code must accept `-32602`. The message names the archive file, the limit and
   the observed value, for example
   ``archive `big.jar` exceeds `MAX_JAR_ENTRIES` (250000 > 200000)``.
+- The first index-backed answer no longer waits for the index cache to be
+  written: the server writes it in the background and, when it stops, waits at
+  most two seconds for it. The pending data counts against
+  `MAX_PROJECT_INDEX_BYTES`, and what does not fit is not cached. A tool that
+  runs Maven, and `refresh_maven_project`, wait for the pending writes.
 - **Behavior change:** `search_source` now ignores letter case by default, for
   substrings and regular expressions, like the other searches. Set the new
   `case_sensitive` argument to `true` for the previous exact matching.
@@ -79,7 +92,7 @@ becomes the GitHub Release notes.
   instead of leaving the affected classes out of its results, and
   `diagnose_artifact` fails when a JAR manifest exceeds a decompression limit
   instead of omitting `skipped_oversized_classes`.
-- The persistent index cache uses a new format (`index-v8.sqlite3`), so the first
+- The persistent index cache uses a new format (`index-v9.sqlite3`), so the first
   project index after the upgrade is built from the archives.
 - The persistent index cache keeps entry metadata apart from the stored data and
   uses SQLite's write-ahead log: the cost of recording use and evicting no longer

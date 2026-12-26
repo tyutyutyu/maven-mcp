@@ -9,11 +9,12 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::index::{
-    ArchiveLimits, MavenIndex, ReactorLayout, RecordReuse, ReferenceDirection, ScopedIndex,
+    ArchiveLimits, BuildResources, MavenIndex, MemoryBudgetExceeded, ReactorLayout, RecordReuse,
+    ReferenceDirection, ScopedIndex, UnlimitedMemory, scoped_identity,
     tests::{
-        MULTI_RELEASE_MANIFEST, build_with_workers, hierarchy_class, module_info_class,
-        referencing_class, remaining, source_file_class, write_class_directory, write_jar,
-        write_module_pom,
+        LimitedMemory, MULTI_RELEASE_MANIFEST, build_with_workers, hierarchy_class,
+        module_info_class, referencing_class, remaining, source_file_class, write_class_directory,
+        write_jar, write_module_pom,
     },
 };
 
@@ -29,12 +30,24 @@ impl PersistedRecords for MemoryRecords {
 
 impl MemoryRecords {
     fn store(&self, scoped: &ScopedIndex) {
-        for record in &scoped.records.persistable {
-            self.0
-                .borrow_mut()
-                .insert(record.path.clone(), record.payload.clone());
+        for record in persistable(scoped) {
+            self.0.borrow_mut().insert(record.path, record.payload);
         }
     }
+}
+
+/// The stored record of `path`, without its header.
+fn decoded(records: &MemoryRecords, path: &Path) -> StoredRecord {
+    let payload = records.load(path).unwrap();
+    decode_payload(split_record(&payload).unwrap().2).unwrap()
+}
+
+/// The records of a build as the on-disk cache would get them.
+fn persistable(scoped: &ScopedIndex) -> Vec<PersistableRecord> {
+    scoped
+        .index
+        .persistable_records(&scoped.records.fresh, |_| true)
+        .unwrap()
 }
 
 /// Moves every modification time below `root` an hour into the past.
@@ -140,8 +153,11 @@ impl Project {
             &self.classpath,
             50,
             max_source_bytes,
-            records,
-            crate::config::max_index_workers(),
+            BuildResources {
+                persisted: records,
+                workers: crate::config::max_index_workers(),
+                memory: &UnlimitedMemory,
+            },
         )
         .unwrap()
     }
@@ -184,13 +200,13 @@ fn reused_records_reproduce_the_freshly_built_index() {
         fresh.records.built, 4,
         "three classpath entries and a sources JAR"
     );
-    assert_eq!(fresh.records.persistable.len(), 4);
+    assert_eq!(persistable(&fresh).len(), 4);
     records.store(&fresh);
 
     let reused = project.build(Some(&records), 1024);
     assert_eq!(reused.records.reused.len(), 4);
     assert_eq!(reused.records.built, 0);
-    assert!(reused.records.persistable.is_empty());
+    assert!(reused.records.fresh.is_empty());
     assert_eq!(observable(&reused.index), observable(&fresh.index));
     assert_eq!(
         observable(&reused.index),
@@ -217,7 +233,7 @@ fn only_changed_artifacts_are_rebuilt() {
 
     assert_eq!(scoped.records.reused.len(), 3);
     assert_eq!(scoped.records.built, 1);
-    assert_eq!(scoped.records.persistable.len(), 1);
+    assert_eq!(persistable(&scoped).len(), 1);
     let names = scoped
         .index
         .search_classes("org.libs.", None)
@@ -274,11 +290,9 @@ fn recently_modified_artifacts_are_indexed_but_not_persisted() {
     let scoped = project.build(Some(&MemoryRecords::default()), 1024);
 
     assert_eq!(scoped.records.built, 4);
-    assert_eq!(scoped.records.persistable.len(), 3);
+    assert_eq!(persistable(&scoped).len(), 3);
     assert!(
-        scoped
-            .records
-            .persistable
+        persistable(&scoped)
             .iter()
             .all(|record| record.path != project.classpath[1])
     );
@@ -328,8 +342,7 @@ fn records_with_dangling_fact_strings_are_rejected() {
     let project = Project::new();
     let records = MemoryRecords::default();
     records.store(&project.build(Some(&records), 1024));
-    let mut stored =
-        decode_payload::<StoredRecord>(&records.load(&project.classpath[0]).unwrap()).unwrap();
+    let mut stored = decoded(&records, &project.classpath[0]);
     assert!(!stored.class_facts.is_empty());
 
     stored.fact_strings.clear();
@@ -352,8 +365,7 @@ fn source_file_attributes_survive_persistence_and_are_validated() {
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].entry, "org/libs/Base.java");
 
-    let mut stored =
-        decode_payload::<StoredRecord>(&records.load(&project.classpath[0]).unwrap()).unwrap();
+    let mut stored = decoded(&records, &project.classpath[0]);
     let facts = stored
         .class_facts
         .iter_mut()
@@ -495,24 +507,144 @@ fn serial_and_parallel_builds_of_300_jars_persist_identical_records() {
     settle(&root);
     let build =
         |workers| build_with_workers(&root, workers, Some(&MemoryRecords::default())).unwrap();
-    let persisted = |records: &RecordReuse| {
-        records
-            .persistable
-            .iter()
-            .map(|record| (record.path.clone(), record.payload.clone()))
+    let persisted = |index: &MavenIndex, records: &RecordReuse| {
+        index
+            .persistable_records(&records.fresh, |_| true)
+            .unwrap()
+            .into_iter()
+            .map(|record| (record.path, record.payload))
             .collect::<Vec<_>>()
     };
 
     let (serial, serial_records) = build(1);
 
     assert_eq!(serial.stats().jar_count, JARS);
-    assert_eq!(serial_records.persistable.len(), JARS);
+    assert_eq!(persisted(&serial, &serial_records).len(), JARS);
     for workers in [crate::config::default_index_workers(), 4, 16] {
         let (parallel, records) = build(workers);
         assert_eq!(parallel.stats(), serial.stats(), "{workers} workers");
         assert_eq!(parallel.estimated_bytes(), serial.estimated_bytes());
         assert_eq!(format!("{:?}", parallel.jars), format!("{:?}", serial.jars));
-        assert_eq!(persisted(&records), persisted(&serial_records));
+        assert_eq!(
+            persisted(&parallel, &records),
+            persisted(&serial, &serial_records)
+        );
         assert_eq!(records.built, serial_records.built);
     }
+}
+
+#[test]
+fn every_compressed_payload_is_accounted_and_a_refused_one_is_dropped() {
+    let project = Project::new();
+    let scoped = project.build(Some(&MemoryRecords::default()), 1024);
+
+    let mut held = 0;
+    let records = scoped
+        .index
+        .persistable_records(&scoped.records.fresh, |bytes| {
+            held += bytes;
+            true
+        })
+        .unwrap();
+    assert_eq!(records.len(), 4);
+    assert_eq!(
+        held,
+        records
+            .iter()
+            .map(|record| record.payload.capacity() as u64)
+            .sum::<u64>(),
+        "the claim covers every retained byte"
+    );
+
+    let mut remaining = 1;
+    let kept = scoped
+        .index
+        .persistable_records(&scoped.records.fresh, |_| {
+            std::mem::take(&mut remaining) == 1
+        })
+        .unwrap();
+    assert_eq!(kept.len(), 1);
+}
+
+#[test]
+fn reused_records_claim_what_fresh_ones_claim() {
+    let project = Project::new();
+    let records = MemoryRecords::default();
+    records.store(&project.build(Some(&records), 1024));
+    let build = |persisted: Option<&dyn PersistedRecords>, memory: &LimitedMemory| {
+        MavenIndex::build_scoped_with(
+            Some(&project.repository),
+            &ReactorLayout {
+                root: &project.root,
+                modules: &project.modules,
+            },
+            &project.classpath,
+            50,
+            1024,
+            BuildResources {
+                persisted,
+                workers: 1,
+                memory,
+            },
+        )
+    };
+
+    let fresh = LimitedMemory::new(u64::MAX);
+    build(None, &fresh).unwrap();
+    let reused = LimitedMemory::new(u64::MAX);
+    let scoped = build(Some(&records), &reused).unwrap();
+    assert_eq!(scoped.records.reused.len(), 4);
+    assert_eq!(reused.held(), fresh.held());
+
+    let error = build(Some(&records), &LimitedMemory::new(1_000)).unwrap_err();
+    assert!(error.is::<MemoryBudgetExceeded>(), "{error:#}");
+}
+
+#[test]
+fn a_cached_record_is_claimed_before_it_is_decoded() {
+    let project = Project::new();
+    let records = MemoryRecords::default();
+    records.store(&project.build(Some(&records), 1024));
+    let path = &project.classpath[1];
+    let identity = scoped_identity(
+        Some(&project.repository),
+        &ReactorLayout {
+            root: &project.root,
+            modules: &project.modules,
+        },
+        path,
+    )
+    .unwrap();
+    let validity = ArtifactValidity::capture(path).unwrap();
+    let mut payload = records.load(path).unwrap();
+    // Only decoding the record could notice that its body is damaged.
+    payload[HEADER_BYTES..].fill(0);
+    let restore_with = |payload: &[u8], validity: &ArtifactValidity, limit| {
+        restore(
+            payload,
+            path,
+            &identity,
+            validity,
+            1024,
+            &mut ArchiveBudget::configured(),
+            &LimitedMemory::new(limit),
+        )
+    };
+
+    let error = restore_with(&payload, &validity, 100).unwrap_err();
+
+    assert!(error.is::<MemoryBudgetExceeded>(), "{error:#}");
+    assert!(
+        restore_with(&payload, &validity, u64::MAX)
+            .unwrap()
+            .is_none(),
+        "the damaged body is a miss once it is decoded"
+    );
+    let changed = ArtifactValidity {
+        stamps: vec![(String::new(), 1, 1)],
+    };
+    assert!(
+        restore_with(&payload, &changed, 100).unwrap().is_none(),
+        "a record of an earlier artifact claims nothing"
+    );
 }

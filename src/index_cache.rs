@@ -14,7 +14,7 @@
 //! freed in batches after the commit. The database uses the write-ahead log, so a reader is not
 //! blocked by a writer. Every write is one SQLite transaction, so a crash or a concurrent
 //! process never exposes a partial entry, and every payload is a zlib stream whose checksum
-//! is verified on read. An unreadable, corrupt or incompatible database is deleted and
+//! is verified on read; a record's stream follows a short header (see `index::persisted`). An unreadable, corrupt or incompatible database is deleted and
 //! rebuilt; a failed lookup is a cache miss and a failed write only loses the cached copy.
 //! A cache another process keeps busy or locked is left alone for the rest of the request.
 //! The Maven repository is only read.
@@ -51,7 +51,7 @@ use maven_environment::{ReferenceFiles, environment_digest, referenced_digest};
 
 /// Version of the database layout and of every payload; bump it whenever a stored shape or
 /// the derivation of a stored record changes. Each format uses its own database file.
-pub const INDEX_CACHE_FORMAT: u32 = 8;
+pub const INDEX_CACHE_FORMAT: u32 = 9;
 /// SQLite lock wait of one cache operation before persistence is skipped.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Wait for the recovery `flock` before persistence is skipped.
@@ -77,7 +77,10 @@ pub fn encode_payload<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     encoder
         .write_all(&json)
         .context("cannot compress cache payload")?;
-    encoder.finish().context("cannot compress cache payload")
+    let mut payload = encoder.finish().context("cannot compress cache payload")?;
+    // A payload is charged to the memory budget by its length while it is held.
+    payload.shrink_to_fit();
+    Ok(payload)
 }
 
 /// Decodes a payload written by [`encode_payload`], verifying its zlib checksum.
@@ -1011,12 +1014,12 @@ fn sibling_pom(artifact: &Path) -> Option<PathBuf> {
     Some(version_directory.join(format!("{artifact_id}-{version}.pom")))
 }
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
 /// FNV-1a over `bytes` followed by a separator, so adjacent values cannot shift into each
 /// other.
-fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
     bytes
         .iter()
         .chain(std::iter::once(&0xff))

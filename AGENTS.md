@@ -42,6 +42,10 @@ agent-specific development rules.
   directory once, bounds it, and serves the loaded bytes to the ZIP reader.
 - `src/index/index_workers.rs`: the bounded threads of one index build, with results
   in item order.
+- `src/index/memory.rs`: the size estimate of the index, the upper bound of an artifact
+  before it is read, and the claims a build makes on the memory budget of its caller.
+  Change the estimate together with the containers it models; `tests/index_memory.rs`
+  compares it with a measured allocation.
 - `src/index/bounded_read.rs`: the archive resource-limit error and the counting reader
   through which every archive entry is read, so a read beyond the budgets fails, whatever
   sizes the archive declares. Index workers share the build total, which they can overshoot
@@ -54,6 +58,7 @@ agent-specific development rules.
 - `src/project_cache.rs`: per-project runner and index cache: file fingerprints,
   generations, single-flight index builds, and the shared memory budget.
 - `src/server.rs`: MCP request/output types, tool definitions, and handlers.
+- `src/server/persistence.rs`: the ordered background writes of the index cache.
 - `src/server/classpath_failure.rs`: cause categories of classpath resolution failures,
   their next steps and the internal-error mapping.
 - `src/server/tool_call.rs`: the central `tools/call` debug trace (`call_id`,
@@ -143,6 +148,10 @@ agent-specific development rules.
   explicit error. Reactor outputs (JARs and class directories below a module
   `target`) are indexed under the module coordinate, and evicted runners or
   indexes still held by requests stay counted in the memory budget.
+- Whatever an index build retains is claimed from that budget before or as it is
+  allocated, and compressed cache payloads are claimed while they are held. The
+  request that builds an index never waits for its cache write: it runs after
+  publication, outside the heavy-job pool.
 - An index build hands its cancellation token to its index workers explicitly
   (`blocking::current_token()`): code on a worker thread must not rely on
   `blocking::checkpoint()`, which observes nothing there. What the workers build is
@@ -204,7 +213,8 @@ Java-selection flag are:
 - `MAX_PROJECT_INDEXES`, default: `4`; must be a positive integer. Runners are
   retained at four times this count.
 - `MAX_PROJECT_INDEX_BYTES`, default: `1073741824`; must be a positive integer.
-  Budget for estimated retained memory of runners, indexes, and running builds.
+  Budget for estimated retained memory of runners, indexes, running builds and
+  pending index cache writes.
 - `MAX_HEAVY_JOBS`, default: `2`; must be a positive integer. Maximum number of
   heavy index, archive and file jobs that run at the same time. Cache validation
   and the `search_classes` name lookup run on a separate fixed pool.
