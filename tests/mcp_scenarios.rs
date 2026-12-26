@@ -1,3 +1,8 @@
+//! Every scenario of `tests/scenarios/maven_search.yaml` is a test of its own, named after its
+//! `id`: this target has its own harness (`harness = false`), which reads the catalog when the
+//! tests run, so a failing scenario hides none of the others. After the run it writes the
+//! Markdown report of the scenarios that ran.
+
 mod support;
 
 use std::{
@@ -5,12 +10,14 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, ensure};
+use libtest_mimic::{Arguments, Failed, Trial};
 use rmcp::model::CallToolRequestParams;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::TestServer;
 
 #[derive(Debug, Deserialize)]
@@ -43,64 +50,117 @@ struct Execution {
     failures: Vec<String>,
 }
 
-#[tokio::test]
-async fn documented_mcp_search_scenarios_match_snapshots() -> Result<()> {
+/// The executions of the scenarios that ran, by their position in the catalog.
+type Executions = Arc<Mutex<BTreeMap<usize, Arc<Execution>>>>;
+
+fn main() -> Result<()> {
+    let arguments = Arguments::from_args();
     let catalog = load_catalog()?;
     ensure!(!catalog.scenarios.is_empty(), "scenario catalog is empty");
     ensure_unique_ids(&catalog.scenarios)?;
 
+    let executions = Executions::default();
+    let mut tests = vec![Trial::test(
+        "subset_matching_supports_nested_objects_and_arrays",
+        || {
+            subset_matching_supports_nested_objects_and_arrays();
+            Ok(())
+        },
+    )];
+    for (position, scenario) in catalog.scenarios.into_iter().enumerate() {
+        let executions = Arc::clone(&executions);
+        tests.push(Trial::test(scenario.id.clone(), move || {
+            run_scenario(position, scenario, &executions)
+        }));
+    }
+    let conclusion = libtest_mimic::run(&arguments, tests);
+
+    let executions = executions
+        .lock()
+        .map_err(|_| anyhow::anyhow!("scenario executions are poisoned"))?;
+    // A run that only lists the tests, or whose filter selects no scenario, keeps the report.
+    if !executions.is_empty() {
+        write_markdown_report(&executions.values().cloned().collect::<Vec<_>>())?;
+    }
+    drop(executions);
+    conclusion.exit()
+}
+
+/// Runs one scenario, records it for the report and then checks its expectations and snapshot.
+fn run_scenario(
+    position: usize,
+    scenario: Scenario,
+    executions: &Executions,
+) -> Result<(), Failed> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (response, failures) = match runtime.block_on(call_scenario(&scenario)) {
+        Ok(response) => {
+            let failures = validate_expectations(&scenario.expect, &response);
+            (response, failures)
+        }
+        Err(error) => (Value::Null, vec![format!("{error:#}")]),
+    };
+    let execution = Arc::new(Execution {
+        scenario,
+        response,
+        failures,
+    });
+    executions
+        .lock()
+        .map_err(|_| "scenario executions are poisoned")?
+        .insert(position, Arc::clone(&execution));
+
+    if !execution.failures.is_empty() {
+        return Err(format!(
+            "scenario expectation failures:\n{}",
+            execution.failures.join("\n")
+        )
+        .into());
+    }
+    insta::assert_json_snapshot!(execution.scenario.id.as_str(), execution.response);
+    Ok(())
+}
+
+/// The response of one scenario from a server and fixture project of its own.
+async fn call_scenario(scenario: &Scenario) -> Result<Value> {
     let server = TestServer::start_with_api_corpus_project().await?;
-    let project_path = server
+    let project_root = server
         .project_path()
-        .context("scenario fixture must include a Maven project")?
-        .display()
-        .to_string();
+        .context("scenario fixture must include a Maven project")?;
     // The records of the corpus API are larger than the fixture's default `MAX_SOURCE_BYTES`.
     let (client, _) = server
         .connect_with_limits(&[("MAX_SOURCE_BYTES", "65536")])
         .await?;
-    let project_root = server
-        .project_path()
-        .context("scenario fixture must include a Maven project")?;
     // The classpath goal writes and removes its output files here, which changes the times of
     // this one directory. Nothing else may change, and no file may stay in it.
     let classpath_output = Path::new("target/maven-mcp");
     fs::create_dir_all(project_root.join(classpath_output))?;
     let mut project_files_before = snapshot_file_tree(project_root)?;
     project_files_before.remove(classpath_output);
-    let mut executions = Vec::with_capacity(catalog.scenarios.len());
 
-    for scenario in catalog.scenarios {
-        let arguments = scenario
-            .arguments
-            .as_object()
-            .with_context(|| format!("scenario '{}' arguments must be an object", scenario.id))?
-            .clone();
-        let mut arguments = arguments;
-        arguments.insert(
-            "project_path".to_owned(),
-            Value::String(project_path.clone()),
-        );
-        let result = client
-            .call_tool(CallToolRequestParams::new(scenario.tool.clone()).with_arguments(arguments))
-            .await
-            .with_context(|| format!("scenario '{}' MCP call failed", scenario.id))?;
-        ensure!(
-            result.is_error != Some(true),
-            "scenario '{}' returned a tool error: {:?}",
-            scenario.id,
-            result.content
-        );
-        let response = result
-            .structured_content
-            .with_context(|| format!("scenario '{}' has no structured response", scenario.id))?;
-        let failures = validate_expectations(&scenario.expect, &response);
-        executions.push(Execution {
-            scenario,
-            response,
-            failures,
-        });
-    }
+    let mut arguments = scenario
+        .arguments
+        .as_object()
+        .context("scenario arguments must be an object")?
+        .clone();
+    arguments.insert(
+        "project_path".to_owned(),
+        Value::String(project_root.display().to_string()),
+    );
+    let result = client
+        .call_tool(CallToolRequestParams::new(scenario.tool.clone()).with_arguments(arguments))
+        .await
+        .context("MCP call failed")?;
+    ensure!(
+        result.is_error != Some(true),
+        "the tool returned an error: {:?}",
+        result.content
+    );
+    let response = result
+        .structured_content
+        .context("the response has no structured content")?;
 
     client.cancel().await?;
     let mut project_files_after = snapshot_file_tree(project_root)?;
@@ -109,27 +169,7 @@ async fn documented_mcp_search_scenarios_match_snapshots() -> Result<()> {
         project_files_before == project_files_after,
         "repository inspection changed a project or Maven repository file"
     );
-    write_markdown_report(&executions)?;
-
-    let semantic_failures = executions
-        .iter()
-        .flat_map(|execution| {
-            execution
-                .failures
-                .iter()
-                .map(|failure| format!("{}: {failure}", execution.scenario.id))
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        semantic_failures.is_empty(),
-        "scenario expectation failures:\n{}",
-        semantic_failures.join("\n")
-    );
-
-    for execution in &executions {
-        insta::assert_json_snapshot!(execution.scenario.id.as_str(), execution.response);
-    }
-    Ok(())
+    Ok(response)
 }
 
 fn load_catalog() -> Result<ScenarioCatalog> {
@@ -291,7 +331,7 @@ fn compact_json(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "<invalid JSON>".to_owned())
 }
 
-fn write_markdown_report(executions: &[Execution]) -> Result<()> {
+fn write_markdown_report(executions: &[Arc<Execution>]) -> Result<()> {
     let report_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/mcp-test-report");
     fs::create_dir_all(&report_dir)?;
     let mut report = String::from(
@@ -341,21 +381,13 @@ fn write_markdown_report(executions: &[Execution]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::is_json_subset;
-
-    #[test]
-    fn subset_matching_supports_nested_objects_and_arrays() {
-        let expected = json!({"jar": {"coordinate": "g:a:1"}, "classes": ["A"]});
-        let actual = json!({
-            "jar": {"coordinate": "g:a:1", "path": "g/a/1/a-1.jar"},
-            "classes": ["A"],
-            "total": 1
-        });
-        assert!(is_json_subset(&expected, &actual));
-        assert!(!is_json_subset(&json!({"total": 2}), &actual));
-    }
+fn subset_matching_supports_nested_objects_and_arrays() {
+    let expected = json!({"jar": {"coordinate": "g:a:1"}, "classes": ["A"]});
+    let actual = json!({
+        "jar": {"coordinate": "g:a:1", "path": "g/a/1/a-1.jar"},
+        "classes": ["A"],
+        "total": 1
+    });
+    assert!(is_json_subset(&expected, &actual));
+    assert!(!is_json_subset(&json!({"total": 2}), &actual));
 }

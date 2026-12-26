@@ -19,6 +19,7 @@ use rmcp::model::CallToolRequestParams;
 use support::{
     TestServer,
     debug_log::{self, StderrLog},
+    project::runtime_status,
     write_jar,
 };
 
@@ -265,12 +266,6 @@ fn status_file(runtime: &Path, pid: u32) -> PathBuf {
     runtime.join(format!("{pid}.json"))
 }
 
-fn read_status(runtime: &Path, pid: u32) -> Result<Value> {
-    Ok(serde_json::from_slice(&std::fs::read(status_file(
-        runtime, pid,
-    ))?)?)
-}
-
 fn mode(path: &Path) -> Result<u32> {
     Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
 }
@@ -335,7 +330,7 @@ async fn stats_cli_reports_every_live_instance_and_cleans_only_stale_state() -> 
     let (first_pid, second_pid) = (first.pid(), second.pid());
     // A crashed instance leaves a well-formed status whose process is gone.
     let stale_pid = reaped_process_id()?;
-    let mut stale = read_status(runtime.path(), first_pid)?;
+    let mut stale = runtime_status(runtime.path(), first_pid)?;
     stale["pid"] = json!(stale_pid);
     let stale_file = status_file(runtime.path(), stale_pid);
     std::fs::write(&stale_file, serde_json::to_vec(&stale)?)?;
@@ -423,7 +418,7 @@ async fn stats_report_index_figures_and_cache_hits_do_not_write_the_status_per_h
 
     search().await?;
     // A build is a structural change, so it is published before the response.
-    let built = read_status(runtime.path(), pid)?;
+    let built = runtime_status(runtime.path(), pid)?;
     assert_eq!(built["cache"]["misses"], 1);
     assert_eq!(built["cache"]["hits"], 0);
     let indexed = &built["projects"][0];
@@ -450,7 +445,7 @@ async fn stats_report_index_figures_and_cache_hits_do_not_write_the_status_per_h
     let started = Instant::now();
     for _ in 0..HITS {
         search().await?;
-        publications.insert(read_status(runtime.path(), pid)?["updated_unix_ms"].as_u64());
+        publications.insert(runtime_status(runtime.path(), pid)?["updated_unix_ms"].as_u64());
     }
     let elapsed = started.elapsed();
     let allowed = elapsed.as_millis() / HIT_PUBLICATION_DELAY.as_millis() + 2;
@@ -463,7 +458,7 @@ async fn stats_report_index_figures_and_cache_hits_do_not_write_the_status_per_h
     // The last hits reach the file within the documented delay, without another request.
     let deadline = Instant::now() + HIT_PUBLICATION_DELAY * 3;
     loop {
-        let status = read_status(runtime.path(), pid)?;
+        let status = runtime_status(runtime.path(), pid)?;
         if status["cache"]["hits"] == HITS {
             break;
         }
@@ -504,7 +499,7 @@ async fn stats_report_a_running_index_build_as_building() -> Result<()> {
 
     let observe = async {
         support::wait_for_blocked_fifo_readers(pid, 1).await?;
-        let status = read_status(runtime.path(), pid)?;
+        let status = runtime_status(runtime.path(), pid)?;
         blocked.release().await?;
         anyhow::Ok(status)
     };
@@ -515,7 +510,7 @@ async fn stats_report_a_running_index_build_as_building() -> Result<()> {
     assert_eq!(building["projects"][0]["build_duration_ms"], Value::Null);
     // The released pipe reads as an empty archive, which the build skips.
     searched?;
-    let after = read_status(runtime.path(), pid)?;
+    let after = runtime_status(runtime.path(), pid)?;
     assert_eq!(after["projects"][0]["state"], "ready", "{after:#}");
     assert!(after["projects"][0]["build_duration_ms"].as_u64().is_some());
     client.cancel().await?;
@@ -549,7 +544,7 @@ async fn a_cancelled_index_build_stops_reporting_building_once_its_work_stops() 
         )
         .await?;
     support::wait_for_blocked_fifo_readers(pid, 1).await?;
-    let building = read_status(runtime.path(), pid)?;
+    let building = runtime_status(runtime.path(), pid)?;
     assert_eq!(building["projects"][0]["state"], "building", "{building:#}");
 
     handle.cancel(Some("regression".to_owned())).await?;
@@ -566,7 +561,7 @@ async fn a_cancelled_index_build_stops_reporting_building_once_its_work_stops() 
     // No further project request: the abandoned build's end alone republishes the status.
     let deadline = Instant::now() + Duration::from_secs(10);
     let after = loop {
-        let status = read_status(runtime.path(), pid)?;
+        let status = runtime_status(runtime.path(), pid)?;
         if status["projects"][0]["state"] != "building" || Instant::now() >= deadline {
             break status;
         }
@@ -590,13 +585,15 @@ async fn sigterm_stops_the_stdio_server_cleanly() -> Result<()> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_maven-mcp"))
         .env("MAVEN_MCP_INDEX_CACHE", "false")
         .env("MAVEN_MCP_RUNTIME_DIR", runtime.path())
+        // Debug stderr shows when the server serves the session and handles signals.
+        .env("RUST_LOG", "maven_mcp=debug")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stdin = child.stdin.take().context("missing child stdin")?;
     let stdout = child.stdout.take().context("missing child stdout")?;
-    let _stderr = child.stderr.take().context("missing child stderr")?;
+    let stderr = StderrLog::capture(child.stderr.take().context("missing child stderr")?);
     stdin
         .write_all(
             format!(
@@ -623,7 +620,9 @@ async fn sigterm_stops_the_stdio_server_cleanly() -> Result<()> {
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
         .await?;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    stderr
+        .wait_for(|line| debug_log::has_message(line, "STDIO service initialized"))
+        .await?;
     let process_id = child.id().context("missing server process id")?;
     assert!(status_file(runtime.path(), process_id).exists());
     kill(Pid::from_raw(i32::try_from(process_id)?), Signal::SIGTERM)?;

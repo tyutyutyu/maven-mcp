@@ -42,10 +42,16 @@ fuzzing = []
 
 [dev-dependencies]
 insta = { version = "=1.49.0", features = ["json"] }
+libtest-mimic = "=0.8.2"
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 rmcp = { version = "=3.16.0", features = ["client", "transport-child-process", "transport-io"] }
 serde_yaml_ng = "=0.10.0"
 tempfile = "=3.27.0"
+
+# Its own harness, so that every scenario of the YAML catalog is a separate test.
+[[test]]
+name = "mcp_scenarios"
+harness = false
 
 [profile.release]
 lto = "thin"

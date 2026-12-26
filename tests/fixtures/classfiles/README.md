@@ -36,5 +36,5 @@ It needs `javac` and `jar` of JDK 25 or newer on `PATH`. The Kotlin set is
 rebuilt only when `kotlinc` is also on `PATH`; otherwise the checked-in Kotlin
 files stay unchanged. The checked-in files come from Temurin JDK 25.0.5 and
 Kotlin 2.5.0. Keep the corpus small, and update the expected class lists in
-`tests/mcp_interface.rs` and `tests/unit/index.rs` when the set of classes
+`tests/mcp_class_tools.rs` and `tests/unit/index/corpus.rs` when the set of classes
 changes.

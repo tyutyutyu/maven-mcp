@@ -100,6 +100,9 @@ agent-specific development rules.
   lifecycle.
 - `tests/support/mod.rs`: deterministic temporary Maven fixture repository and a
   real child-process STDIO test server.
+- `tests/support/project.rs` and `tests/support/requests.rs`: the project
+  fixtures, queries and assertions, and the in-flight requests and bounded waits,
+  that several `mcp_*` targets share.
 - `tests/fixtures/classfiles/`: checked-in `javac --release 8, 17, 21, 25` and
   Kotlin output (sources, class files, one JAR per set), plus two versions of a
   small API (`api-v1`, `api-v2`) for comparisons, that the unit and STDIO
@@ -108,11 +111,34 @@ agent-specific development rules.
   newer, optionally `kotlinc`) after changing a source; CI never compiles it.
 - `tests/unit/`: unit test modules loaded through `#[cfg(test)]` and `#[path]`
   from their production modules; test bodies stay outside the coverage denominator.
-  The `*_properties.rs` modules hold the property tests.
+  The `*_properties.rs` modules hold the property tests. The tests of `index` and
+  `project` are split by topic into `tests/unit/index/` and `tests/unit/project/`,
+  which `tests/unit/index.rs` and `tests/unit/project.rs` load together with the
+  helpers the topics share.
 - `fuzz/`: the `cargo-fuzz` crate with its own workspace and `Cargo.lock`; see
   "Fuzzing".
-- `tests/mcp_interface.rs`: integration contract for the public MCP tool catalog
-  and error semantics.
+- `tests/mcp_interface.rs`: integration contract for the public MCP tool catalog,
+  its schemas and terminology, the build identity and error semantics.
+- The other STDIO behavior of the server is split by topic:
+  - `tests/mcp_maven_execution.rs`: `run_maven` and its argument policy, child
+    environment, jenv, trust, lifecycle runs, timeouts and serialization;
+  - `tests/mcp_test_reports.rs`: request-scoped test reports, report limits and
+    credential redaction;
+  - `tests/mcp_project_tools.rs`: inspection, trust and symbolic link boundaries,
+    effective POM, dependencies, test classes and coverage;
+  - `tests/mcp_classpath.rs`: classpath resolution and the scope of the index,
+    local repository layouts, reactor outputs and classpath failures;
+  - `tests/mcp_class_tools.rs`: class, source and archive tools on indexed JARs,
+    the classfile corpus and archive limits;
+  - `tests/mcp_project_cache.rs`: reuse, invalidation, refresh and eviction of the
+    in-memory project index;
+  - `tests/mcp_heavy_work.rs`: overload, cancellation and responsiveness while
+    heavy jobs are blocked;
+  - `tests/mcp_index_persistence.rs`: the on-disk index cache across processes;
+  - `tests/mcp_response_paging.rs`: deferred results, result pages and the
+    `output` selector;
+  - `tests/mcp_measurements.rs`: the `measure_*` cost tests with their relative
+    thresholds.
 - `tests/mcp_repository_tools.rs`: STDIO happy path and error or boundary cases of
   each repository and project inspection tool it lists in its header table.
 - `tests/support/calls.rs`: the tool call and result assertion helpers that the
@@ -123,7 +149,8 @@ agent-specific development rules.
   `MAX_RESULTS`, `MAX_SOURCE_BYTES` and `MAX_MAVEN_OUTPUT_BYTES`.
 - `tests/scenarios/maven_search.yaml`: human-readable search examples.
 - `tests/mcp_scenarios.rs`: scenario interpretation, semantic validation,
-  snapshots, and Markdown report generation.
+  snapshots, and Markdown report generation. It has its own harness
+  (`harness = false`, `libtest-mimic`) that makes each scenario a test.
 - `tests/snapshots/`: reviewable public MCP response contracts.
 - `scripts/`: full verification, Inspector, agent-evaluation, real Maven smoke,
   versioned local installation (`local-install.sh`, tested by
@@ -385,8 +412,9 @@ following together:
    `src/server.rs`, using the README terminology. A description of a tool that
    returns third-party artifact content says that the content is untrusted.
 2. The indexing or search logic and its unit tests.
-3. The expected tool-name list, `outputSchema`, and lifecycle checks in
-   `tests/mcp_interface.rs`.
+3. The expected tool-name list and `outputSchema` checks in
+   `tests/mcp_interface.rs`, and the behavior and lifecycle checks in the
+   `tests/mcp_*.rs` target of the tool's topic.
 4. At least one relevant YAML scenario when the behavior can be expressed as a
    user-facing search example.
 5. Snapshots, but only after manually reviewing the diff.
@@ -404,7 +432,27 @@ cargo test --lib --locked
 cargo test --test mcp_interface --locked
 cargo test --test mcp_repository_tools --locked
 cargo test --test mcp_scenarios --locked
+cargo test --test 'mcp_*' --locked
 ```
+
+`mcp_scenarios` names one test after every scenario `id`, so
+`cargo test --test mcp_scenarios --locked -- --exact <id>` runs one scenario; a
+failing one does not stop the others. Its report covers the scenarios that ran.
+
+No test file exceeds 2,000 lines: put a new test into the target or unit module
+of its topic, and add a new one when none fits.
+
+A test waits for a marker file, a debug log event or a process state, not for a
+fixed time; a fixed pause is left only where the server leaves no such trace or
+the passing time is what is tested. `support::wait_for_blocked_fifo_readers` and
+`support::wait_for_blocked_openers` read the Linux wait channel of the server's
+threads (`/proc/<pid>/task/*/wchan`), whose values `wait_for_partner` and
+`__break_lease` are kernel function names, not a stable interface: if these waits
+time out on a new kernel, check the names first.
+
+A `measure_*` test prints its figures with `-- --nocapture` and either enforces a
+threshold relative to another cost of the same run, stated in its doc comment, or
+is `#[ignore]`d. Never add an absolute time limit to one.
 
 `cargo test --lib --locked` includes the property tests (`proptest`) of the
 declaration-source lexer and descriptor matching, redaction and result paging.
@@ -484,14 +532,14 @@ Two known defects of `cafebabe` 0.9.0 shape the classfile targets:
 Test modification rules:
 
 - Keep unit test bodies under `tests/unit/`, including index cases in
-  `tests/unit/index.rs`; use a `#[cfg(test)]` path declaration in the production
+  `tests/unit/index/`; use a `#[cfg(test)]` path declaration in the production
   module so test code is excluded from coverage without excluding production code.
 - Always validate the public protocol through a real child-process STDIO MCP
   client; do not rely only on direct Rust method calls.
 - Integration tests must use a temporary fixture repository. They must not
   depend on the developer's `~/.m2` contents or a network port.
 - YAML scenario `id` values must be unique and stable because they also become
-  snapshot names.
+  test and snapshot names.
 - Scenario expectations must target public results through `result_count`,
   partial recursive `contains`, or exact `equals`.
 - For intentional snapshot changes, use the `cargo insta review` workflow.

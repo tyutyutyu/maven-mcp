@@ -986,8 +986,8 @@ the project:
 }
 ```
 
-`tests/mcp_interface.rs` runs this example against the real server binary, so
-the request and the response fields stay accurate. Failures come in two kinds:
+`tests/mcp_project_cache.rs` runs this example against the real server binary,
+so the request and the response fields stay accurate. Failures come in two kinds:
 
 - A `project_path` that fails validation (relative, missing, not a Maven project,
   or outside `MAVEN_TRUSTED_PROJECT_DIRECTORIES`) is a plain MCP error raised
@@ -3228,7 +3228,12 @@ server and use a real MCP client. They can also be run separately:
 
 ```bash
 cargo test --test mcp_interface --locked
+cargo test --test 'mcp_*' --locked
 ```
+
+`mcp_interface` holds the public tool catalog and error contract, and the other
+`mcp_*` targets cover the server's behavior by topic. Every search scenario of
+`tests/scenarios/maven_search.yaml` is a test of its own in `mcp_scenarios`.
 
 The tests also index a checked-in corpus of real compiler output in
 `tests/fixtures/classfiles/`: `javac --release 8, 17, 21 and 25` sets (records,

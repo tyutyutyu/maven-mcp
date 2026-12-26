@@ -36,9 +36,19 @@ impl StderrLog {
 
     /// Waits until some line satisfies `found`.
     pub async fn wait_for(&self, found: impl Fn(&str) -> bool) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        self.wait_for_count(1, Duration::from_secs(10), found).await
+    }
+
+    /// Waits at most `limit` until `count` lines satisfy `found`.
+    pub async fn wait_for_count(
+        &self,
+        count: usize,
+        limit: Duration,
+        found: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + limit;
         loop {
-            if self.snapshot().iter().any(|line| found(line)) {
+            if self.snapshot().iter().filter(|line| found(line)).count() >= count {
                 return Ok(());
             }
             anyhow::ensure!(
