@@ -829,6 +829,11 @@ pub struct IndexStats {
         description = "The part of skipped_classes that was skipped because the class file exceeds MAX_SOURCE_BYTES"
     )]
     pub skipped_oversized_classes: usize,
+    #[serde(default)]
+    #[schemars(
+        description = "Reactor class directories kept changing while the index was built, so results for them may be outdated or incomplete; the next request builds the index again"
+    )]
+    pub stale_reactor_outputs: bool,
 }
 
 #[derive(Debug)]
@@ -849,6 +854,8 @@ pub struct MavenIndex {
     artifacts: BTreeMap<(String, String), BTreeSet<String>>,
     max_results: usize,
     max_source_bytes: usize,
+    /// Set when reactor class directories changed while this index was built from them.
+    stale_reactor_outputs: bool,
 }
 
 impl MavenIndex {
@@ -976,6 +983,7 @@ impl MavenIndex {
             artifacts: BTreeMap::new(),
             max_results,
             max_source_bytes,
+            stale_reactor_outputs: false,
         };
 
         let mut budget = ArchiveBudget::configured();
@@ -1122,6 +1130,14 @@ impl MavenIndex {
         Ok(classes)
     }
 
+    pub fn mark_stale_reactor_outputs(&mut self) {
+        self.stale_reactor_outputs = true;
+    }
+
+    pub fn has_stale_reactor_outputs(&self) -> bool {
+        self.stale_reactor_outputs
+    }
+
     pub fn stats(&self) -> IndexStats {
         IndexStats {
             jar_count: self.jars.len() - self.source_jar_count(),
@@ -1140,6 +1156,7 @@ impl MavenIndex {
                 .iter()
                 .map(|jar| jar.skipped_oversized_classes)
                 .sum(),
+            stale_reactor_outputs: self.stale_reactor_outputs,
         }
     }
 

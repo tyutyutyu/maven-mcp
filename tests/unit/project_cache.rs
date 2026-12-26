@@ -75,7 +75,7 @@ fn empty_index() -> (TempDir, Arc<MavenIndex>) {
 
 fn finished_build() -> FinishedBuild {
     FinishedBuild {
-        artifacts: ProjectFingerprint::default(),
+        artifacts: ArtifactFingerprint::default(),
         classpath_entries: 2,
         duration: Duration::from_millis(1_500),
     }
@@ -122,6 +122,53 @@ fn fingerprint_detects_edits_creation_and_removal() {
     let created = ProjectFingerprint::capture([file.clone(), missing.clone()]);
     fs::remove_file(&file).unwrap();
     assert!(!created.is_current());
+}
+
+#[test]
+fn artifact_fingerprints_tell_class_directory_changes_from_archive_changes() {
+    let directory = TempDir::new().unwrap();
+    let jar = directory.path().join("alpha.jar");
+    let classes = directory.path().join("classes");
+    let class_file = classes.join("org/example/One.class");
+    fs::write(&jar, "jar").unwrap();
+    fs::create_dir_all(class_file.parent().unwrap()).unwrap();
+    fs::write(&class_file, "one").unwrap();
+    let capture = || ArtifactFingerprint::capture_trees([jar.clone(), classes.clone()]);
+
+    let artifacts = capture();
+    assert!(artifacts.archives_are_current());
+    assert!(artifacts.class_directories_are_current());
+    assert!(artifacts.file_bytes() >= 6);
+
+    fs::write(&class_file, "rewritten").unwrap();
+    assert!(artifacts.archives_are_current());
+    assert!(!artifacts.class_directories_are_current());
+
+    let artifacts = capture();
+    fs::write(&jar, "replaced").unwrap();
+    assert!(!artifacts.archives_are_current());
+    assert!(artifacts.class_directories_are_current());
+}
+
+#[test]
+fn an_index_with_stale_reactor_outputs_is_built_again_on_the_next_request() {
+    let (_directory, root, runner) = project("stale-outputs");
+    let mut cache = ProjectCache::new(limits(4, 8, u64::MAX));
+    let snapshot = install(&mut cache, &root, &runner);
+    let index_root = TempDir::new().unwrap();
+    let mut index = MavenIndex::build(index_root.path(), 10, 1024).unwrap();
+    index.mark_stale_reactor_outputs();
+    assert!(index.stats().stale_reactor_outputs);
+
+    assert_eq!(
+        build(&mut cache, &root, &snapshot, &Arc::new(index)),
+        Publication::Retained
+    );
+
+    let IndexLookup::Cached { entry, .. } = cache.lookup_index(&root, &snapshot.fingerprint) else {
+        panic!("expected the published index");
+    };
+    assert!(!entry.artifacts_are_current());
 }
 
 #[test]

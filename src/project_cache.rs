@@ -136,6 +136,53 @@ impl ProjectFingerprint {
     }
 }
 
+/// Stamps of the artifacts one index is built from, split by what a change during the build
+/// means: an index of changed archives is never published, while reactor class directories
+/// may keep changing for as long as an IDE compiles into them.
+#[derive(Debug, Default)]
+pub struct ArtifactFingerprint {
+    /// JARs, sources JARs and every other path that is not a directory.
+    archives: ProjectFingerprint,
+    /// The class directories and every entry below them.
+    class_directories: ProjectFingerprint,
+}
+
+impl ArtifactFingerprint {
+    /// Stamps `paths`; a directory is stamped like [`ProjectFingerprint::capture_trees`] does.
+    pub fn capture_trees(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        let (directories, archives): (Vec<_>, Vec<_>) =
+            paths.into_iter().partition(|path| path.is_dir());
+        Self {
+            archives: ProjectFingerprint::capture(archives),
+            class_directories: ProjectFingerprint::capture_trees(directories),
+        }
+    }
+
+    pub fn archives_are_current(&self) -> bool {
+        self.archives.is_current()
+    }
+
+    pub fn class_directories_are_current(&self) -> bool {
+        self.class_directories.is_current()
+    }
+
+    /// Sum of the sizes of the stamped files that exist.
+    pub fn file_bytes(&self) -> u64 {
+        self.file_lengths().sum()
+    }
+
+    /// The size of each stamped file that exists.
+    pub fn file_lengths(&self) -> impl Iterator<Item = u64> {
+        self.archives
+            .file_lengths()
+            .chain(self.class_directories.file_lengths())
+    }
+
+    fn estimated_bytes(&self) -> u64 {
+        self.archives.estimated_bytes() + self.class_directories.estimated_bytes()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CacheLimits {
     pub max_indexes: usize,
@@ -155,7 +202,7 @@ pub struct RunnerSnapshot {
 pub struct CachedIndex {
     pub index: Arc<MavenIndex>,
     project: Arc<ProjectFingerprint>,
-    artifacts: ProjectFingerprint,
+    artifacts: ArtifactFingerprint,
     bytes: u64,
     classpath_entries: usize,
     build_duration: Duration,
@@ -164,23 +211,35 @@ pub struct CachedIndex {
 /// A finished build's artifact stamps and the figures `maven-mcp stats` reports for it.
 #[derive(Debug)]
 pub struct FinishedBuild {
-    pub artifacts: ProjectFingerprint,
+    pub artifacts: ArtifactFingerprint,
     pub classpath_entries: usize,
     pub duration: Duration,
 }
 
 impl CachedIndex {
-    /// Whether the classpath artifacts this index was built from are unchanged.
+    /// Whether the classpath artifacts this index was built from are unchanged. An index with
+    /// stale reactor outputs never is, so the next request builds it again.
     pub fn artifacts_are_current(&self) -> bool {
-        self.artifacts.is_current()
+        !self.index.has_stale_reactor_outputs()
+            && self.artifacts.archives_are_current()
+            && self.artifacts.class_directories_are_current()
     }
+}
+
+/// Why a build was discarded; each kind has its own limit of build attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildChange {
+    /// The project model or a classpath archive changed, or the project was invalidated.
+    Inputs,
+    /// Only reactor class directories changed.
+    ClassDirectories,
 }
 
 #[derive(Debug, Clone)]
 pub enum BuildOutcome {
     Built(Arc<MavenIndex>),
-    /// The project was invalidated while the build ran; the result was discarded.
-    Stale,
+    /// The project changed while the build ran; the result was discarded.
+    Stale(BuildChange),
     Failed(ErrorData),
 }
 
@@ -271,6 +330,9 @@ struct InFlight {
     generation: u64,
     cell: BuildCell,
     owner: BuildOwner,
+    /// Set by a waiting request that already had a build discarded because only reactor class
+    /// directories changed: this build is published as stale instead.
+    accept_stale_outputs: bool,
 }
 
 impl InFlight {
@@ -546,6 +608,7 @@ impl ProjectCache {
                     generation,
                     cell: Arc::clone(&cell),
                     owner: Arc::clone(&owner),
+                    accept_stale_outputs: false,
                 });
                 (cell, owner)
             }
@@ -555,6 +618,29 @@ impl ProjectCache {
             owner,
             generation,
         }
+    }
+
+    /// Makes the running build publish its index, marked as stale, when only reactor class
+    /// directories change during it. Call it in the critical section of the lookup that
+    /// returned the build, so that the build cannot have decided yet.
+    pub fn accept_stale_outputs(&mut self, root: &Path) {
+        if let Some(in_flight) = self
+            .states
+            .get_mut(root)
+            .and_then(|state| state.in_flight.as_mut())
+        {
+            in_flight.accept_stale_outputs = true;
+        }
+    }
+
+    /// Whether a request asked the running build of `generation` to accept stale outputs.
+    pub fn accepts_stale_outputs(&self, root: &Path, generation: u64) -> bool {
+        self.states
+            .get(root)
+            .and_then(|state| state.in_flight.as_ref())
+            .is_some_and(|in_flight| {
+                in_flight.generation == generation && in_flight.accept_stale_outputs
+            })
     }
 
     pub fn record_hit(&mut self, root: &Path) {

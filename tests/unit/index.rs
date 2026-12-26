@@ -3685,6 +3685,7 @@ fn malformed_and_non_maven_jars_are_skipped() {
             artifact_count: 0,
             skipped_classes: 0,
             skipped_oversized_classes: 0,
+            stale_reactor_outputs: false,
         }
     );
 }

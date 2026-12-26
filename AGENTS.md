@@ -134,7 +134,11 @@ agent-specific development rules.
   and `run_maven_test`) invalidate after every run, whatever its outcome, while
   the fixed diagnostic goals (effective POM, dependency tree, classpath) do not,
   only one index build runs per project generation, and a build from an older
-  generation must never publish. An incomplete classpath, including a selected
+  generation must never publish. A build during which the project model or a
+  classpath archive changed is discarded; one that only saw reactor class
+  directories change is retried once, then published with
+  `stale_reactor_outputs` set, and the next request builds it again. An
+  incomplete classpath, including a selected
   entry that cannot be indexed, must never produce a cached index; it is an
   explicit error. Reactor outputs (JARs and class directories below a module
   `target`) are indexed under the module coordinate, and evicted runners or
