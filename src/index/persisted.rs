@@ -138,20 +138,24 @@ impl PreflightCharge {
     /// Charges a reused record exactly like its fresh read did, so the aggregate limits
     /// fail the same way for cached and freshly read archives.
     fn charge(self, path: &Path, budget: &mut ArchiveBudget) -> Result<()> {
-        let inflation_limit = |limit| ArchiveLimit::Read {
-            limit,
-            archive: super::file_label(path).into_owned(),
-        };
         if self.inflated_bytes > budget.jar_inflated {
-            return Err(inflation_limit("MAX_JAR_INFLATED_BYTES").into());
+            return Err(ArchiveLimit::new(
+                path,
+                "MAX_JAR_INFLATED_BYTES",
+                self.inflated_bytes,
+                budget.jar_inflated,
+            )
+            .into());
         }
         if self.entries > budget.jar_entries {
-            return Err(ArchiveLimit::Preflight("MAX_JAR_ENTRIES").into());
+            return Err(budget.jar_entries_limit(path, self.entries as u64).into());
         }
-        budget.take_entries(self.entries)?;
-        budget.take_names(self.name_bytes)?;
+        budget.take_entries(path, self.entries)?;
+        budget.take_names(path, self.name_bytes)?;
         if !budget.take_inflated(self.inflated_bytes) {
-            return Err(inflation_limit("MAX_INDEX_INFLATED_BYTES").into());
+            return Err(budget
+                .index_inflated_limit(path, self.inflated_bytes)
+                .into());
         }
         Ok(())
     }

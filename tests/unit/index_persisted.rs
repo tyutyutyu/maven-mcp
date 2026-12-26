@@ -387,14 +387,23 @@ fn reused_records_are_charged_against_the_index_wide_budget() {
     let mut fits = budget(3, 30, 3);
     charge.charge(path, &mut fits).unwrap();
     assert_eq!(remaining(&fits), (0, 0, 0));
-    assert!(limit(charge.charge(path, &mut budget(3, 30, 2))).contains("MAX_JAR_ENTRIES"));
-    assert!(limit(charge.charge(path, &mut budget(2, 30, 3))).contains("MAX_INDEX_ENTRIES"));
-    assert!(limit(charge.charge(path, &mut budget(3, 29, 3))).contains("MAX_INDEX_NAME_BYTES"));
+    assert_eq!(
+        limit(charge.charge(path, &mut budget(3, 30, 2))),
+        "archive `demo-1.0.jar` exceeds `MAX_JAR_ENTRIES` (3 > 2)"
+    );
+    assert_eq!(
+        limit(charge.charge(path, &mut budget(2, 30, 3))),
+        "archive `demo-1.0.jar` exceeds `MAX_INDEX_ENTRIES` (3 > 2, counted over all archives)"
+    );
+    assert_eq!(
+        limit(charge.charge(path, &mut budget(3, 29, 3))),
+        "archive `demo-1.0.jar` exceeds `MAX_INDEX_NAME_BYTES` (30 > 29, counted over all archives)"
+    );
     let mut small_archive = budget(3, 30, 3);
     small_archive.jar_inflated = 299;
     assert_eq!(
         limit(charge.charge(path, &mut small_archive)),
-        "archive/index resource limit exceeded: MAX_JAR_INFLATED_BYTES in demo-1.0.jar"
+        "archive `demo-1.0.jar` exceeds `MAX_JAR_INFLATED_BYTES` (300 > 299)"
     );
     let mut small_build = ArchiveLimits {
         entries: 3,
@@ -406,7 +415,7 @@ fn reused_records_are_charged_against_the_index_wide_budget() {
     .budget();
     assert_eq!(
         limit(charge.charge(path, &mut small_build)),
-        "archive/index resource limit exceeded: MAX_INDEX_INFLATED_BYTES in demo-1.0.jar"
+        "archive `demo-1.0.jar` exceeds `MAX_INDEX_INFLATED_BYTES` (300 > 299, counted over all archives)"
     );
 }
 

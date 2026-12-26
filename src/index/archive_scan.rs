@@ -135,6 +135,24 @@ impl Seek for ArchiveFile {
     }
 }
 
+fn central_directory_limit(path: &Path, bytes: u64) -> ArchiveLimit {
+    ArchiveLimit::new(
+        path,
+        "MAX_CENTRAL_DIRECTORY_BYTES",
+        bytes,
+        MAX_CENTRAL_DIRECTORY_BYTES,
+    )
+}
+
+pub(super) fn entry_name_limit(path: &Path, name_bytes: usize) -> ArchiveLimit {
+    ArchiveLimit::new(
+        path,
+        "MAX_ENTRY_NAME_BYTES",
+        name_bytes as u64,
+        crate::config::MAX_ENTRY_NAME_BYTES as u64,
+    )
+}
+
 /// Applies the archive budget to a JAR before a ZIP reader allocates its metadata. Only a
 /// 64 KiB tail and the central directory, at most [`MAX_CENTRAL_DIRECTORY_BYTES`], are
 /// loaded. Actual headers are counted too: a forged EOCD count cannot bypass the budget.
@@ -184,20 +202,20 @@ pub(super) fn preflight_archive(
         }
         let record_bytes = u64::from_le_bytes(header[4..12].try_into()?);
         if record_bytes > MAX_CENTRAL_DIRECTORY_BYTES {
-            return Err(ArchiveLimit::Preflight("MAX_CENTRAL_DIRECTORY_BYTES").into());
+            return Err(central_directory_limit(path, record_bytes).into());
         }
         count = u64::from_le_bytes(header[32..40].try_into()?);
         size = u64::from_le_bytes(header[40..48].try_into()?);
         central_end = zip64_offset;
     }
     if count > budget.jar_entries as u64 {
-        return Err(ArchiveLimit::Preflight("MAX_JAR_ENTRIES").into());
+        return Err(budget.jar_entries_limit(path, count).into());
     }
     if count > budget.remaining_entries() {
-        return Err(ArchiveLimit::Preflight("MAX_INDEX_ENTRIES").into());
+        return Err(budget.index_entries_limit(path, count).into());
     }
     if size > MAX_CENTRAL_DIRECTORY_BYTES {
-        return Err(ArchiveLimit::Preflight("MAX_CENTRAL_DIRECTORY_BYTES").into());
+        return Err(central_directory_limit(path, size).into());
     }
     let start = central_end
         .checked_sub(size)
@@ -222,14 +240,14 @@ pub(super) fn preflight_archive(
         }
         entries += 1;
         if entries > budget.jar_entries {
-            return Err(ArchiveLimit::Preflight("MAX_JAR_ENTRIES").into());
+            return Err(budget.jar_entries_limit(path, entries as u64).into());
         }
         let field = |i| usize::from(u16::from_le_bytes([header[i], header[i + 1]]));
         let names = field(28);
         if names > crate::config::MAX_ENTRY_NAME_BYTES {
-            return Err(ArchiveLimit::Preflight("MAX_ENTRY_NAME_BYTES").into());
+            return Err(entry_name_limit(path, names).into());
         }
-        budget.reserve(names)?;
+        budget.reserve(path, names)?;
         let variable_bytes = names + field(30) + field(32);
         consumed += CENTRAL_HEADER_BYTES + variable_bytes as u64;
         if consumed > size {

@@ -37,6 +37,13 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- **Breaking:** an archive limit violation (such as `MAX_JAR_ENTRIES` or
+  `MAX_JAR_INFLATED_BYTES`, or an entry larger than its declared size) is now a
+  JSON-RPC invalid-params error (`-32602`) instead of an internal error
+  (`-32603`); `compare_artifact_api` already used it. Clients that matched the
+  code must accept `-32602`. The message names the archive file, the limit and
+  the observed value, for example
+  ``archive `big.jar` exceeds `MAX_JAR_ENTRIES` (250000 > 200000)``.
 - **Behavior change:** `search_source` now ignores letter case by default, for
   substrings and regular expressions, like the other searches. Set the new
   `case_sensitive` argument to `true` for the previous exact matching.

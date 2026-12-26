@@ -173,7 +173,8 @@ agent-specific development rules.
   content was truncated.
 - Every archive entry is read through `BoundedEntryReader` with a `take(limit + 1)`
   bound. An archive limit is never a skipped class or JAR: it fails the build or the
-  tool call with an error that names the archive file.
+  tool call with an invalid-params error that names the archive file (never its
+  path), the limit and the observed value.
 - Tool handlers return `server::Json<T>` (not rmcp's wrapper), so serialization is
   bounded by `MAX_MCP_RESULT_CACHE_BYTES` before any buffer is built. A complete
   `tools/call` result above `MAX_MCP_RESPONSE_BYTES` is stored in memory for the
