@@ -6705,14 +6705,19 @@ async fn a_request_joining_another_requests_build_still_converges() -> Result<()
 async fn a_repository_jar_replaced_during_every_build_is_never_published() -> Result<()> {
     let (server, project) = busy_reactor_project().await?;
     let alpha = repository_jar(&project, "alpha");
-    let replacement = alpha.with_extension("replacement");
     let (client, _) = server
         .connect_with_limits(&[("MAVEN_TIMEOUT_SECONDS", "30")])
         .await?;
 
-    let writer = RepeatedWrite::start(move || {
-        support::write_class_jar(&replacement, &class_list(&["org/t/AlphaTwo"]))?;
-        Ok(std::fs::rename(&replacement, &alpha)?)
+    // Replace the content once, then only move the modification time: a loop that writes
+    // file data can stall for longer than one build, which would then be published.
+    support::write_class_jar(&alpha, &class_list(&["org/t/AlphaTwo"]))?;
+    let writer = RepeatedWrite::start_every(std::time::Duration::from_millis(1), move || {
+        std::fs::File::options()
+            .write(true)
+            .open(&alpha)?
+            .set_modified(std::time::SystemTime::now())?;
+        Ok(())
     });
     let error = call_error(
         &client,
