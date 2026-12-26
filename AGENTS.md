@@ -109,6 +109,10 @@ agent-specific development rules.
   each repository and project inspection tool it lists in its header table.
 - `tests/support/calls.rs`: the tool call and result assertion helpers that the
   STDIO test targets share.
+- `tests/startup.rs`: the table of invalid settings that stop startup; add the
+  invalid values of a new variable there.
+- `tests/limit_boundaries.rs`: exact-limit and one-over STDIO cases of
+  `MAX_RESULTS`, `MAX_SOURCE_BYTES` and `MAX_MAVEN_OUTPUT_BYTES`.
 - `tests/scenarios/maven_search.yaml`: human-readable search examples.
 - `tests/mcp_scenarios.rs`: scenario interpretation, semantic validation,
   snapshots, and Markdown report generation.
