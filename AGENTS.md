@@ -40,6 +40,9 @@ agent-specific development rules.
   repositories.
 - `src/index/archive_scan.rs`: the archive preflight, which loads a JAR's central
   directory once, bounds it, and serves the loaded bytes to the ZIP reader.
+- `src/index/entry_names.rs`: the listed names of JAR entries (`/`, CP437,
+  duplicates), and the only way to open a JAR entry by such a name. It refuses a
+  ZIP reader that selected another central directory than the preflight checked.
 - `src/index/index_workers.rs`: the bounded threads of one index build, with results
   in item order.
 - `src/index/memory.rs`: the size estimate of the index, the upper bound of an artifact

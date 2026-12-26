@@ -470,6 +470,8 @@ fn human_report_names_every_project_state_and_its_build_figures() {
                 artifact_count: 3,
                 skipped_classes: 0,
                 skipped_oversized_classes: 0,
+                duplicate_entries: 0,
+                unaddressable_entries: 0,
                 stale_reactor_outputs: false,
             },
             estimated_bytes: 2048,

@@ -1957,6 +1957,8 @@ fn log_build_finished(summary: &BuildSummary) {
         artifact_count = summary.stats.artifact_count,
         skipped_classes = summary.stats.skipped_classes,
         skipped_oversized_classes = summary.stats.skipped_oversized_classes,
+        duplicate_entries = summary.stats.duplicate_entries,
+        unaddressable_entries = summary.stats.unaddressable_entries,
         classpath_entries = summary.classpath_entries,
         persisted_classpath = summary.persisted_classpath,
         records_reused = summary.records_reused,

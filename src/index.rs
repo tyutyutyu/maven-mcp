@@ -30,6 +30,7 @@ use zip::ZipArchive;
 mod archive_scan;
 mod bounded_read;
 mod declaration_source;
+mod entry_names;
 mod index_workers;
 mod memory;
 mod persisted;
@@ -48,6 +49,7 @@ use archive_scan::{ArchiveFile, ENTRIES_PER_CHECKPOINT, entry_name_limit, prefli
 pub(crate) use bounded_read::ArchiveLimit;
 use bounded_read::{BoundedEntryReader, InflateBudget, take, total_with};
 use declaration_source::{SliceOutcome, SourceLanguage, SourceOutline};
+use entry_names::{EntryNames, NamedArchive, is_addressable};
 pub use persisted::{
     FreshRecord, PersistableRecord, PersistedRecords, SETTLED_AGE, is_settled, was_settled_at,
 };
@@ -93,6 +95,10 @@ struct JarRecord {
     skipped_classes: usize,
     /// The part of `skipped_classes` that exceeds `MAX_SOURCE_BYTES`.
     skipped_oversized_classes: usize,
+    /// Entries that another entry of the same name replaces.
+    duplicate_entries: usize,
+    /// Entries left out because no request could address their name.
+    unaddressable_entries: usize,
 }
 
 impl JarRecord {
@@ -885,6 +891,16 @@ pub struct IndexStats {
     pub skipped_oversized_classes: usize,
     #[serde(default)]
     #[schemars(
+        description = "Entries of indexed JARs, sources JARs included, that another entry of the same name replaces; only the replacing entry is listed and read"
+    )]
+    pub duplicate_entries: usize,
+    #[serde(default)]
+    #[schemars(
+        description = "Entries of indexed JARs and class directories that are not listed because their name cannot be addressed: an empty or white-space-only name, a class file whose class name starts or ends with white space, or in a class directory a name that is not UTF-8 or contains a backslash"
+    )]
+    pub unaddressable_entries: usize,
+    #[serde(default)]
+    #[schemars(
         description = "Reactor class directories kept changing while the index was built, so results for them may be outdated or incomplete; the next request builds the index again"
     )]
     pub stale_reactor_outputs: bool,
@@ -1235,6 +1251,8 @@ impl MavenIndex {
                 .iter()
                 .map(|jar| jar.skipped_oversized_classes)
                 .sum(),
+            duplicate_entries: self.jars.iter().map(|jar| jar.duplicate_entries).sum(),
+            unaddressable_entries: self.jars.iter().map(|jar| jar.unaddressable_entries).sum(),
             stale_reactor_outputs: self.stale_reactor_outputs,
         }
     }
@@ -1417,18 +1435,30 @@ impl MavenIndex {
     }
 
     pub fn jar_entry(&self, jar_selector: &str, entry_path: &str) -> Result<Vec<JarEntryContent>> {
-        let entry_path = entry_path.trim().replace('\\', "/");
-        if entry_path.is_empty() {
+        let requested = entry_path.replace('\\', "/");
+        let trimmed = requested.trim();
+        if trimmed.is_empty() {
             return Ok(Vec::new());
         }
 
-        self.selected_jars(Some(jar_selector))
-            .into_iter()
+        // A listed name may itself start or end with white space (CP437 decodes the byte
+        // 0xFF to a no-break space), so the exact request wins over the trimmed one.
+        let jars = self.selected_jars(Some(jar_selector));
+        let exact = jars
+            .iter()
+            .any(|jar| jar.entries.binary_search(&requested).is_ok());
+        let entry_path = if exact { requested.as_str() } else { trimmed };
+        // What the listing leaves out is not read either.
+        if !is_addressable(entry_path) {
+            return Ok(Vec::new());
+        }
+
+        jars.into_iter()
             .filter_map(
-                |jar| match read_jar_entry(&jar.path, &entry_path, self.max_source_bytes) {
+                |jar| match read_jar_entry(&jar.path, entry_path, self.max_source_bytes) {
                     Ok(Some(content)) => Some(Ok(JarEntryContent {
                         jar: self.summary(jar),
-                        entry: entry_path.clone(),
+                        entry: entry_path.to_owned(),
                         content_kind: content.kind,
                         text: content.text,
                         bytes: content.bytes,
@@ -2003,7 +2033,7 @@ impl MavenIndex {
     ) -> Result<usize> {
         let source_jar = scan.jar;
         let room = scan.matches.len() + room;
-        let mut archive = ZipArchive::new(ArchiveFile::open(&source_jar.path)?)?;
+        let mut archive = NamedArchive::open(ArchiveFile::open(&source_jar.path)?)?;
         let mut used = 0usize;
         while let Some(entry_path) = scan.entries.get(scan.next) {
             crate::blocking::checkpoint()?;
@@ -2736,6 +2766,8 @@ fn public_class_api(
         entries,
         class_entries,
         multi_release,
+        duplicate_entries,
+        unaddressable_entries,
     } = read_jar_index_from(&mut archive)?;
     let jar = JarRecord {
         key,
@@ -2751,6 +2783,8 @@ fn public_class_api(
         providers: Vec::new(),
         skipped_classes: 0,
         skipped_oversized_classes: 0,
+        duplicate_entries,
+        unaddressable_entries,
     };
     let mut api = BTreeMap::new();
     for class_name in &jar.classes {
@@ -2865,6 +2899,8 @@ fn load_jar_record(
             entries,
             class_entries,
             multi_release,
+            duplicate_entries,
+            unaddressable_entries,
         },
     ) = match opened {
         Ok(opened) => opened,
@@ -2913,6 +2949,8 @@ fn load_jar_record(
         providers,
         skipped_classes,
         skipped_oversized_classes,
+        duplicate_entries,
+        unaddressable_entries,
     };
     record.compact();
     claim.settle(memory::jar_bytes(&record))?;
@@ -3833,7 +3871,9 @@ fn parse_coordinate(root: &Path, path: &Path) -> Option<(ArtifactKey, Option<Str
     let artifact_id = components.get(components.len() - 3)?.clone();
     let group_id = components[..components.len() - 3].join(".");
     let prefix = format!("{artifact_id}-{version}");
-    let suffix = file_name.strip_prefix(&prefix)?;
+    let suffix = file_name
+        .strip_prefix(&prefix)
+        .or_else(|| timestamped_snapshot_suffix(file_name, &artifact_id, &version))?;
     let classifier = if suffix.is_empty() {
         None
     } else {
@@ -3847,6 +3887,30 @@ fn parse_coordinate(root: &Path, path: &Path) -> Option<(ArtifactKey, Option<Str
         },
         classifier,
     ))
+}
+
+/// What follows `{artifactId}-{baseVersion}-{yyyyMMdd.HHmmss}-{buildNumber}` in the name of a
+/// file that a remote repository published for the `-SNAPSHOT` version `version`; `None` for
+/// every other name.
+fn timestamped_snapshot_suffix<'a>(
+    file_name: &'a str,
+    artifact_id: &str,
+    version: &str,
+) -> Option<&'a str> {
+    let digits = |value: &str| value.bytes().take_while(u8::is_ascii_digit).count();
+    let base = version.strip_suffix("-SNAPSHOT")?;
+    let rest = file_name
+        .strip_prefix(artifact_id)?
+        .strip_prefix('-')?
+        .strip_prefix(base)?
+        .strip_prefix('-')?;
+    let (date, rest) = rest.split_once('.')?;
+    let (time, rest) = rest.split_once('-')?;
+    if date.len() != 8 || digits(date) != 8 || time.len() != 6 || digits(time) != 6 {
+        return None;
+    }
+    let build_number = digits(rest);
+    (build_number > 0).then(|| &rest[build_number..])
 }
 
 /// The archive limits an index build or API comparison starts with.
@@ -4063,7 +4127,7 @@ struct ClassArchive {
 }
 
 enum ArchiveSource {
-    Zip(ZipArchive<ArchiveFile>),
+    Zip(NamedArchive),
     Directory(PathBuf),
 }
 
@@ -4151,7 +4215,7 @@ impl ClassArchive {
 
     /// Opens the JAR at `path` through `file`, which serves what the preflight loaded.
     fn open_zip(path: &Path, file: ArchiveFile) -> Result<Self> {
-        let archive = ZipArchive::new(file)
+        let archive = NamedArchive::open(file)
             .with_context(|| format!("invalid ZIP/JAR: {}", file_label(path)))?;
         Ok(Self::of_source(path, ArchiveSource::Zip(archive)))
     }
@@ -4180,26 +4244,13 @@ impl ClassArchive {
         );
     }
 
-    /// Sorted names of the regular files in the archive. Directories and, for class
+    /// The names of the regular files in the archive. Directories and, for class
     /// directories, symbolic links are not entries.
-    fn file_names(&mut self) -> Result<Vec<String>> {
-        let mut names = match &mut self.source {
-            ArchiveSource::Zip(archive) => {
-                let mut names = Vec::with_capacity(archive.len());
-                for index in 0..archive.len() {
-                    let entry = archive.by_index_raw(index)?;
-                    if entry.is_dir() {
-                        continue;
-                    }
-                    let name = entry.name().context("cannot decode JAR entry name")?;
-                    names.push(name.replace('\\', "/"));
-                }
-                names
-            }
-            ArchiveSource::Directory(root) => directory_file_names(root)?,
-        };
-        names.sort();
-        Ok(names)
+    fn entry_names(&mut self) -> Result<EntryNames> {
+        match &mut self.source {
+            ArchiveSource::Zip(archive) => archive.entry_names(),
+            ArchiveSource::Directory(root) => directory_entry_names(root),
+        }
     }
 
     /// Opens a regular file entry; `None` when the archive has no such file.
@@ -4231,8 +4282,11 @@ impl ClassArchive {
     }
 }
 
-fn directory_file_names(root: &Path) -> Result<Vec<String>> {
-    let mut names = Vec::new();
+/// A name that is not UTF-8 or holds a literal backslash cannot be written as a requested
+/// entry name, so its file is counted instead of listed, like every name that is not
+/// [`is_addressable`].
+fn directory_entry_names(root: &Path) -> Result<EntryNames> {
+    let mut entries = EntryNames::default();
     for entry in WalkDir::new(root).follow_links(false).min_depth(1) {
         let entry = entry.context("cannot read class directory")?;
         if !entry.file_type().is_file() {
@@ -4242,12 +4296,15 @@ fn directory_file_names(root: &Path) -> Result<Vec<String>> {
             .path()
             .strip_prefix(root)
             .context("class directory entry escaped its root")?;
-        let name = relative
-            .to_str()
-            .context("cannot decode class directory entry name")?;
-        names.push(name.replace('\\', "/"));
+        match relative.to_str() {
+            Some(name) if !name.contains('\\') && is_addressable(name) => {
+                entries.names.push(name.to_owned());
+            }
+            _ => entries.unaddressable += 1,
+        }
     }
-    Ok(names)
+    entries.names.sort();
+    Ok(entries)
 }
 
 /// Resolves an entry name inside a class directory without leaving it: every component must
@@ -4307,10 +4364,16 @@ struct JarIndex {
     entries: Vec<String>,
     class_entries: BTreeMap<String, String>,
     multi_release: bool,
+    duplicate_entries: usize,
+    unaddressable_entries: usize,
 }
 
 fn read_jar_index_from(archive: &mut ClassArchive) -> Result<JarIndex> {
-    let entries = archive.file_names()?;
+    let EntryNames {
+        names: entries,
+        duplicates: duplicate_entries,
+        unaddressable: unaddressable_entries,
+    } = archive.entry_names()?;
     let multi_release = read_multi_release_flag(archive, &entries)?;
     let class_entries = effective_class_entries(&entries, multi_release);
     let classes = class_entries
@@ -4324,6 +4387,8 @@ fn read_jar_index_from(archive: &mut ClassArchive) -> Result<JarIndex> {
         entries,
         class_entries,
         multi_release,
+        duplicate_entries,
+        unaddressable_entries,
     })
 }
 
@@ -4576,44 +4641,26 @@ fn read_source(
     max_bytes: usize,
     inflated: &mut InflateBudget,
 ) -> Result<Option<(String, String, bool)>> {
-    let mut archive = ZipArchive::new(ArchiveFile::open(path)?)?;
-    let mut selected: Option<(usize, String, usize)> = None;
-    let mut first_error = None;
-    for index in 0..archive.len() {
-        let entry = match archive.by_index_raw(index) {
-            Ok(entry) => entry,
-            Err(error) => {
-                first_error.get_or_insert(error);
-                continue;
-            }
-        };
-        let name = entry
-            .name()
-            .context("cannot decode source JAR entry name")?
-            .replace('\\', "/");
+    let mut archive = NamedArchive::open(ArchiveFile::open(path)?)?;
+    let mut selected: Option<(usize, String)> = None;
+    for name in archive.file_names() {
+        let name = name.context("cannot decode source JAR entry name")?;
         let Some(rank) = names.rank(&name) else {
             continue;
         };
         if selected
             .as_ref()
-            .is_none_or(|(best, best_name, _)| (rank, &name) < (*best, best_name))
+            .is_none_or(|(best, best_name)| (rank, &name) < (*best, best_name))
         {
-            selected = Some((rank, name, index));
+            selected = Some((rank, name));
         }
     }
-    let Some((_, _, index)) = selected else {
-        // An unreadable entry may have been the requested source, so do not
-        // report it as a missing result.
-        return match first_error {
-            Some(error) => Err(error).context("cannot read source JAR entry"),
-            None => Ok(None),
-        };
+    let Some((_, name)) = selected else {
+        return Ok(None);
     };
-    let entry = archive.by_index(index)?;
-    let name = entry
-        .name()
-        .context("cannot decode source JAR entry name")?
-        .into_owned();
+    let entry = archive
+        .by_name(&name)
+        .context("cannot read source JAR entry")?;
     let mut entry = BoundedEntryReader::new(ArchiveEntry::Zip(entry), inflated);
     let declared_size = usize::try_from(entry.size()).unwrap_or(usize::MAX);
     let mut bytes = Vec::with_capacity(declared_size.min(max_bytes));

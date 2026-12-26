@@ -260,6 +260,8 @@ struct StoredRecord {
     providers: Vec<StoredProvider>,
     skipped_classes: usize,
     skipped_oversized_classes: usize,
+    duplicate_entries: usize,
+    unaddressable_entries: usize,
 }
 
 /// Identifies the inputs of a record without decoding it.
@@ -328,6 +330,8 @@ fn persistable(
             .collect(),
         skipped_classes: record.skipped_classes,
         skipped_oversized_classes: record.skipped_oversized_classes,
+        duplicate_entries: record.duplicate_entries,
+        unaddressable_entries: record.unaddressable_entries,
     };
     // What a fresh build claims before it reads the artifact, or more if the record needs it.
     let name_bytes = stored.entries.iter().map(String::len).sum::<usize>();
@@ -492,6 +496,8 @@ fn into_record(stored: StoredRecord, path: &Path, identity: &JarIdentity) -> Jar
             .collect(),
         skipped_classes: stored.skipped_classes,
         skipped_oversized_classes: stored.skipped_oversized_classes,
+        duplicate_entries: stored.duplicate_entries,
+        unaddressable_entries: stored.unaddressable_entries,
     }
 }
 

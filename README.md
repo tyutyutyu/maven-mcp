@@ -220,7 +220,8 @@ client's current working directory.
 The server exposes the following MCP tools:
 
 - `index_stats` – statistics for the request-scoped project index, including
-  [`skipped_classes`](#skipped-class-files) and
+  [`skipped_classes`](#skipped-class-files),
+  [`duplicate_entries` and `unaddressable_entries`](#jar-shapes-and-entry-names) and
   [`stale_reactor_outputs`](#changes-while-an-index-is-built).
 - `search_classes` – returns every containing JAR for a partial or fully
   qualified class name.
@@ -406,6 +407,41 @@ version of your project:
 - Version directories that are not canonical decimal numbers (for example `x`,
   `+11`, or `011`) or are below 9 are never selected.
 - `search_jar_entries` still lists the raw entries, including every versioned one.
+
+### JAR shapes and entry names
+
+- **Signed JARs** are indexed like any other JAR. The signature files are
+  ordinary entries, and signatures are not verified.
+- **Duplicate entries**, as a shaded JAR may have them: the last entry of a name
+  in the central directory wins, as in the JDK. Only that one is listed and read,
+  and `duplicate_entries` counts the replaced ones. Repeated directory records
+  are not counted.
+- **Entry names** are spelled with `/`, so a backslash in a JAR entry name is
+  listed, and can be requested, as `/`. When two entries differ only in that
+  spelling, the one written with `/` wins and the other counts as a duplicate.
+- **Names that are not UTF-8** are decoded as CP437, also when they were written
+  as Latin-1: the Latin-1 byte of `é` is listed as `Θ`. Use the listed spelling
+  in `get_jar_entry` and `describe_class`. A class listed under such a name is
+  described with the class name that its class file declares.
+- **Unaddressable names** are neither listed nor read, and
+  `unaddressable_entries` counts them: a name that is empty or only white space,
+  a class file whose class name starts or ends with white space (requests are
+  trimmed, and CP437 decodes the byte `0xFF` to a no-break space), and in a
+  class directory a file name that is not UTF-8 or contains a backslash.
+- **Fat JARs**, such as Spring Boot ones: only the classes of the archive itself
+  are indexed. A nested JAR such as `BOOT-INF/lib/*.jar` is one binary entry and
+  its classes are not indexed. A class below `BOOT-INF/classes/` is listed under
+  its whole path, for example `BOOT-INF.classes.org.example.App`.
+- **`Class-Path` manifest attributes** are ignored. Only Maven's effective
+  classpath decides which JARs are indexed.
+- **Data after the ZIP end record** is tolerated when the archive comment and that
+  data take at most 65,550 bytes. The archive limits apply as for every JAR.
+- **Timestamped SNAPSHOT files**, such as
+  `artifact-1.0-20240101.123456-1.jar` in the `1.0-SNAPSHOT` directory, belong to
+  the `1.0-SNAPSHOT` coordinate, with or without a classifier.
+
+`duplicate_entries` and `unaddressable_entries` are statistics of `index_stats`,
+`refresh_maven_project` and `maven-mcp stats --json`.
 
 ### Class names and letter case
 
@@ -837,12 +873,12 @@ Location and lifecycle:
 
 - Directory: `MAVEN_MCP_CACHE_DIR` when set (must be absolute), otherwise
   `$XDG_CACHE_HOME/maven-mcp/index` or `~/.cache/maven-mcp/index`. The directory
-  is made `0700` and the SQLite database `index-v10.sqlite3` is `0600`; it contains
+  is made `0700` and the SQLite database `index-v11.sqlite3` is `0600`; it contains
   local paths, class and entry names and the names (never the values) of the
   variables the model POMs reference, never source content. The file name carries
   the cache format, so an older or newer binary with another format never reads it.
 - File system: the database uses SQLite's write-ahead log, so
-  `index-v10.sqlite3-wal` and `-shm` files can appear beside it. Keep the directory
+  `index-v11.sqlite3-wal` and `-shm` files can appear beside it. Keep the directory
   on a local file system; network file systems whose locking or shared memory is
   unreliable are not supported.
 - Disable with `MAVEN_MCP_INDEX_CACHE=false`; every process then starts cold, as
@@ -873,7 +909,7 @@ Location and lifecycle:
   deleted and rebuilt automatically, and a damaged or mismatching entry is a miss
   that is rebuilt; none of these is ever served as a result. Rebuilding a damaged
   database is serialized between processes by an exclusive lock on the private
-  `index-v10.sqlite3.lock` file, which counts the rebuilds: a process deletes the
+  `index-v11.sqlite3.lock` file, which counts the rebuilds: a process deletes the
   database only when no other process rebuilt it since its own diagnosis, and
   creates the new schema before releasing the lock, so concurrent recoveries never
   delete each other's new database or its journal. A failed cache write only loses
@@ -943,6 +979,8 @@ the project:
     "artifact_count": 42,
     "skipped_classes": 0,
     "skipped_oversized_classes": 0,
+    "duplicate_entries": 0,
+    "unaddressable_entries": 0,
     "stale_reactor_outputs": false
   }
 }
@@ -1528,7 +1566,8 @@ human-readable text is not a stable interface. Parse the JSON instead:
           "index": {
             "jar_count": 41, "source_jar_count": 3, "class_count": 9120,
             "unique_class_count": 9050, "artifact_count": 41, "skipped_classes": 0,
-            "skipped_oversized_classes": 0, "stale_reactor_outputs": false
+            "skipped_oversized_classes": 0, "duplicate_entries": 0,
+            "unaddressable_entries": 0, "stale_reactor_outputs": false
           },
           "estimated_bytes": 3080192,
           "classpath_entries": 43,
@@ -1541,7 +1580,8 @@ human-readable text is not a stable interface. Parse the JSON instead:
           "index": {
             "jar_count": 0, "source_jar_count": 0, "class_count": 0,
             "unique_class_count": 0, "artifact_count": 0, "skipped_classes": 0,
-            "skipped_oversized_classes": 0, "stale_reactor_outputs": false
+            "skipped_oversized_classes": 0, "duplicate_entries": 0,
+            "unaddressable_entries": 0, "stale_reactor_outputs": false
           },
           "estimated_bytes": 0,
           "classpath_entries": null,

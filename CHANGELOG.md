@@ -20,6 +20,22 @@ becomes the GitHub Release notes.
 
 ### Fixed
 
+- A timestamped SNAPSHOT file such as `foo-1.0-20240101.123456-1.jar` in the
+  `1.0-SNAPSHOT` directory is indexed under `1.0-SNAPSHOT`, instead of failing
+  the request as not being in the Maven repository layout.
+- A JAR with data after its ZIP end record is indexed when that data and the
+  archive comment take at most 65,550 bytes, instead of being skipped.
+- JAR entry names with a backslash, which were listed with `/`, can be read with
+  `get_jar_entry`, `describe_class`, `search_source` and the other tools that
+  read entries.
+- A class directory with a file name that is not UTF-8 is no longer skipped as a
+  whole.
+- The index statistics have the new `duplicate_entries` and
+  `unaddressable_entries` fields (`index_stats`, `refresh_maven_project`,
+  `maven-mcp stats --json`). They count JAR entries that a later entry of the same
+  name replaces, and entries whose name cannot be addressed. The on-disk index
+  cache format changed, so the first build after the upgrade reads every JAR
+  again.
 - The index and `get_maven_classpath` work for large reactors. Each module now
   writes its classpath to a temporary file in `target/maven-mcp/` of the project
   root, so the classpath no longer has to fit into `MAX_MAVEN_OUTPUT_BYTES`.

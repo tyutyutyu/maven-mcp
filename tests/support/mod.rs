@@ -268,7 +268,7 @@ impl TestServer {
 
     /// The SQLite database of this server's on-disk index cache.
     pub fn index_cache_database(&self) -> PathBuf {
-        self.index_cache.path().join("index-v10.sqlite3")
+        self.index_cache.path().join("index-v11.sqlite3")
     }
 
     /// Replaces the source entries of the project-scoped `org.libs:helper:2.0` artifact.
