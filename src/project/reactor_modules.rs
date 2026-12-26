@@ -15,8 +15,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use super::{
-    MavenModule, MavenProject, ReactorCoordinates, SkippedModule, SkippedModuleReason, Unresolved,
-    resolve_within,
+    MavenExecutableKind, MavenModule, MavenProject, ReactorCoordinates, SkippedModule,
+    SkippedModuleReason, Unresolved, resolve_within,
 };
 use crate::index::relative_slash_path;
 
@@ -369,6 +369,11 @@ impl Discovery<'_> {
             artifact_id: root.artifact_id,
             packaging: root.packaging,
             wrapper,
+            maven_executable_kind: if wrapper {
+                MavenExecutableKind::Wrapper
+            } else {
+                MavenExecutableKind::Configured
+            },
             modules: self.modules.into_values().collect(),
             skipped_modules: self
                 .skipped

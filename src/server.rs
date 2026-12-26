@@ -937,7 +937,12 @@ impl MavenMcpServer {
         let miss_reason = match cached.as_ref() {
             None => "absent",
             Some(snapshot) if snapshot.revalidate => "maven_ran",
-            Some(snapshot) if !snapshot.fingerprint.is_current() => "project_changed",
+            Some(snapshot)
+                if !snapshot.fingerprint.is_current()
+                    || snapshot.runner.wrapper_lost_executable_bit() =>
+            {
+                "project_changed"
+            }
             Some(snapshot) => {
                 tracing::debug!("project runner cache hit");
                 return Ok((root, snapshot.clone()));
@@ -2546,7 +2551,7 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "Return the validated root POM, packaging, Maven Wrapper, and reactor module model of the canonical project root without starting Maven. Profile modules carry their profile id; modules that are missing or outside every trusted directory tree are listed in skipped_modules",
+        description = "Return the validated root POM, packaging, Maven Wrapper, and reactor module model of the canonical project root without starting Maven. maven_executable_kind says what runs Maven: the project's wrapper or the configured MAVEN_EXECUTABLE. Profile modules carry their profile id; modules that are missing or outside every trusted directory tree are listed in skipped_modules",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

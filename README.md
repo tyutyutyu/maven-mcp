@@ -527,7 +527,9 @@ reported as `not_found`; `get_class_source` returns the whole file.
 Project inspection and execution use the same request `project_path`:
 
 - `inspect_maven_project` – models the root project, Maven Wrapper, and recursive
-  reactor modules (see [Reactor modules](#reactor-modules)).
+  reactor modules (see [Reactor modules](#reactor-modules)). Its
+  `maven_executable_kind` field says what runs Maven (see
+  [Maven executable selection](#maven-executable-selection)).
 - `refresh_maven_project` – explicitly refreshes one project: drops its cached
   model and index, abandons a running index build, re-reads the POMs, wrapper and
   Maven configuration, and rebuilds the index (see [Explicit refresh](#explicit-refresh)).
@@ -1858,6 +1860,27 @@ The allowlist limits what a build finds in its environment. It is not a sandbox:
 Maven still runs with your permissions and can read your files, including
 `~/.m2/settings.xml`.
 
+### Maven executable selection
+
+The server runs one of two executables for a project, and the
+`maven_executable_kind` field of `inspect_maven_project` says which:
+
+- `wrapper`: the project has both `mvnw` and
+  `.mvn/wrapper/maven-wrapper.properties` in its root. The wrapper is always used
+  then. When `mvnw` lacks the executable bit, every Maven-backed tool fails and
+  asks for `chmod +x mvnw`; `MAVEN_EXECUTABLE`, which may be another Maven
+  version, is never used instead.
+- `configured`: the project lacks one of the two files, so `MAVEN_EXECUTABLE` is
+  used. Maven is never looked up on `PATH`.
+
+Only the project root is searched for the wrapper. A wrapper in a parent
+directory is not supported: use the directory that holds it as `project_path`,
+add a wrapper to the project root, or set `MAVEN_EXECUTABLE`.
+
+The server checks `MAVEN_EXECUTABLE` and `MAVEN_EXECUTION_REPO_PATH` when it
+starts, also when no project needs them, and stops with a message that names the
+variable when one is unusable.
+
 ### Maven Wrapper bootstrap
 
 The Maven Wrapper downloads its Maven distribution before Maven starts, so
@@ -2518,8 +2541,8 @@ Surefire and Failsafe reports follow the report-error contract in
 | `MAX_MCP_RESPONSE_BYTES` | `12288` | Positive byte limit of one complete serialized `tools/call` result. A larger result is returned as a `deferred_result` marker and read with `read_tool_result_page`; see [Oversized results and paging](#oversized-results-and-paging). Startup fails when the value cannot hold a marker or a one-character page. |
 | `MAX_MCP_RESULT_CACHE_BYTES` | `67108864` | Positive byte budget of the in-memory store of oversized results (at most 16, each expiring 300 seconds after it was stored or last read, at most 1800 seconds after it was stored), and the largest serialized result. A result above it fails with an MCP error naming this variable. |
 | `MAVEN_TRUSTED_PROJECT_DIRECTORIES` | none | Required for Maven-backed project operations. Platform path-list of existing absolute directory trees; a canonical `project_path` must be equal to or nested below one entry. |
-| `MAVEN_EXECUTABLE` | none | Absolute Maven binary path; required only when no valid executable Maven Wrapper is available. |
-| `MAVEN_EXECUTION_REPO_PATH` | none | Optional existing writable Maven local repository for Maven execution and exact artifact inspection. Exact artifact inspection otherwise reads `$HOME/.m2/repository`. `run_maven` gets it as `-Dmaven.repo.local`, except under `MAVEN_ALLOW_ARBITRARY_EXECUTION=true`. |
+| `MAVEN_EXECUTABLE` | none | Absolute path of an executable Maven binary; required only for a project without a Maven Wrapper (see [Maven executable selection](#maven-executable-selection)). A value that is relative, missing or not executable stops the server at startup. |
+| `MAVEN_EXECUTION_REPO_PATH` | none | Optional existing writable Maven local repository for Maven execution and exact artifact inspection. A value that is relative, missing, not a directory or not writable stops the server at startup. Exact artifact inspection otherwise reads `$HOME/.m2/repository`. `run_maven` gets it as `-Dmaven.repo.local`, except under `MAVEN_ALLOW_ARBITRARY_EXECUTION=true`. |
 | `MAVEN_EXECUTION_NETWORK` | `false` | When `true`, Maven-backed tools omit `--offline` and the Maven Wrapper may download its distribution (see [Maven Wrapper bootstrap](#maven-wrapper-bootstrap)). `run_maven` under `MAVEN_ALLOW_ARBITRARY_EXECUTION=true` never gets `--offline`. |
 | `MAVEN_ALLOW_ARBITRARY_EXECUTION` | `false` | `true`, `false`, `1` or `0`; any other value stops the server at startup. When `true`, `run_maven` passes its arguments unchanged: nothing is rejected and no flag is added (see [Arbitrary Maven goals and arguments](#arbitrary-maven-goals-and-arguments)). |
 | `MAVEN_TIMEOUT_SECONDS` | `300` | Maximum runtime of one Maven child process. |
@@ -2618,6 +2641,7 @@ messages name the rule that failed:
 | `project_path must be an absolute path` | Pass the full path, for example `/home/<user>/work/trusted-projects/my-service`. |
 | `project_path must contain a pom.xml` | Pass the directory of the root `pom.xml`; in a multi-module build, that is the reactor root. |
 | `MAVEN_EXECUTABLE must be an absolute executable path when no Maven Wrapper is available` | Add the Maven Wrapper to the project (executable `mvnw` and `.mvn/wrapper/maven-wrapper.properties`), or set `MAVEN_EXECUTABLE` to the absolute path of `mvn`. |
+| ``the Maven Wrapper `mvnw` in the project root is not executable`` | Run `chmod +x mvnw` in the project root. In a Git checkout, `git update-index --chmod=+x mvnw` records the bit for other clones too. |
 | `the Maven Wrapper distribution is not cached` | Run `./mvnw --version` in the project once while online, or set `MAVEN_EXECUTION_NETWORK=true` (see [Maven Wrapper bootstrap](#maven-wrapper-bootstrap)). |
 | Maven reports an unresolved `${env.NAME}` property, or a repository login or wrapper mirror stopped working | The Maven child receives only an allowlisted environment. Add the variable to `MAVEN_CHILD_ENVIRONMENT_ALLOWLIST` (see [Maven child environment](#maven-child-environment)). |
 | `run_maven rejected the argument` | Drop the argument, or let the host set `MAVEN_ALLOW_ARBITRARY_EXECUTION=true` (see [Arbitrary Maven goals and arguments](#arbitrary-maven-goals-and-arguments)). |

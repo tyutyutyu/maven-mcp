@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use nix::unistd::{AccessFlags, access};
 
 pub const DEFAULT_MAX_RESULTS: usize = 100;
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 1_048_576;
@@ -570,8 +571,12 @@ fn maven_execution_from_env(use_jenv: bool) -> Result<MavenExecutionConfig> {
         u64::try_from(timeout_seconds).context("MAVEN_TIMEOUT_SECONDS is too large")?;
     Ok(MavenExecutionConfig {
         trusted_project_directories: trusted_project_directories_from_env()?,
-        maven_executable: env::var_os("MAVEN_EXECUTABLE").map(PathBuf::from),
-        execution_repository: env::var_os("MAVEN_EXECUTION_REPO_PATH").map(PathBuf::from),
+        maven_executable: env::var_os("MAVEN_EXECUTABLE")
+            .map(parse_maven_executable)
+            .transpose()?,
+        execution_repository: env::var_os("MAVEN_EXECUTION_REPO_PATH")
+            .map(parse_execution_repository)
+            .transpose()?,
         timeout: Duration::from_secs(timeout_seconds),
         max_output_bytes: positive_env("MAX_MAVEN_OUTPUT_BYTES", DEFAULT_MAX_MAVEN_OUTPUT_BYTES)?,
         max_results: positive_env("MAX_RESULTS", DEFAULT_MAX_RESULTS)?,
@@ -583,6 +588,46 @@ fn maven_execution_from_env(use_jenv: bool) -> Result<MavenExecutionConfig> {
             env::var_os("MAVEN_CHILD_ENVIRONMENT_ALLOWLIST").as_deref(),
         )?,
     })
+}
+
+/// `MAVEN_EXECUTABLE`, which must be an absolute path of an executable file. The configured
+/// spelling is kept, so a symbolic link is followed again when a project is discovered.
+fn parse_maven_executable(value: OsString) -> Result<PathBuf> {
+    const FIX: &str = "set it to the absolute path of the mvn binary, or unset it";
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        bail!("MAVEN_EXECUTABLE must be an absolute path; {FIX}");
+    }
+    let metadata = path
+        .metadata()
+        .with_context(|| format!("MAVEN_EXECUTABLE must name an existing file; {FIX}"))?;
+    if !metadata.is_file() {
+        bail!("MAVEN_EXECUTABLE must name a file; {FIX}");
+    }
+    access(&path, AccessFlags::X_OK).with_context(
+        || "MAVEN_EXECUTABLE is not executable; run `chmod +x` on that file, or unset it",
+    )?;
+    Ok(path)
+}
+
+/// `MAVEN_EXECUTION_REPO_PATH`, which must be an absolute path of a writable directory. The
+/// check creates nothing, because the server never writes the Maven repository itself.
+fn parse_execution_repository(value: OsString) -> Result<PathBuf> {
+    const FIX: &str = "create the directory, or unset the variable";
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        bail!("MAVEN_EXECUTION_REPO_PATH must be an absolute path; {FIX}");
+    }
+    let metadata = path.metadata().with_context(|| {
+        format!("MAVEN_EXECUTION_REPO_PATH must name an existing directory; {FIX}")
+    })?;
+    if !metadata.is_dir() {
+        bail!("MAVEN_EXECUTION_REPO_PATH must name a directory; {FIX}");
+    }
+    access(&path, AccessFlags::W_OK | AccessFlags::X_OK).with_context(
+        || "MAVEN_EXECUTION_REPO_PATH must be a writable directory; correct its permissions, or unset the variable",
+    )?;
+    Ok(path)
 }
 
 /// The mode of `MAVEN_MCP_CHILD_ENVIRONMENT` with the `MAVEN_CHILD_ENVIRONMENT_ALLOWLIST`

@@ -131,11 +131,25 @@ pub struct SkippedModule {
     pub reason: SkippedModuleReason,
 }
 
+/// Which Maven runs the project.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MavenExecutableKind {
+    /// The `mvnw` Maven Wrapper in the project root.
+    Wrapper,
+    /// The executable that `MAVEN_EXECUTABLE` names.
+    Configured,
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct MavenProject {
     pub artifact_id: String,
     pub packaging: String,
     pub wrapper: bool,
+    #[schemars(
+        description = "What Maven runs for this project: the project's wrapper, or the configured MAVEN_EXECUTABLE"
+    )]
+    pub maven_executable_kind: MavenExecutableKind,
     pub modules: Vec<MavenModule>,
     #[schemars(description = "Declared modules that are not part of modules")]
     pub skipped_modules: Vec<SkippedModule>,
@@ -1101,6 +1115,13 @@ impl MavenRunner {
             last_test_result: Arc::new(RwLock::new(None)),
             last_test_result_bytes: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Whether the selected Maven Wrapper can no longer be executed. A permission change
+    /// leaves the project fingerprint as it is, so the cached runner is checked for it.
+    pub fn wrapper_lost_executable_bit(&self) -> bool {
+        matches!(&self.executable, MavenExecutable::Wrapper(wrapper)
+            if !is_executable(wrapper).unwrap_or(false))
     }
 
     /// The canonical project root that the runner was discovered for.
@@ -2245,7 +2266,10 @@ impl MavenRunner {
             }
         }
         if !is_executable(&executable)? {
-            bail!("selected Maven executable is not executable");
+            match self.executable {
+                MavenExecutable::Wrapper(_) => bail!(WRAPPER_NOT_EXECUTABLE),
+                MavenExecutable::System(_) => bail!("MAVEN_EXECUTABLE is not executable"),
+            }
         }
         Ok(executable)
     }
@@ -2757,6 +2781,8 @@ pub fn canonical_project_root(project_path: &Path) -> Result<PathBuf> {
 /// `groupId`, with the version it declares or inherits, or `None` when that is not a literal.
 pub type ReactorCoordinates = BTreeMap<String, Option<String>>;
 
+const WRAPPER_NOT_EXECUTABLE: &str = "the Maven Wrapper `mvnw` in the project root is not executable; run `chmod +x mvnw` in that directory";
+
 /// Neither the project's Maven Wrapper nor `MAVEN_EXECUTABLE` yields a Maven to run. Unlike
 /// a rejected project path or POM, the request did not cause this.
 #[derive(Debug)]
@@ -2781,10 +2807,11 @@ fn select_executable(
     environment: &ChildEnvironment,
 ) -> Result<MavenExecutable> {
     let wrapper = root.join("mvnw");
-    if wrapper.is_file()
-        && root.join(".mvn/wrapper/maven-wrapper.properties").is_file()
-        && is_executable(&wrapper)?
-    {
+    if wrapper.is_file() && root.join(".mvn/wrapper/maven-wrapper.properties").is_file() {
+        // Never fall back to `MAVEN_EXECUTABLE`, which may be another Maven version.
+        if !is_executable(&wrapper)? {
+            bail!(WRAPPER_NOT_EXECUTABLE);
+        }
         if !network_enabled {
             wrapper_distribution::require_cached(root, &WrapperEnvironment::of_child(environment))?;
         }
@@ -2836,7 +2863,10 @@ fn is_executable(path: &Path) -> Result<bool> {
 }
 
 fn canonicalize_directory(path: &Path, name: &str) -> Result<PathBuf> {
-    let path = path.canonicalize()?;
+    // Checked at startup too, but the directory can disappear while the server runs.
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("{name} must name an existing directory; create it again"))?;
     if !path.is_dir() {
         bail!("{name} must be a directory");
     }

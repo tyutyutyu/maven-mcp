@@ -927,6 +927,32 @@ async fn lifecycle_schema_exposes_the_offline_policy_notice() -> Result<()> {
 }
 
 #[tokio::test]
+async fn inspect_schema_requires_the_maven_executable_kind() -> Result<()> {
+    let tools = listed_tools().await?;
+    let schema = output_schema(&tools, "inspect_maven_project");
+    assert_schema_properties(schema, "inspect_maven_project", &["maven_executable_kind"]);
+    // A deferrable result keeps the required fields of the full result in the first branch.
+    assert!(
+        schema["anyOf"][0]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("maven_executable_kind"))
+    );
+    assert_eq!(
+        schema["properties"]["maven_executable_kind"]["$ref"],
+        "#/$defs/MavenExecutableKind"
+    );
+    let values: Vec<&Value> = schema["$defs"]["MavenExecutableKind"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|variant| &variant["const"])
+        .collect();
+    assert_eq!(values, [&json!("wrapper"), &json!("configured")]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn class_search_finds_project_classpath_classes_without_repository_leaks() -> Result<()> {
     let (_server, client, project_path) = project_client().await?;
 
@@ -3155,20 +3181,31 @@ async fn unbuilt_sibling_classpath_failure_suggests_installing_it() -> Result<()
     Ok(())
 }
 
+fn make_executable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+}
+
 #[tokio::test]
 async fn a_missing_or_unusable_maven_executable_is_a_runner_error() -> Result<()> {
     let server = TestServer::start_with_project().await?;
     let project = server.project_path().unwrap();
     std::fs::remove_file(project.join("mvnw"))?;
-    let missing = project.join("absent-mvn").display().to_string();
+    let installation = tempfile::tempdir()?;
+    let maven = installation.path().join("mvn");
+    std::fs::write(&maven, "#!/bin/sh\n")?;
+    make_executable(&maven)?;
+    let maven_path = maven.display().to_string();
+    let configured = [("MAVEN_EXECUTABLE", maven_path.as_str())];
     for (limits, reason) in [
         (&[][..], "no Maven Wrapper is available"),
-        (
-            &[("MAVEN_EXECUTABLE", missing.as_str())][..],
-            "MAVEN_EXECUTABLE must exist",
-        ),
+        // Startup accepted the executable, which disappeared afterwards.
+        (&configured[..], "MAVEN_EXECUTABLE must exist"),
     ] {
         let (client, _) = server.connect_with_limits(limits).await?;
+        if !limits.is_empty() {
+            std::fs::remove_file(&maven)?;
+        }
         let message = call_error(
             &client,
             "search_classes",
@@ -3187,6 +3224,53 @@ async fn a_missing_or_unusable_maven_executable_is_a_runner_error() -> Result<()
         );
         assert_no_secret_or_host_path(&Value::String(message), project);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrapper_without_the_executable_bit_never_falls_back_to_the_configured_maven()
+-> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap();
+    let wrapper = project.join("mvnw");
+    let set_mode = |mode| std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(mode));
+    let installation = tempfile::tempdir()?;
+    let maven = installation.path().join("mvn");
+    std::fs::write(&maven, "#!/bin/sh\ntouch configured-started\n")?;
+    make_executable(&maven)?;
+    let maven_path = maven.display().to_string();
+    let (client, _) = server
+        .connect_with_limits(&[("MAVEN_EXECUTABLE", maven_path.as_str())])
+        .await?;
+    let inspect = json!({ "project_path": project.display().to_string() });
+
+    let inspected = call(&client, "inspect_maven_project", inspect.clone()).await?;
+    assert_eq!(inspected["maven_executable_kind"], "wrapper");
+    assert_eq!(inspected["wrapper"], true);
+
+    // The runner is cached by now, and a permission change keeps every file stamp.
+    set_mode(0o644)?;
+    let message = call_error(&client, "inspect_maven_project", inspect.clone()).await;
+    assert_contains_all(&message, &["-32602", "`mvnw`", "chmod +x mvnw"]);
+    assert_no_secret_or_host_path(&Value::String(message), project);
+    let message = run_maven_with(&client, project, &["compile"])
+        .await
+        .expect_err("a wrapper that cannot be executed must fail the run")
+        .to_string();
+    assert_contains_all(&message, &["chmod +x mvnw"]);
+    assert!(!project.join("configured-started").exists());
+
+    set_mode(0o755)?;
+    let inspected = call(&client, "inspect_maven_project", inspect.clone()).await?;
+    assert_eq!(inspected["maven_executable_kind"], "wrapper");
+
+    std::fs::remove_file(&wrapper)?;
+    let inspected = call(&client, "inspect_maven_project", inspect).await?;
+    assert_eq!(inspected["maven_executable_kind"], "configured");
+    assert_eq!(inspected["wrapper"], false);
+    client.cancel().await?;
     Ok(())
 }
 
