@@ -19,6 +19,8 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 
 pub mod calls;
 pub mod debug_log;
+pub mod project;
+pub mod requests;
 
 pub struct TestServer {
     repository: TempDir,
@@ -1047,6 +1049,13 @@ impl BlockedJar {
 }
 
 /// Number of threads of process `pid` that wait in `open` for the writer of a named pipe.
+///
+/// The server cannot report that a thread is blocked, so this and [`wait_for_blocked_openers`]
+/// read the kernel wait channel (`/proc/<pid>/task/*/wchan`). Its value is the name of a Linux
+/// kernel function, `wait_for_partner` (`fs/pipe.c`) and `__break_lease` (`fs/locks.c`), not a
+/// stable interface: a kernel that renames or inlines one of them, or that hides kernel symbols
+/// (without `CONFIG_KALLSYMS`, `wchan` reads `0`), makes every such wait time out. That failure
+/// means the channel name must be checked on that kernel, not that the server is wrong.
 #[allow(dead_code)]
 pub fn blocked_fifo_readers(pid: u32) -> Result<usize> {
     waiting_threads(pid, FIFO_OPEN_WAIT)
@@ -1077,7 +1086,8 @@ async fn wait_for_waiting_threads(pid: u32, channel: &str, count: usize) -> Resu
         }
         anyhow::ensure!(
             tokio::time::Instant::now() < deadline,
-            "{waiting} of {count} server threads wait in {channel}"
+            "{waiting} of {count} server threads wait in {channel} (a Linux kernel function name; \
+             see `blocked_fifo_readers` if the kernel changed)"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
