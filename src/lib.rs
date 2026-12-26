@@ -16,6 +16,9 @@ pub mod log_analysis;
 mod log_safety;
 pub mod project;
 pub mod project_cache;
+#[cfg(test)]
+#[path = "../tests/unit/property_config.rs"]
+mod property_config;
 pub mod redaction;
 pub mod runtime_stats;
 pub mod server;

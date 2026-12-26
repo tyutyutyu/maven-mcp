@@ -2416,12 +2416,16 @@ The step replaces the complete value of an `Authorization` or
 line, with any case and spacing) with `<redacted>`. It also replaces values after a
 key that contains `password`, `passwd`, `passphrase`, `secret`, `token`,
 `credential`, `api key`, `access key` or `private key`. The key forms are
-`key=value`, `key: value`, quoted JSON and XML elements. URL user information
-becomes `<credentials>`. These formats also become `<redacted>`:
+`key=value`, `key: value`, quoted JSON and XML elements. An unquoted value runs
+through the next whitespace. Text that is attached to a redacted value, up to the
+next whitespace, is redacted with it unless it is only punctuation such as `,`,
+`;` or `}`. After a colon without a space, as in compact JSON, only the text that
+is attached without such punctuation is redacted. URL user information becomes
+`<credentials>`. These formats also become `<redacted>`:
 
 | Format | Matched by |
 | --- | --- |
-| Private-key block (PEM or PGP) | `-----BEGIN ... PRIVATE KEY-----` through the `END` marker, as one block; without an `END` marker, the key lines that follow |
+| Private-key block (PEM or PGP) | `-----BEGIN ... PRIVATE KEY-----` through the `END` marker, as one block; without an `END` marker, the following lines that start like key material |
 | GitHub token | `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_` |
 | `sk-` API key | `sk-` |
 | Stripe secret key | `sk_live_`, `sk_test_` |

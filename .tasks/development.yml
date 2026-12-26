@@ -47,6 +47,25 @@ tasks:
     cmds:
       - scripts/test-pyramid.sh
 
+  fuzz:
+    desc: "Fuzz a parser: task dev:fuzz TARGET=preflight_archive -- -max_total_time=60"
+    requires:
+      vars: [TARGET]
+    vars:
+      CLASSFILE_TARGET: '{{if or (eq .TARGET "collect_jar_facts") (eq .TARGET "describe_class")}}true{{end}}'
+    preconditions:
+      - sh: command -v cargo-fuzz
+        msg: cargo-fuzz (cargo install cargo-fuzz --version 0.13.2 --locked) and a nightly toolchain are required
+    cmds:
+      # The first directory collects new inputs; the fixtures are the read-only seed corpus.
+      - mkdir -p fuzz/corpus/{{.TARGET}}
+      # The classfile targets skip both leak checks; see "Fuzzing" in AGENTS.md.
+      - >-
+        {{if .CLASSFILE_TARGET}}ASAN_OPTIONS=detect_leaks=0{{end}}
+        cargo +nightly fuzz run {{.TARGET}} fuzz/corpus/{{.TARGET}}
+        tests/fixtures/classfiles/jars tests/fixtures/classfiles/compiled --
+        {{if .CLASSFILE_TARGET}}-detect_leaks=0{{end}} {{.CLI_ARGS}}
+
   inspector:
     preconditions:
       - sh: command -v cargo

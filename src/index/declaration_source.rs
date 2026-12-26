@@ -400,3 +400,7 @@ fn nested_type_path(class_name: &str) -> Option<Vec<&str>> {
         })
         .then_some(path)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/declaration_source_properties.rs"]
+mod property_tests;
