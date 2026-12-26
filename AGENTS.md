@@ -71,6 +71,10 @@ agent-specific development rules.
   oldest first).
 - `src/project/reactor_modules.rs`: reactor module discovery from the POMs:
   relative, POM-file and profile modules, and the skipped ones.
+- `src/project/classpath_output.rs`: the per-module classpath files of one run below
+  `target/maven-mcp`, their containment and removal.
+- `src/project/console_output.rs`: reads Maven's console output: ANSI removal,
+  compiler diagnostics with their continuation lines and test failure counters.
 - `src/project/argument_policy.rs`: the arguments that `run_maven` rejects unless
   arbitrary execution is allowed.
 - `src/project/wrapper_distribution.rs`: whether the Maven Wrapper can start
@@ -473,8 +477,10 @@ scripts/run-inspector.sh --cli --method tools/list
   with `UNTRUSTED_PROJECT`. Do not canonicalize a request path before that.
 - After every wait (the permit, jenv, a spawn retry), and immediately before a
   Maven start or a write into the project, require the canonical project root to
-  be unchanged. The same holds for the effective POM output, which is also
-  checked before it is read or deleted. Start children with the canonical working
+  be unchanged. The same holds for the effective POM and classpath outputs, which
+  are also checked before they are read or deleted. Another server process may
+  run in the same project: classpath file names are unique to a run, and a run
+  reads and deletes only its own. Start children with the canonical working
   directory and executable paths.
 - One Maven process may run at a time across the whole STDIO server, including
   interleaved trusted project contexts.
@@ -513,8 +519,8 @@ scripts/run-inspector.sh --cli --method tools/list
   selection, timeout, output limits/redaction and process-group cleanup. The
   argument policy is not a sandbox; directory trust authorizes startup and does
   not confine subsequent execution.
-- Batch mode and `--no-transfer-progress` belong to the existing structured
-  tools.
+- Batch mode, `--no-transfer-progress` and `-Dstyle.color=never` belong to the
+  existing structured tools. Output parsers still ignore ANSI sequences.
 - EOF, SIGINT, and SIGTERM must stop the server and every active Maven process
   group without leaving an orphan.
 

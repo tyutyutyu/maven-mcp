@@ -20,6 +20,20 @@ becomes the GitHub Release notes.
 
 ### Fixed
 
+- The index and `get_maven_classpath` work for large reactors. Each module now
+  writes its classpath to a temporary file in `target/maven-mcp/` of the project
+  root, so the classpath no longer has to fit into `MAX_MAVEN_OUTPUT_BYTES`.
+  The `stdout` of `get_maven_classpath` therefore no longer lists the classpath.
+- Colored Maven output no longer breaks the dependency, classpath and build
+  result parsing. Structured Maven runs add `-Dstyle.color=never`, also when
+  `.mvn/maven.config` or `MAVEN_ARGS` force colors.
+- `compiler_diagnostics` keep the indented lines that continue a compiler error,
+  such as `symbol:` and `location:`.
+- `outcome` is `test_failure` for any non-zero `Failures` or `Errors` count of a
+  `Tests run:` summary line, and no longer for other output that contains
+  `failures: 1` or `errors: 1`.
+- The offline `policy_notice` also appears for the `The repository system is
+  offline` wording of older resolvers.
 - One unusual `<module>` no longer makes every tool fail for the whole project.
   A module outside the project root is read when it is inside a trusted
   directory tree, a `<module>` may name a POM file, and a module that is missing
@@ -112,7 +126,7 @@ becomes the GitHub Release notes.
   instead of leaving the affected classes out of its results, and
   `diagnose_artifact` fails when a JAR manifest exceeds a decompression limit
   instead of omitting `skipped_oversized_classes`.
-- The persistent index cache uses a new format (`index-v9.sqlite3`), so the first
+- The persistent index cache uses a new format (`index-v10.sqlite3`), so the first
   project index after the upgrade is built from the archives.
 - The persistent index cache keeps entry metadata apart from the stored data and
   uses SQLite's write-ahead log: the cost of recording use and evicting no longer

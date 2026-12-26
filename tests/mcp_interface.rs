@@ -6520,8 +6520,8 @@ async fn wait_for_path(path: &Path) -> Result<()> {
     .map_err(|_| anyhow::anyhow!("{} did not appear", path.display()))
 }
 
-/// Repeats a write every 50 ms on its own thread until dropped, like an IDE that keeps
-/// compiling while the developer types.
+/// Repeats a write on its own thread until dropped, like an IDE that keeps compiling while
+/// the developer types.
 struct RepeatedWrite {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -6529,12 +6529,19 @@ struct RepeatedWrite {
 
 impl RepeatedWrite {
     fn start(write: impl Fn() -> Result<()> + Send + 'static) -> Self {
+        Self::start_every(std::time::Duration::from_millis(50), write)
+    }
+
+    fn start_every(
+        pause: std::time::Duration,
+        write: impl Fn() -> Result<()> + Send + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
                 write().expect("the repeated write succeeds");
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(pause);
             }
         });
         Self {
@@ -6621,14 +6628,22 @@ async fn a_request_joining_another_requests_build_still_converges() -> Result<()
         }
         Ok::<_, std::io::Error>(())
     });
-    let writer = RepeatedWrite::start(move || Ok(std::fs::write(&class_file, &bytes)?));
+    // Only a discarded first build lets the second request start, so the writes are close
+    // enough together to hit even a short build.
+    let writer = RepeatedWrite::start_every(std::time::Duration::from_millis(5), move || {
+        Ok(std::fs::write(&class_file, &bytes)?)
+    });
     let gate = project.join("gate");
 
     // The second request starts a build while the first one waits after its discarded build;
     // the gate holds that build until the first request has joined it.
     let first = class_names(&client, &project, "Busy0001");
     let second = async {
-        first_discard.await?;
+        // The sender lives until the server exits, which is after this future: without a
+        // deadline, a first build that is not discarded would hang the test.
+        tokio::time::timeout(std::time::Duration::from_secs(60), first_discard)
+            .await
+            .map_err(|_| anyhow::anyhow!("the first build was not discarded within 60 s"))??;
         std::fs::write(&gate, "")?;
         let search = class_names(&client, &project, "Busy0002");
         let release = async {

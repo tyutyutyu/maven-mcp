@@ -1,0 +1,65 @@
+[[1;34mINFO[m] Scanning for projects...
+[[1;34mINFO[m] [1m------------------------------------------------------------------------[m
+[[1;34mINFO[m] [1mReactor Build Order:[m
+[[1;34mINFO[m]
+[[1;34mINFO[m] compiled-parent                                                    [pom]
+[[1;34mINFO[m] core                                                               [jar]
+[[1;34mINFO[m] app                                                                [jar]
+[[1;34mINFO[m]
+[[1;34mINFO[m] [1m----------------< [0;36morg.example.compiled:compiled-parent[0;1m >----------------[m
+[[1;34mINFO[m] [1mBuilding compiled-parent 1.0-SNAPSHOT                              [1/3][m
+[[1;34mINFO[m]   from pom.xml
+[[1;34mINFO[m] [1m--------------------------------[ pom ]---------------------------------[m
+[[1;34mINFO[m]
+[[1;34mINFO[m] [1m--- [0;32mjacoco:0.8.16:prepare-agent[m [1m(default)[m @ [36mcompiled-parent[0;1m ---[m
+[[1;34mINFO[m] argLine set to -javaagent:/work/repository/org/jacoco/org.jacoco.agent/0.8.16/org.jacoco.agent-0.8.16-runtime.jar=destfile=/work/project/target/jacoco.exec
+[[1;34mINFO[m]
+[[1;34mINFO[m] [1m---------------------< [0;36morg.example.compiled:core[0;1m >----------------------[m
+[[1;34mINFO[m] [1mBuilding core 1.0-SNAPSHOT                                         [2/3][m
+[[1;34mINFO[m]   from core/pom.xml
+[[1;34mINFO[m] [1m--------------------------------[ jar ]---------------------------------[m
+[[1;34mINFO[m]
+[[1;34mINFO[m] [1m--- [0;32mjacoco:0.8.16:prepare-agent[m [1m(default)[m @ [36mcore[0;1m ---[m
+[[1;34mINFO[m] argLine set to -javaagent:/work/repository/org/jacoco/org.jacoco.agent/0.8.16/org.jacoco.agent-0.8.16-runtime.jar=destfile=/work/project/core/target/jacoco.exec
+[[1;34mINFO[m]
+[[1;34mINFO[m] [1m--- [0;32mresources:3.5.0:resources[m [1m(default-resources)[m @ [36mcore[0;1m ---[m
+[[1;34mINFO[m] skip non existing resourceDirectory /work/project/core/src/main/resources
+[[1;34mINFO[m]
+[[1;34mINFO[m] [1m--- [0;32mcompiler:3.15.0:compile[m [1m(default-compile)[m @ [36mcore[0;1m ---[m
+[[1;34mINFO[m] Recompiling the module because of [1mchanged source code[m.
+[[1;34mINFO[m] Compiling 3 source files with javac [debug release 17] to target/classes
+[[1;34mINFO[m] -------------------------------------------------------------
+[[1;31mERROR[m] COMPILATION ERROR :
+[[1;34mINFO[m] -------------------------------------------------------------
+[[1;31mERROR[m] /work/project/core/src/main/java/org/example/compiled/core/Broken.java:[6,32] cannot find symbol
+  symbol:   method subtract(int,int)
+  location: class org.example.compiled.core.Calculator
+[[1;34mINFO[m] 1 error
+[[1;34mINFO[m] -------------------------------------------------------------
+[[1;34mINFO[m] [1m------------------------------------------------------------------------[m
+[[1;34mINFO[m] [1mReactor Summary for compiled-parent 1.0-SNAPSHOT:[m
+[[1;34mINFO[m]
+[[1;34mINFO[m] compiled-parent .................................... [1;32mSUCCESS[m [  0.150 s]
+[[1;34mINFO[m] core ............................................... [1;31mFAILURE[m [  0.395 s]
+[[1;34mINFO[m] app ................................................ [1;33mSKIPPED[m
+[[1;34mINFO[m] [1m------------------------------------------------------------------------[m
+[[1;34mINFO[m] [1;31mBUILD FAILURE[m
+[[1;34mINFO[m] [1m------------------------------------------------------------------------[m
+[[1;34mINFO[m] Total time:  0.604 s
+[[1;34mINFO[m] Finished at: 2026-12-26T05:06:10+01:00
+[[1;34mINFO[m] [1m------------------------------------------------------------------------[m
+[[1;31mERROR[m] Failed to execute goal [32morg.apache.maven.plugins:maven-compiler-plugin:3.15.0:compile[m [1m(default-compile)[m on project [36mcore[m: [1;31mCompilation failure[m
+[[1;31mERROR[m] [1;31m/work/project/core/src/main/java/org/example/compiled/core/Broken.java:[6,32] cannot find symbol[m
+[[1;31mERROR[m] [1;31m  symbol:   method subtract(int,int)[m
+[[1;31mERROR[m] [1;31m  location: class org.example.compiled.core.Calculator[m
+[[1;31mERROR[m] [1;31m[m
+[[1;31mERROR[m] -> [1m[Help 1][m
+[[1;31mERROR[m]
+[[1;31mERROR[m] To see the full stack trace of the errors, re-run Maven with the [1m-e[m switch.
+[[1;31mERROR[m] Re-run Maven using the [1m-X[m switch to enable full debug logging.
+[[1;31mERROR[m]
+[[1;31mERROR[m] For more information about the errors and possible solutions, please read the following articles:
+[[1;31mERROR[m] [1m[Help 1][m http://cwiki.apache.org/confluence/display/MAVEN/MojoFailureException
+[[1;31mERROR[m]
+[[1;31mERROR[m] After correcting the problems, you can resume the build with the command
+[[1;31mERROR[m]   [1mmvn <args> -rf :core[m
