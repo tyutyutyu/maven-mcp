@@ -218,7 +218,8 @@ client's current working directory.
 The server exposes the following MCP tools:
 
 - `index_stats` – statistics for the request-scoped project index, including
-  [`skipped_classes`](#skipped-class-files).
+  [`skipped_classes`](#skipped-class-files) and
+  [`stale_reactor_outputs`](#changes-while-an-index-is-built).
 - `search_classes` – returns every containing JAR for a partial or fully
   qualified class name.
 - `search_jars` – searches JARs by coordinate, artifact, version, filename, or
@@ -621,6 +622,33 @@ How a change reaches the index:
 | A parent POM outside the project, `settings.xml`, `toolchains.xml`, a Maven installation's `conf`, an imported BOM, or a dependency re-resolved outside this server (for example a new SNAPSHOT) | not by the in-memory cache | Call `refresh_maven_project` (see [Explicit refresh](#explicit-refresh)). After a restart, the persistent cache checks most of these inputs before it reuses a classpath. Only the explicit refresh covers every case. |
 | Environment variables, `--jenv`, or the binary itself (an upgrade) | at process start only | Restart the host session or its MCP server. Configuration is read once, at startup. |
 
+#### Changes while an index is built
+
+A finished build is compared with the stamps taken before it. Two classes of
+change are handled differently. Each has its own limit of discarded builds per
+request, and the server waits 500 ms after a discarded build before it starts the next one.
+
+- **The project model or a classpath archive** changed: a POM or Maven
+  configuration file, a JAR or sources JAR (also one that a reactor module
+  built), or a Maven run or refresh that invalidated the project. The build is
+  discarded and its index is never published. After four such builds the request
+  fails with `the project changed repeatedly while its index was being built;
+  retry the request`.
+- **Only reactor class directories** changed, for example `target/classes` while
+  an IDE such as IntelliJ IDEA or Eclipse JDT compiles as you type. A request
+  has at most one such build discarded. When the next build it waits for, also
+  one that another request started, sees a change too, its index is published and
+  marked: `index_stats` reports `stale_reactor_outputs: true`, as do the
+  statistics of `refresh_maven_project` and `maven-mcp stats --json`.
+
+While `stale_reactor_outputs` is `true`, results for reactor class directories
+may be outdated or incomplete, so an empty result does not prove that a reactor
+class is absent. Results from classpath JARs are not affected. The next
+index-dependent request builds the index again, and the field is `false` once a
+build sees no change. With the persistent cache, unchanged JARs are restored from
+their stored records; without it, every rebuild reads the whole classpath again
+and runs Maven.
+
 Two workflows follow from this:
 
 - **Refresh.** `refresh_maven_project` brings one project up to date in a
@@ -861,7 +889,8 @@ the project:
     "unique_class_count": 18113,
     "artifact_count": 42,
     "skipped_classes": 0,
-    "skipped_oversized_classes": 0
+    "skipped_oversized_classes": 0,
+    "stale_reactor_outputs": false
   }
 }
 ```
@@ -1429,7 +1458,7 @@ human-readable text is not a stable interface. Parse the JSON instead:
           "index": {
             "jar_count": 41, "source_jar_count": 3, "class_count": 9120,
             "unique_class_count": 9050, "artifact_count": 41, "skipped_classes": 0,
-            "skipped_oversized_classes": 0
+            "skipped_oversized_classes": 0, "stale_reactor_outputs": false
           },
           "estimated_bytes": 3080192,
           "classpath_entries": 43,
@@ -1442,7 +1471,7 @@ human-readable text is not a stable interface. Parse the JSON instead:
           "index": {
             "jar_count": 0, "source_jar_count": 0, "class_count": 0,
             "unique_class_count": 0, "artifact_count": 0, "skipped_classes": 0,
-            "skipped_oversized_classes": 0
+            "skipped_oversized_classes": 0, "stale_reactor_outputs": false
           },
           "estimated_bytes": 0,
           "classpath_entries": null,

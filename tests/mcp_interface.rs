@@ -5,6 +5,10 @@ mod support;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::Result;
@@ -4457,8 +4461,12 @@ async fn the_documented_refresh_example_runs_and_reports_the_documented_fields()
             assert_eq!(&refreshed[field], value, "{field} in {refreshed}");
         }
     }
-    for (field, count) in refreshed["index"].as_object().expect("index statistics") {
-        assert!(count.is_u64(), "{field} must be a count: {refreshed}");
+    for (field, value) in refreshed["index"].as_object().expect("index statistics") {
+        if field == "stale_reactor_outputs" {
+            assert_eq!(value, &documented["index"][field], "{refreshed}");
+        } else {
+            assert!(value.is_u64(), "{field} must be a count: {refreshed}");
+        }
     }
     assert_eq!(refreshed["index"]["jar_count"], 1, "{refreshed}");
     assert_eq!(
@@ -6322,6 +6330,169 @@ async fn wait_for_path(path: &Path) -> Result<()> {
     })
     .await
     .map_err(|_| anyhow::anyhow!("{} did not appear", path.display()))
+}
+
+/// Repeats a write every 50 ms on its own thread until dropped, like an IDE that keeps
+/// compiling while the developer types.
+struct RepeatedWrite {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RepeatedWrite {
+    fn start(write: impl Fn() -> Result<()> + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                write().expect("the repeated write succeeds");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for RepeatedWrite {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A controlled project with `alpha` and a root `target/classes` on the classpath. The class
+/// directory is large enough that indexing it takes longer than the pause between two
+/// repeated writes, so every build sees at least one of them.
+async fn busy_reactor_project() -> Result<(TestServer, PathBuf)> {
+    let (server, project) = controlled_project().await?;
+    let classes = project.join("target/classes");
+    let busy = (0..4_000)
+        .map(|number| format!("org/example/Busy{number:04}"))
+        .collect::<Vec<_>>();
+    support::write_class_directory(&classes, &busy)?;
+    support::set_controlled_classpath(&project, &[repository_jar(&project, "alpha"), classes])?;
+    Ok((server, project))
+}
+
+#[tokio::test]
+async fn a_continuously_rewritten_class_directory_publishes_a_stale_index() -> Result<()> {
+    let (server, project) = busy_reactor_project().await?;
+    let class_file = project.join("target/classes/org/example/Busy0000.class");
+    let bytes = std::fs::read(&class_file)?;
+    let (client, _) = server
+        .connect_with_limits(&[("MAVEN_TIMEOUT_SECONDS", "30")])
+        .await?;
+    let arguments = json!({ "project_path": project.display().to_string() });
+
+    let writer = RepeatedWrite::start(move || Ok(std::fs::write(&class_file, &bytes)?));
+    let found = class_names(&client, &project, "Busy0001").await?;
+    assert_eq!(found, names(&["org.example.Busy0001"]));
+    assert_eq!(
+        support::controlled_classpath_runs(&project),
+        2,
+        "one retry, then the stale index is published"
+    );
+    let stats = call(&client, "index_stats", arguments.clone()).await?;
+    assert_eq!(stats["stale_reactor_outputs"], true, "{stats}");
+    drop(writer);
+
+    // The next request indexes the class directory again, now without concurrent writes.
+    let stats = call(&client, "index_stats", arguments).await?;
+    assert_eq!(stats["stale_reactor_outputs"], false, "{stats}");
+    assert_eq!(stats["class_count"], 4_001, "{stats}");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_joining_another_requests_build_still_converges() -> Result<()> {
+    let (server, project) = busy_reactor_project().await?;
+    let class_file = project.join("target/classes/org/example/Busy0000.class");
+    let bytes = std::fs::read(&class_file)?;
+    let (client, _, stderr) = server
+        .connect_with_stderr(&[
+            ("MAVEN_TIMEOUT_SECONDS", "30"),
+            ("RUST_LOG", "maven_mcp=debug"),
+        ])
+        .await?;
+    let (discarded, first_discard) = tokio::sync::oneshot::channel();
+    let diagnostics = tokio::spawn(async move {
+        let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(stderr));
+        let mut discarded = Some(discarded);
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("project index build stale; retrying")
+                && let Some(discarded) = discarded.take()
+            {
+                let _ = discarded.send(());
+            }
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    let writer = RepeatedWrite::start(move || Ok(std::fs::write(&class_file, &bytes)?));
+    let gate = project.join("gate");
+
+    // The second request starts a build while the first one waits after its discarded build;
+    // the gate holds that build until the first request has joined it.
+    let first = class_names(&client, &project, "Busy0001");
+    let second = async {
+        first_discard.await?;
+        std::fs::write(&gate, "")?;
+        let search = class_names(&client, &project, "Busy0002");
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            std::fs::remove_file(&gate)
+        };
+        let (found, released) = tokio::join!(search, release);
+        released?;
+        found
+    };
+    let (first, second) = tokio::join!(first, second);
+
+    assert_eq!(first?, names(&["org.example.Busy0001"]));
+    assert_eq!(second?, names(&["org.example.Busy0002"]));
+    assert_eq!(
+        support::controlled_classpath_runs(&project),
+        2,
+        "the shared second build serves both requests"
+    );
+    drop(writer);
+    client.cancel().await?;
+    diagnostics.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repository_jar_replaced_during_every_build_is_never_published() -> Result<()> {
+    let (server, project) = busy_reactor_project().await?;
+    let alpha = repository_jar(&project, "alpha");
+    let replacement = alpha.with_extension("replacement");
+    let (client, _) = server
+        .connect_with_limits(&[("MAVEN_TIMEOUT_SECONDS", "30")])
+        .await?;
+
+    let writer = RepeatedWrite::start(move || {
+        support::write_class_jar(&replacement, &class_list(&["org/t/AlphaTwo"]))?;
+        Ok(std::fs::rename(&replacement, &alpha)?)
+    });
+    let error = call_error(
+        &client,
+        "search_classes",
+        json!({ "project_path": project.display().to_string(), "query": "Alpha" }),
+    )
+    .await;
+    assert!(error.contains("the project changed repeatedly"), "{error}");
+    assert_eq!(support::controlled_classpath_runs(&project), 4);
+    drop(writer);
+
+    let found = class_names(&client, &project, "Alpha").await?;
+    assert_eq!(found, names(&["org.t.AlphaTwo"]));
+    client.cancel().await?;
+    Ok(())
 }
 
 #[tokio::test]

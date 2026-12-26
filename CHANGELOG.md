@@ -20,6 +20,14 @@ becomes the GitHub Release notes.
 
 ### Fixed
 
+- Index-backed tools no longer fail with `the project changed repeatedly` while
+  an IDE keeps rewriting a reactor class directory such as `target/classes`.
+  After one retry the index is published and marked with the new
+  `stale_reactor_outputs` statistics field (`index_stats`,
+  `refresh_maven_project`, `maven-mcp stats --json`), and the next request
+  builds it again. An index is still never published when a classpath JAR, a POM
+  or the Maven configuration changed during its build. A discarded build is now
+  repeated after 500 ms.
 - `search_source` no longer stops at the first sources JAR that exhausts the
   aggregate scan budget: every selected sources JAR gets a share of it, and unused
   budget passes to the others. Each result has a new `incomplete` field that says

@@ -3,7 +3,7 @@ use std::{
     env,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, Weak},
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use rmcp::{
@@ -44,8 +44,9 @@ use crate::project::{
     UnusableExecutable, canonical_project_root, recheck_project_root, resolve_trusted_path,
 };
 use crate::project_cache::{
-    BuildCell, BuildOutcome, BuildOwner, CacheLimits, FinishedBuild, IndexLookup, ProjectCache,
-    ProjectFingerprint, Publication, ReserveError, RunnerSnapshot,
+    ArtifactFingerprint, BuildCell, BuildChange, BuildOutcome, BuildOwner, CacheLimits,
+    FinishedBuild, IndexLookup, ProjectCache, ProjectFingerprint, Publication, ReserveError,
+    RunnerSnapshot,
 };
 use crate::runtime_stats::{RuntimeCacheStatus, RuntimeStatusPublisher};
 
@@ -64,8 +65,13 @@ use result_store::ResultStore;
 use tool_call::{CallOutcome, ToolCallTrace};
 use tracing::Instrument;
 
-/// Number of times one request retries after the project changed while its index was built.
+/// Builds one request waits for while the project model or a classpath archive keeps changing
+/// during them; after the last one the request fails. Changes of reactor class directories
+/// alone discard at most one build a request waits for: the next one, also one that another
+/// request started, is published with stale reactor outputs.
 const MAX_INDEX_BUILD_ATTEMPTS: usize = 4;
+/// Pause after a discarded build, so that a running compiler or copy can finish.
+const BUILD_SETTLE_WAIT: Duration = Duration::from_millis(500);
 /// Runner entries retained per allowed project index; runners carry the last focused-test
 /// state, so they outlive their indexes.
 const RUNNERS_PER_INDEX: usize = 4;
@@ -950,7 +956,9 @@ impl MavenMcpServer {
     }
 
     async fn index_for(&self, project_path: &str) -> Result<Arc<MavenIndex>, ErrorData> {
-        for _ in 0..MAX_INDEX_BUILD_ATTEMPTS {
+        let mut input_changes = 0;
+        let mut class_directories_changed = false;
+        while input_changes < MAX_INDEX_BUILD_ATTEMPTS {
             let (root, snapshot) =
                 self.project_runner(project_path)
                     .map_err(|failure| match failure {
@@ -963,9 +971,14 @@ impl MavenMcpServer {
                                 &self.config.execution,
                             ),
                     })?;
-            let lookup = self
-                .lock_projects()?
-                .lookup_index(&root, &snapshot.fingerprint);
+            let lookup = {
+                let mut projects = self.lock_projects()?;
+                let lookup = projects.lookup_index(&root, &snapshot.fingerprint);
+                if class_directories_changed {
+                    projects.accept_stale_outputs(&root);
+                }
+                lookup
+            };
             match lookup {
                 IndexLookup::Cached { entry, generation } => {
                     // Validation stats every stamped artifact and class-directory file: it
@@ -1017,8 +1030,15 @@ impl MavenMcpServer {
                     match outcome {
                         BuildOutcome::Built(index) => return Ok(index),
                         BuildOutcome::Failed(error) => return Err(error),
-                        BuildOutcome::Stale => {
-                            tracing::debug!(generation, "project index build stale; retrying");
+                        BuildOutcome::Stale(change) => {
+                            match change {
+                                BuildChange::Inputs => input_changes += 1,
+                                BuildChange::ClassDirectories => class_directories_changed = true,
+                            }
+                            if input_changes < MAX_INDEX_BUILD_ATTEMPTS {
+                                tracing::debug!(generation, "project index build stale; retrying");
+                                tokio::time::sleep(BUILD_SETTLE_WAIT).await;
+                            }
                         }
                     }
                 }
@@ -1049,7 +1069,7 @@ impl MavenMcpServer {
         // A published build logs its own figures in `try_build_index`.
         let unbuilt = match &outcome {
             BuildOutcome::Built(_) => None,
-            BuildOutcome::Stale => Some("stale"),
+            BuildOutcome::Stale(_) => Some("stale"),
             BuildOutcome::Failed(error) if error.code == ErrorCode::INVALID_PARAMS => {
                 Some("invalid_params")
             }
@@ -1235,7 +1255,9 @@ impl MavenMcpServer {
     }
 
     /// `ownership` moves into every blocking job of the build, so it is released only when the
-    /// build's blocking work has stopped, even after the request was cancelled.
+    /// build's blocking work has stopped, even after the request was cancelled. When only
+    /// reactor class directories changed during the build, the index is discarded unless a
+    /// waiting request accepts it marked as stale.
     async fn try_build_index(
         &self,
         root: &Path,
@@ -1284,7 +1306,7 @@ impl MavenMcpServer {
                     modules: &stamped_modules,
                 };
                 let artifacts =
-                    ProjectFingerprint::capture_trees(stamped_paths.iter().flat_map(|path| {
+                    ArtifactFingerprint::capture_trees(stamped_paths.iter().flat_map(|path| {
                         [path.clone()]
                             .into_iter()
                             .chain(crate::index::source_jar_stamp_paths(
@@ -1318,7 +1340,7 @@ impl MavenMcpServer {
             // nearly full budget slows a build down instead of rejecting it.
             match projects.reserve(root, generation, artifacts.file_bytes()) {
                 Ok(reservation) => (reservation, projects.reserve_spare(&worker_bytes)),
-                Err(ReserveError::Stale) => return BuildOutcome::Stale,
+                Err(ReserveError::Stale) => return BuildOutcome::Stale(BuildChange::Inputs),
                 Err(ReserveError::OverBudget { needed, limit }) => {
                     return BuildOutcome::Failed(ErrorData::invalid_params(
                         format!(
@@ -1369,22 +1391,26 @@ impl MavenMcpServer {
                 // The workers have ended, and their buffers with them.
                 drop(worker_reservation);
                 // Files that changed while Maven and the indexer ran describe a different project.
-                let changed = !fingerprint.is_current() || !artifacts.is_current();
+                // The inputs are checked last: walking the class directories takes long, and
+                // an archive replaced during that walk must not be missed.
+                let classes_changed = !artifacts.class_directories_are_current();
+                let inputs_changed = !fingerprint.is_current() || !artifacts.archives_are_current();
                 let contended = reader.is_some_and(|reader| reader.skips_persistence());
                 (
                     scoped,
                     contended,
-                    changed,
+                    (inputs_changed, classes_changed),
                     artifacts,
                     reservation,
                     ownership,
                 )
             })
             .await;
-        let (scoped, contended, changed, artifacts, reservation, _ownership) = match built {
-            Ok(built) => built,
-            Err(error) => return BuildOutcome::Failed(error),
-        };
+        let (scoped, contended, (inputs_changed, classes_changed), artifacts, reservation, _lock) =
+            match built {
+                Ok(built) => built,
+                Err(error) => return BuildOutcome::Failed(error),
+            };
         let scoped = match scoped {
             Ok(scoped) => scoped,
             Err(error) => {
@@ -1398,7 +1424,11 @@ impl MavenMcpServer {
                 &self.config.execution,
             ));
         }
-        let index = Arc::new(scoped.index);
+        let mut index = scoped.index;
+        if classes_changed {
+            index.mark_stale_reactor_outputs();
+        }
+        let index = Arc::new(index);
         let publication = {
             let Ok(mut projects) = self.lock_projects() else {
                 return BuildOutcome::Failed(ErrorData::internal_error(
@@ -1406,9 +1436,16 @@ impl MavenMcpServer {
                     None,
                 ));
             };
-            if changed {
+            if inputs_changed
+                || (classes_changed && !projects.accepts_stale_outputs(root, generation))
+            {
+                let change = if inputs_changed || !projects.is_current(root, generation) {
+                    BuildChange::Inputs
+                } else {
+                    BuildChange::ClassDirectories
+                };
                 projects.invalidate_generation(root, generation);
-                return BuildOutcome::Stale;
+                return BuildOutcome::Stale(change);
             }
             if self.index_cache.is_some() {
                 projects.record_persisted_use(
@@ -1446,7 +1483,7 @@ impl MavenMcpServer {
             publication
         };
         match publication {
-            Publication::Stale => BuildOutcome::Stale,
+            Publication::Stale => BuildOutcome::Stale(BuildChange::Inputs),
             Publication::Retained | Publication::Uncached => {
                 if !(classpath.skip_persistence || contended) {
                     self.persist_build(PersistedBuild {
