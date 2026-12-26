@@ -8869,6 +8869,8 @@ async fn every_compiled_corpus_class_is_listed_described_and_linked() -> Result<
     assert_eq!(stats["jar_count"], 5, "{stats}");
     assert_eq!(stats["class_count"], 17 + 21 + 22 + 22 + 5, "{stats}");
     assert_eq!(stats["skipped_classes"], 0, "{stats}");
+    assert_eq!(stats["duplicate_entries"], 0, "{stats}");
+    assert_eq!(stats["unaddressable_entries"], 0, "{stats}");
 
     let jars = [(8, 52), (17, 61), (21, 65), (25, 69)]
         .map(|(release, major)| {

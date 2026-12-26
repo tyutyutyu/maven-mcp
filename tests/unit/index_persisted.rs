@@ -14,7 +14,7 @@ use crate::index::{
     tests::{
         LimitedMemory, MULTI_RELEASE_MANIFEST, build_with_workers, hierarchy_class,
         module_info_class, referencing_class, remaining, source_file_class, write_class_directory,
-        write_jar, write_module_pom,
+        write_jar, write_module_pom, write_raw_jar,
     },
 };
 
@@ -479,6 +479,28 @@ fn a_reused_record_keeps_its_skipped_oversized_class_count() {
     assert!(reused.records.reused.contains(&project.classpath[1]));
     assert_eq!(fresh.index.stats().skipped_oversized_classes, 1);
     assert_eq!(reused.index.stats().skipped_oversized_classes, 1);
+}
+
+#[test]
+fn a_reused_record_keeps_its_replaced_entry_count() {
+    let project = Project::new();
+    write_raw_jar(
+        &project.classpath[1],
+        &[
+            (b"config/app.conf", b"first"),
+            (b"config/app.conf", b"last"),
+        ],
+    );
+    settle(&project.root);
+    let records = MemoryRecords::default();
+
+    let fresh = project.build(Some(&records), 1024);
+    records.store(&fresh);
+    let reused = project.build(Some(&records), 1024);
+
+    assert!(reused.records.reused.contains(&project.classpath[1]));
+    assert_eq!(fresh.index.stats().duplicate_entries, 1);
+    assert_eq!(reused.index.stats().duplicate_entries, 1);
 }
 
 #[test]

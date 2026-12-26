@@ -17,8 +17,9 @@ use super::{ArchiveBudget, bounded_read::ArchiveLimit};
 
 pub(super) const MAX_CENTRAL_DIRECTORY_BYTES: u64 = 67_108_864;
 
-/// The end of the file that is searched for the end of central directory record.
-pub(super) const TAIL_BYTES: u64 = 65_557;
+/// The end of the file that is searched for the end of central directory record: the window
+/// of the pinned `zip` reader on 64-bit targets, so both tolerate the same trailing data.
+pub(super) const TAIL_BYTES: u64 = 65_572;
 
 /// The fixed part of one central directory header.
 pub(super) const CENTRAL_HEADER_BYTES: u64 = 46;
@@ -48,8 +49,20 @@ pub(super) struct ArchiveFile {
     position: u64,
     /// Disjoint parts in offset order.
     loaded: Vec<Segment>,
+    preflighted: Option<CheckedDirectory>,
     #[cfg(test)]
     path: PathBuf,
+}
+
+/// The central directory that the preflight bounded.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CheckedDirectory {
+    /// Its offset in the file.
+    pub(super) start: u64,
+    /// All its entries.
+    pub(super) entries: usize,
+    /// The entries that are not directories.
+    pub(super) files: usize,
 }
 
 impl ArchiveFile {
@@ -61,9 +74,15 @@ impl ArchiveFile {
             length,
             position: 0,
             loaded: Vec::new(),
+            preflighted: None,
             #[cfg(test)]
             path: path.to_owned(),
         })
+    }
+
+    /// What the preflight checked; `None` for a file opened without it.
+    pub(super) fn preflighted(&self) -> Option<CheckedDirectory> {
+        self.preflighted
     }
 
     /// Reads `start..end`, which must not overlap a loaded part, and keeps it.
@@ -166,14 +185,7 @@ pub(super) fn preflight_archive(
     let tail_start = length - length.min(TAIL_BYTES);
     file.load(tail_start, length)?;
     let tail = &file.loaded[0].bytes;
-    let end = (0..tail.len().saturating_sub(21))
-        .rev()
-        .find(|&i| {
-            tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06]
-                && i + 22 + usize::from(u16::from_le_bytes([tail[i + 20], tail[i + 21]]))
-                    == tail.len()
-        })
-        .context("ZIP end of central directory missing")?;
+    let end = find_end_record(tail).context("ZIP end of central directory missing")?;
     let u16_at = |i| u16::from_le_bytes([tail[i], tail[i + 1]]);
     let u32_at = |i| u32::from_le_bytes([tail[i], tail[i + 1], tail[i + 2], tail[i + 3]]);
     if u16_at(end + 4) != 0 || u16_at(end + 6) != 0 {
@@ -225,7 +237,7 @@ pub(super) fn preflight_archive(
         file.load(start, central_end.min(tail_start))?;
     }
     file.seek(SeekFrom::Start(start))?;
-    let (mut consumed, mut entries) = (0u64, 0usize);
+    let (mut consumed, mut entries, mut files) = (0u64, 0usize, 0usize);
     let mut name = Vec::new();
     while consumed < size {
         if entries.is_multiple_of(ENTRIES_PER_CHECKPOINT) {
@@ -251,6 +263,7 @@ pub(super) fn preflight_archive(
         name.resize(names, 0);
         file.read_exact(&mut name)?;
         budget.reserve(path, &name)?;
+        files += usize::from(!matches!(name.last(), Some(b'/' | b'\\')));
         let variable_bytes = names + field(30) + field(32);
         consumed += CENTRAL_HEADER_BYTES + variable_bytes as u64;
         if consumed > size {
@@ -261,5 +274,26 @@ pub(super) fn preflight_archive(
     if entries as u64 != count {
         bail!("central directory entry count mismatch");
     }
+    file.preflighted = Some(CheckedDirectory {
+        start,
+        entries,
+        files,
+    });
     Ok(file)
+}
+
+/// The position of the end of central directory record in `tail`, the end of the file: the
+/// last one whose comment ends the file, else the last one followed by other data, which a
+/// ZIP reader tolerates.
+fn find_end_record(tail: &[u8]) -> Option<usize> {
+    let records = || {
+        (0..tail.len().saturating_sub(21))
+            .rev()
+            .filter(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])
+    };
+    let comment_end =
+        |i: usize| i + 22 + usize::from(u16::from_le_bytes([tail[i + 20], tail[i + 21]]));
+    records()
+        .find(|&i| comment_end(i) == tail.len())
+        .or_else(|| records().find(|&i| comment_end(i) < tail.len()))
 }
