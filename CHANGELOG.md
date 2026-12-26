@@ -17,9 +17,22 @@ becomes the GitHub Release notes.
   the same token formats.
 - Maven output that is cut to its end no longer starts within a line, which could
   show a secret value whose key was cut off.
+- After a private-key begin marker, a line that starts like key material is
+  redacted completely, so no end of such a line remains.
+- Text that is attached to a secret value, such as to its closing quote, is
+  redacted with the value, also when it follows a delimiter as in
+  `password="a",user=b` or a `<redacted>` placeholder as in
+  `password=<redacted>;secret`.
 
 ### Fixed
 
+- A damaged class file on which the classfile parser stops, such as one with a
+  descriptor that is not UTF-8, is skipped and counted in `skipped_classes`
+  instead of failing every request that needs the index.
+- Redacting already redacted text no longer changes it: the delimiter after a
+  redacted value and the URL of an XML element stay intact.
+- `get_declaration_source` no longer reports an `end_line` past the last line for
+  a truncated source that ends inside a text block or raw string.
 - A timestamped SNAPSHOT file such as `foo-1.0-20240101.123456-1.jar` in the
   `1.0-SNAPSHOT` directory is indexed under `1.0-SNAPSHOT`, instead of failing
   the request as not being in the Maven repository layout.

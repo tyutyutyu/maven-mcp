@@ -448,3 +448,7 @@ fn deferred_result_schema() -> Value {
 #[cfg(test)]
 #[path = "../../tests/unit/server_response_limit.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/server_response_limit_properties.rs"]
+mod property_tests;

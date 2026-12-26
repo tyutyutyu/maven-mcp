@@ -45,6 +45,8 @@ agent-specific development rules.
   ZIP reader that selected another central directory than the preflight checked.
 - `src/index/index_workers.rs`: the bounded threads of one index build, with results
   in item order.
+- `src/index/fuzzing.rs`: the entry points of the fuzz targets, built only with the
+  `fuzzing` Cargo feature; see "Fuzzing".
 - `src/index/memory.rs`: the size estimate of the index, the upper bound of an artifact
   before it is read, and the claims a build makes on the memory budget of its caller.
   Change the estimate together with the containers it models; `tests/index_memory.rs`
@@ -106,6 +108,9 @@ agent-specific development rules.
   newer, optionally `kotlinc`) after changing a source; CI never compiles it.
 - `tests/unit/`: unit test modules loaded through `#[cfg(test)]` and `#[path]`
   from their production modules; test bodies stay outside the coverage denominator.
+  The `*_properties.rs` modules hold the property tests.
+- `fuzz/`: the `cargo-fuzz` crate with its own workspace and `Cargo.lock`; see
+  "Fuzzing".
 - `tests/mcp_interface.rs`: integration contract for the public MCP tool catalog
   and error semantics.
 - `tests/mcp_repository_tools.rs`: STDIO happy path and error or boundary cases of
@@ -401,6 +406,13 @@ cargo test --test mcp_repository_tools --locked
 cargo test --test mcp_scenarios --locked
 ```
 
+`cargo test --lib --locked` includes the property tests (`proptest`) of the
+declaration-source lexer and descriptor matching, redaction and result paging.
+Each property runs a small, bounded number of random cases; set
+`PROPTEST_CASES` (for example `PROPTEST_CASES=100000`, best with `--release`)
+after changing one of these parsers. No regression seed file is written: keep a
+counterexample as an ordinary example test.
+
 The real Maven smoke is opt-in and needs a JDK 17, 21 or 25 and network access
 for its first run:
 
@@ -433,6 +445,41 @@ missing tool fails the gate. Reports
 are in `target/coverage/` (`html/index.html`, `summary.json`). The
 integration, lifecycle, scenario, and snapshot targets all start the production
 binary through a real child-process STDIO MCP client.
+
+### Fuzzing
+
+The archive and classfile parsers have `cargo-fuzz` targets in `fuzz/`. They are
+run on demand, not by the gate or CI, and need a nightly toolchain
+(`rustup toolchain install nightly`) and
+`cargo install cargo-fuzz --version 0.13.2 --locked`:
+
+```bash
+task dev:fuzz TARGET=preflight_archive -- -max_total_time=60
+```
+
+| Target | Input | Runs |
+| --- | --- | --- |
+| `preflight_archive` | JAR bytes | the central directory preflight |
+| `read_jar_index` | JAR bytes | the preflight and the entry index |
+| `collect_jar_facts` | JAR or class file bytes | the index facts of the classes and provider descriptors |
+| `describe_class` | JAR or class file bytes | the class descriptions of an API comparison |
+
+The seed corpus is `tests/fixtures/classfiles/jars` and `compiled`; new inputs
+collect in `fuzz/corpus/<target>` and findings in `fuzz/artifacts/<target>`, both
+ignored by Git. Reproduce a finding with
+`cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<file>` (prefix
+`ASAN_OPTIONS=detect_leaks=0` for the two classfile targets), then keep it as a
+unit test. The entry points are `src/index/fuzzing.rs`; `cargo clippy
+--all-features` compiles them in the gate.
+
+Two known defects of `cafebabe` 0.9.0 shape the classfile targets:
+
+- It panics on some damaged class files. `parse_class` and the constant pool
+  iteration in `collect_jar_facts` turn that into a skipped class, and the targets
+  let those panics unwind. A finding that reports "panic in a function that cannot
+  unwind" is such a panic outside both places.
+- Constant pool entries that refer to each other leak a few hundred bytes per
+  parse, so `task dev:fuzz` turns leak detection off for these two targets.
 
 Test modification rules:
 

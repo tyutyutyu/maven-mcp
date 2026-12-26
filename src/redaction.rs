@@ -1,8 +1,9 @@
 //! Shared credential redaction for Maven output, structured diagnostics and MCP errors.
 //!
 //! Every pattern matches the original UTF-8 text through `regex`, so replacement ranges are
-//! always character boundaries and arbitrary Unicode input cannot panic. Replacements never
-//! match again, so redacting already redacted text is a no-op that counts nothing.
+//! always character boundaries and arbitrary Unicode input cannot panic. The key and flag
+//! forms are applied until nothing is left to replace, so redacting already redacted text is a
+//! no-op that counts nothing.
 //!
 //! The module also replaces local paths with placeholders, only at path-component boundaries.
 
@@ -28,7 +29,18 @@ const SENSITIVE_NAME_PARTS: [&str; 10] = [
 
 const SENSITIVE_KEY: &str = r"[\w.-]*(?:password|passwd|passphrase|secret|token|credentials?|api[_-]?key|access[_-]?key|private[_-]?key)[\w.-]*";
 
-const QUOTED_VALUE: &str = r#""(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?"#;
+// A quoted value. A quoted part that follows it without a delimiter, as in `"a""b"` or
+// `"a"token="b"`, belongs to it, as a shell would read it. Such a part starts with neither
+// whitespace nor a delimiter, which tells it apart from an enclosing quote that closes.
+const QUOTED_VALUE: &str = concat!(
+    r#"(?:"(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?)"#,
+    r#"(?:[^\s,;.:&|/?)\]}\\<>"'`]*"#,
+    r#"(?:"(?:[^\s,;.:&|/?)\]}\\<>"'`](?:[^"\\\r\n]|\\.)*)?""#,
+    r#"|'(?:[^\s,;.:&|/?)\]}\\<>"'`](?:[^'\\\r\n]|\\.)*)?'))*"#,
+);
+// Characters that can follow a masked value without belonging to it, as in JSON or XML. A
+// placeholder with any other text up to the next whitespace is redacted with that text.
+const VALUE_DELIMITERS: &str = ",;.:&|/?)]}\\<>\"'`";
 // A value of a space-separated command-line flag. A following short or long flag is not a value.
 const FLAG_VALUE: &str = r#"<[^>\r\n]*>?\S*|[^\s"'<-]\S*|-[^\s-]\S+"#;
 const PEM_LABEL: &str = r"[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?";
@@ -46,7 +58,9 @@ static PEM_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
 static PEM_OPEN_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
     // A line break, raw or escaped as in JSON, and an optional Maven log level.
     const LINE: &str = r"(?:\r?\n|(?:\\r)?\\n)[ \t]*(?:\[[A-Z]+\][ \t]+)?";
-    const KEY_LINE: &str = r"(?:(?:Proc-Type|DEK-Info|Version|Comment):[^\r\n\\]*|[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/=]+\z)";
+    // A line that starts like key material is hidden completely: part of it would otherwise
+    // remain, such as the end of a value after a key whose name was taken for base64.
+    const KEY_LINE: &str = r"(?:(?:Proc-Type|DEK-Info|Version|Comment):[^\r\n\\]*|[A-Za-z0-9+/=]{16,}[^\r\n\\]*|[A-Za-z0-9+/=]+\z)";
     Regex::new(&format!(
         r"-----BEGIN {PEM_LABEL}-----(?:(?:{LINE})+{KEY_LINE})*"
     ))
@@ -104,11 +118,12 @@ static XML_ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
 // `key=value`, `key = value`, `key: value` and quoted `"key":"value"`. A colon directly
 // followed by an unquoted word is not a separator, so `PasswordTest.checks:42` stays intact.
 // Quoted values honour backslash escapes; unquoted values run through the next whitespace,
-// because punctuation such as `;`, `,` or `&` can be part of the secret.
+// because punctuation such as `;`, `,` or `&` can be part of the secret. After a colon without
+// a space, only a quoted value or a placeholder with attached text is a value.
 static KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     const VALUE: &str = r"<[^>\r\n]*>?\S*|\S+";
     Regex::new(&format!(
-        r#"(?i)({SENSITIVE_KEY}["']?(?:[ \t]*=[ \t]*|[ \t]*:[ \t]+))({QUOTED_VALUE}|{VALUE})|({SENSITIVE_KEY}["']?[ \t]*:)({QUOTED_VALUE})"#
+        r#"(?i)({SENSITIVE_KEY}["']?(?:[ \t]*=[ \t]*|[ \t]*:[ \t]+))({QUOTED_VALUE}|{VALUE})|({SENSITIVE_KEY}["']?[ \t]*:)({QUOTED_VALUE}|<redacted>[^\s,;.:&|/?)\]}}\\<>"'`]+)"#
     ))
     .expect("constant sensitive key-value expression")
 });
@@ -147,24 +162,17 @@ pub fn redact_sensitive_values(text: &str) -> (String, usize) {
         format!("{}{REDACTED}", &captures[1])
     });
     let text = XML_ELEMENT.replace_all(&text, |captures: &Captures| {
+        // `://<credentials>@` is what an earlier pass left of URL user information, not an
+        // opening tag.
+        let start = captures.get_match().start();
+        let after_name = captures[0].strip_prefix(CREDENTIALS);
+        if after_name.is_some_and(|rest| rest.starts_with('@')) && text[..start].ends_with("://") {
+            return captures[0].to_owned();
+        }
         count += 1;
         format!("<{}>{REDACTED}</", &captures[1])
     });
-    let text = KEY_VALUE.replace_all(&text, |captures: &Captures| {
-        let (key, value) = match (captures.get(1), captures.get(2)) {
-            (Some(key), Some(value)) => (key, value.as_str()),
-            _ => (captures.get(3).expect("key group"), &captures[4]),
-        };
-        let before = &text[..key.start()];
-        masked(captures, key.as_str(), value, before, &mut count)
-    });
-    // After the key forms, so that a flag cannot take the key of a following value.
-    let text = SECRET_FLAG.replace_all(&text, |captures: &Captures| {
-        let value = captures.get(2).expect("value group");
-        let before = &text[..value.start()];
-        masked(captures, &captures[1], value.as_str(), before, &mut count)
-    });
-    let text = redact_short_password_flags(&text, &mut count);
+    let text = redact_keyed_values(&text, &mut count);
     let text = WEBHOOK_URL.replace_all(&text, |captures: &Captures| {
         count += 1;
         format!("{}{REDACTED}", &captures[1])
@@ -177,7 +185,35 @@ pub fn redact_sensitive_values(text: &str) -> (String, usize) {
         count += 1;
         REDACTED
     });
-    (text.into_owned(), count)
+    // A placeholder can be left with text attached to it, such as after `"a"b` or a token
+    // behind `password:`. Another redaction would take both for a value, so they are redacted
+    // now, as part of a replacement that is already counted.
+    let mut text = text.into_owned();
+    let mut attached = count;
+    while attached > 0 {
+        attached = 0;
+        text = redact_keyed_values(&text, &mut attached);
+    }
+    (text, count)
+}
+
+/// Redacts the values of sensitive keys and command-line flags.
+fn redact_keyed_values(text: &str, count: &mut usize) -> String {
+    let text = KEY_VALUE.replace_all(text, |captures: &Captures| {
+        let (key, value) = match (captures.get(1), captures.get(2)) {
+            (Some(key), Some(value)) => (key, value.as_str()),
+            _ => (captures.get(3).expect("key group"), &captures[4]),
+        };
+        let before = &text[..key.start()];
+        masked(captures, key.as_str(), value, before, count)
+    });
+    // After the key forms, so that a flag cannot take the key of a following value.
+    let text = SECRET_FLAG.replace_all(&text, |captures: &Captures| {
+        let value = captures.get(2).expect("value group");
+        let before = &text[..value.start()];
+        masked(captures, &captures[1], value.as_str(), before, count)
+    });
+    redact_short_password_flags(&text, count)
 }
 
 /// Redacts the value of every `-p` that follows a password flag on the same line.
@@ -205,7 +241,11 @@ fn redact_short_password_flags(text: &str, count: &mut usize) -> String {
 fn masked(captures: &Captures, key: &str, value: &str, before: &str, count: &mut usize) -> String {
     let closing = closing_brackets(before, value);
     let secret = &value[..value.len() - closing.len()];
-    if secret.is_empty() || secret == REDACTED {
+    let is_masked = secret.strip_prefix(REDACTED).is_some_and(|rest| {
+        rest.chars()
+            .all(|character| VALUE_DELIMITERS.contains(character))
+    });
+    if secret.is_empty() || is_masked {
         return captures[0].to_owned();
     }
     *count += 1;
@@ -361,3 +401,7 @@ pub fn redact_properties(properties: BTreeMap<String, String>) -> BTreeMap<Strin
 #[cfg(test)]
 #[path = "../tests/unit/redaction.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/redaction_properties.rs"]
+mod property_tests;

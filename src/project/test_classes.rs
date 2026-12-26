@@ -14,13 +14,13 @@ use std::{
 };
 
 use anyhow::Result;
-use cafebabe::{ClassAccessFlags, ParseOptions};
+use cafebabe::ClassAccessFlags;
 use schemars::JsonSchema;
 use serde::Serialize;
 use walkdir::WalkDir;
 
 use super::report_files::unlinked;
-use crate::index::{annotation_names, directory_entry_path};
+use crate::index::{annotation_names, directory_entry_path, parse_class};
 
 const TEST_CLASS_DIRECTORY: &str = "target/test-classes";
 const MAIN_CLASS_DIRECTORY: &str = "target/classes";
@@ -376,9 +376,7 @@ struct ClassFacts {
 
 impl ClassFacts {
     fn parse(bytes: &[u8]) -> Option<Self> {
-        let mut options = ParseOptions::default();
-        options.parse_bytecode(false);
-        let parsed = cafebabe::parse_class_with_options(bytes, &options).ok()?;
+        let parsed = parse_class(bytes).ok()?;
         Some(Self {
             concrete: !parsed
                 .access_flags

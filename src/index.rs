@@ -1,10 +1,12 @@
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
     fs::{self, File},
     io::Read,
     mem::size_of,
     num::NonZeroU32,
     os::unix::ffi::OsStrExt,
+    panic::AssertUnwindSafe,
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -14,7 +16,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use cafebabe::{
-    ClassAccessFlags, FieldAccessFlags, MethodAccessFlags, ParseOptions,
+    ClassAccessFlags, ClassFile, FieldAccessFlags, MethodAccessFlags, ParseOptions,
     attributes::{
         Annotation, AttributeData, AttributeInfo, InnerClassAccessFlags, InnerClassEntry,
     },
@@ -31,6 +33,9 @@ mod archive_scan;
 mod bounded_read;
 mod declaration_source;
 mod entry_names;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 mod index_workers;
 mod memory;
 mod persisted;
@@ -3423,6 +3428,37 @@ const SIZE_LIMIT: &str = "size_limit";
 /// Why one class file contributes no facts, as a stable `error_kind` category.
 type SkippedClass = &'static str;
 
+thread_local! {
+    static IN_CLASS_PARSER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread runs the classfile parser, whose panics are caught and reported as a
+/// damaged class file. The panic hook of the server asks, so that they log no internal panic.
+#[doc(hidden)]
+pub fn in_class_parser() -> bool {
+    IN_CLASS_PARSER.get()
+}
+
+/// Runs a step of the classfile parser and catches its panic. Only parser code belongs in
+/// `step`, because the panic is not logged.
+fn catch_parser_panic<T>(step: impl FnOnce() -> T) -> Option<T> {
+    IN_CLASS_PARSER.set(true);
+    let result = std::panic::catch_unwind(AssertUnwindSafe(step));
+    IN_CLASS_PARSER.set(false);
+    result.ok()
+}
+
+/// Parses a class file without its bytecode. `cafebabe` panics instead of failing on some
+/// damaged class files, such as one with a descriptor that is no UTF-8; that is a parse error
+/// like any other, so one class cannot fail an index build.
+pub(crate) fn parse_class(bytes: &[u8]) -> Result<ClassFile<'_>> {
+    let mut options = ParseOptions::default();
+    options.parse_bytecode(false);
+    catch_parser_panic(|| cafebabe::parse_class_with_options(bytes, &options))
+        .context("the classfile parser stopped on a damaged class file")?
+        .map_err(Into::into)
+}
+
 /// The outer error is a resource limit, which fails the whole build; the inner one only skips
 /// the class file.
 fn read_class_bytes(
@@ -3494,22 +3530,30 @@ fn collect_jar_facts(
                 continue;
             }
         };
-        let mut options = ParseOptions::default();
-        options.parse_bytecode(false);
-        let Ok(parsed) = cafebabe::parse_class_with_options(&bytes, &options) else {
+        let Ok(parsed) = parse_class(&bytes) else {
             skipped_classes += 1;
             first_skip.get_or_insert("class_format");
             continue;
         };
         let source_class_name = binary_name(&parsed.this_class);
-        let source_class = strings.intern(&source_class_name);
         if source_class_name == "module-info" {
+            strings.intern(&source_class_name);
             let other = fact_bytes + strings.held_bytes();
             collect_module_providers(&parsed.attributes, entry_path, &mut |provider| {
                 claim.cover_facts((other + providers.insert(provider)) as u64)
             })?;
             continue;
         }
+        // Constant pool items are converted only while they are iterated, which can panic
+        // like the parser (see `parse_class`). They are collected before anything of the class
+        // is interned: a skipped class leaves no string that the memory claim would not cover.
+        let Some(items) = catch_parser_panic(|| parsed.constantpool_iter().collect::<Vec<_>>())
+        else {
+            skipped_classes += 1;
+            first_skip.get_or_insert("class_format");
+            continue;
+        };
+        let source_class = strings.intern(&source_class_name);
         let mut parents = Vec::new();
         if let Some(super_class) = &parsed.super_class {
             parents.push(IndexedTypeParent {
@@ -3525,12 +3569,10 @@ fn collect_jar_facts(
         }
         parents.sort_unstable();
         parents.dedup();
-        let mut references = Vec::new();
-        for item in parsed.constantpool_iter() {
-            if let Some(reference) = indexed_reference(&source_class_name, item, &mut strings) {
-                references.push(reference);
-            }
-        }
+        let mut references = items
+            .into_iter()
+            .filter_map(|item| indexed_reference(&source_class_name, item, &mut strings))
+            .collect::<Vec<_>>();
         references.sort_unstable();
         references.dedup();
         let source_file = source_file_name(&parsed.attributes).map(|name| strings.intern(name));
@@ -4779,10 +4821,8 @@ fn declaration_candidates(
     if bytes.len() > max_bytes {
         bail!("class entry exceeds configured MAX_SOURCE_BYTES limit");
     }
-    let mut options = ParseOptions::default();
-    options.parse_bytecode(false);
-    let parsed = cafebabe::parse_class_with_options(&bytes, &options)
-        .with_context(|| format!("cannot parse classfile for {class_name}"))?;
+    let parsed =
+        parse_class(&bytes).with_context(|| format!("cannot parse classfile for {class_name}"))?;
     let simple_class_name = class_name.rsplit(['.', '$']).next().unwrap_or(class_name);
     let mut candidates = Vec::new();
     candidates.extend(
@@ -4913,10 +4953,8 @@ fn read_class_description_from(
         bail!("class entry exceeds configured MAX_SOURCE_BYTES limit");
     }
 
-    let mut options = ParseOptions::default();
-    options.parse_bytecode(false);
-    let parsed = cafebabe::parse_class_with_options(&bytes, &options)
-        .with_context(|| format!("cannot parse classfile for {class_name}"))?;
+    let parsed =
+        parse_class(&bytes).with_context(|| format!("cannot parse classfile for {class_name}"))?;
 
     let mut interfaces = parsed
         .interfaces

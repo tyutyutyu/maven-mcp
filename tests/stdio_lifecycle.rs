@@ -19,6 +19,7 @@ use rmcp::model::CallToolRequestParams;
 use support::{
     TestServer,
     debug_log::{self, StderrLog},
+    write_jar,
 };
 
 #[tokio::test]
@@ -1707,10 +1708,45 @@ async fn skipped_archive_warnings_carry_a_reason_but_no_archive_or_path() -> Res
     Ok(())
 }
 
+/// A class with a name-and-type constant whose descriptor is no UTF-8, on which `cafebabe`
+/// panics: while it parses when `EnclosingMethod` names the constant, else only while the
+/// constant pool is iterated.
+fn class_that_stops_the_parser(enclosing_method: bool) -> Vec<u8> {
+    let name = b"org/corpus/Damaged";
+    let mut bytes = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52, 0, 7];
+    bytes.extend_from_slice(&[7, 0, 2, 1, 0, name.len() as u8]);
+    bytes.extend_from_slice(name);
+    bytes.extend_from_slice(b"\x01\x00\x0fEnclosingMethod");
+    bytes.extend_from_slice(&[12, 0, 6, 0, 5, 1, 0, 1, 0xff]);
+    bytes.extend_from_slice(b"\x01\x00\x04task");
+    // Access flags, this class, no superclass, interfaces, fields or methods.
+    bytes.extend_from_slice(&[0, 0x21, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    if enclosing_method {
+        bytes.extend_from_slice(&[0, 1, 0, 3, 0, 0, 0, 4, 0, 1, 0, 4]);
+    } else {
+        bytes.extend_from_slice(&[0, 0]);
+    }
+    bytes
+}
+
 #[tokio::test]
 async fn a_skipped_classfile_is_logged_as_one_warning_without_names() -> Result<()> {
     let fixture = TestServer::start_with_corrupt_classfile_project().await?;
     let project = fixture.project_path().context("missing fixture project")?;
+    // Beside the truncated class, two on which the classfile parser panics instead of returning
+    // an error: one while it parses, one only while its constant pool is iterated.
+    let truncated = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/classfiles/compiled/java17/org/corpus/Box.class"),
+    )?;
+    write_jar(
+        &project.join("execution-repository/org/corpus/corpus-corrupt/1.0/corpus-corrupt-1.0.jar"),
+        &[
+            ("org/corpus/Box.class", &truncated[..truncated.len() / 2]),
+            ("org/corpus/Early.class", &class_that_stops_the_parser(true)),
+            ("org/corpus/Late.class", &class_that_stops_the_parser(false)),
+        ],
+    )?;
     let (client, _, stderr) = fixture
         .connect_with_stderr(&[
             ("RUST_LOG", "maven_mcp=warn"),
@@ -1736,7 +1772,11 @@ async fn a_skipped_classfile_is_logged_as_one_warning_without_names() -> Result<
         debug_log::field(warnings[0], "error_kind"),
         Some("class_format")
     );
-    assert_eq!(debug_log::field(warnings[0], "skipped_classes"), Some("1"));
+    assert_eq!(debug_log::field(warnings[0], "skipped_classes"), Some("3"));
+    assert!(
+        !lines.iter().any(|line| line.contains("internal panic")),
+        "{lines:?}"
+    );
     assert_never_logged(
         &lines,
         &[

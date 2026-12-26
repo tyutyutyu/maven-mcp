@@ -182,8 +182,12 @@ fn is_minimized_event(metadata: &tracing::Metadata<'_>) -> bool {
 }
 
 /// A panic payload can quote the text being processed, such as Maven output or a request
-/// argument, so only the source file name and line of the panic are logged.
+/// argument, so only the source file name and line of the panic are logged. A panic of the
+/// classfile parser is caught and reported as a skipped or unreadable class, not here.
 fn log_panic_without_payload(info: &std::panic::PanicHookInfo<'_>) {
+    if maven_mcp::index::in_class_parser() {
+        return;
+    }
     let location = info.location().map_or_else(
         || "unknown".to_owned(),
         |location| {

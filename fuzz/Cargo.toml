@@ -1,0 +1,46 @@
+# Fuzz targets of the archive and classfile parsers, run on demand with cargo-fuzz and a
+# nightly toolchain; see "Fuzzing" in ../AGENTS.md. It is its own workspace, so it is not part
+# of the crates.io package, the coverage gate or CI.
+[package]
+name = "maven-mcp-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+maven-mcp = { path = "..", features = ["fuzzing"] }
+
+[[bin]]
+name = "preflight_archive"
+path = "fuzz_targets/preflight_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "read_jar_index"
+path = "fuzz_targets/read_jar_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "collect_jar_facts"
+path = "fuzz_targets/collect_jar_facts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "describe_class"
+path = "fuzz_targets/describe_class.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

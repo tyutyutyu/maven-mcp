@@ -109,12 +109,14 @@ impl<'a> Lexer<'a> {
                 TokenKind::Punctuation
             }
         };
+        // An unterminated literal can end with a newline, which belongs to the line it ends.
+        let ends_with_newline = self.source[..self.position].ends_with('\n');
         Some(Token {
             kind,
             start,
             end: self.position,
             line,
-            end_line: self.line,
+            end_line: self.line - usize::from(ends_with_newline),
         })
     }
 

@@ -489,3 +489,122 @@ fn the_home_directory_is_replaced_only_at_path_component_boundaries() {
         }
     }
 }
+
+#[test]
+fn a_second_pass_keeps_what_follows_a_masked_quoted_value() {
+    for (input, expected) in [
+        (
+            r#"password: "synthetic-review-value", user: ci"#,
+            "password: <redacted>, user: ci",
+        ),
+        (
+            r#"--token "synthetic-review-value"; next"#,
+            "--token <redacted>; next",
+        ),
+        (
+            r#"<server password="synthetic-review-value"/>"#,
+            "<server password=<redacted>/>",
+        ),
+        (
+            r#"password="synthetic-review-value"suffix"#,
+            "password=<redacted>",
+        ),
+        (
+            "<url>https://synthetic-review-value@repo.example.invalid</url>",
+            "<url>https://<credentials>@repo.example.invalid</url>",
+        ),
+    ] {
+        let (output, count) = redacted(input);
+        assert_eq!((output.as_str(), count), (expected, 1), "{input}");
+        assert_eq!(redacted(&output), (output.clone(), 0), "{input}");
+    }
+}
+
+#[test]
+fn hides_the_whole_line_that_starts_like_key_material_after_a_begin_marker() {
+    let (output, _) = redacted(
+        "-----BEGIN PRIVATE KEY-----\n\npassword=abcdefgh12345678!synthetic-review-value\ndone.",
+    );
+    assert_eq!(output, "<redacted>\ndone.");
+}
+
+#[test]
+fn a_placeholder_followed_by_a_delimiter_and_more_text_is_redacted_whole() {
+    for (input, expected) in [
+        (
+            "password=<redacted>;synthetic-review-value",
+            "password=<redacted>",
+        ),
+        (
+            "token=<redacted>,synthetic-review-value next",
+            "token=<redacted> next",
+        ),
+        (
+            "secret: <redacted>&synthetic-review-value",
+            "secret: <redacted>",
+        ),
+        (
+            "mvn --password <redacted>;synthetic-review-value deploy",
+            "mvn --password <redacted> deploy",
+        ),
+        (
+            "mvn --token <redacted>&synthetic-review-value deploy",
+            "mvn --token <redacted> deploy",
+        ),
+        (
+            "--password-stdin -p <redacted>,synthetic-review-value",
+            "--password-stdin -p <redacted>",
+        ),
+        (
+            "password:<redacted>synthetic-review-value",
+            "password:<redacted>",
+        ),
+    ] {
+        let (output, count) = redacted(input);
+        assert_eq!((output.as_str(), count), (expected, 1), "{input}");
+        assert_eq!(redacted(&output), (output.clone(), 0), "{input}");
+    }
+}
+
+#[test]
+fn text_attached_to_a_placeholder_by_an_earlier_step_is_redacted_in_the_same_call() {
+    for (input, expected) in [
+        // A known token after a colon without a space is found by its format only.
+        ("password:ghp_syntheticreview-suffix", "password:<redacted>"),
+        (
+            r#"password: "synthetic-review-value",user=ci next"#,
+            "password: <redacted> next",
+        ),
+    ] {
+        let (output, count) = redacted(input);
+        assert_eq!((output.as_str(), count), (expected, 1), "{input}");
+        assert_eq!(redacted(&output), (output.clone(), 0), "{input}");
+    }
+    // Compact JSON keeps its other members.
+    let (output, _) = redacted(r#"{"password":"synthetic-review-value","user":"ci"}"#);
+    assert_eq!(output, r#"{"password":<redacted>,"user":"ci"}"#);
+    // A closing quote around the assignment does not take what follows it.
+    let (output, _) = redacted(r#"'-Dpassword="synthetic-review-value"' failed for 'x'"#);
+    assert_eq!(output, "'-Dpassword=<redacted>' failed for 'x'");
+}
+
+#[test]
+fn adjacent_quoted_assignments_leave_no_value() {
+    let value = MARKER;
+    for input in [
+        format!(r#"password="{value}"token="{value}""#),
+        format!("password='{value}'token='{value}'"),
+        format!(r#"-Dpassword="{value}"-Dtoken="{value}""#),
+        format!(r#"-Dgpg.passphrase="{value}"-Dserver.token="{value}""#),
+        format!(r#"password="{value}"token: "{value}""#),
+        format!(r#"password="{value}",token: {value}"#),
+        format!(r#"password:"{value}"token="two words {value}""#),
+        format!(r#"password="{value}""two words {value}""#),
+        format!(r#"mvn --password "{value}"token="two words {value}""#),
+    ] {
+        let (output, count) = redacted(&input);
+        assert!(count >= 1, "{input}");
+        assert!(!output.contains("two words"), "{input} -> {output}");
+        assert_eq!(redacted(&output), (output.clone(), 0), "{input}");
+    }
+}
