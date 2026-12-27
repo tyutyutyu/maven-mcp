@@ -442,6 +442,9 @@ argument list carries `--offline` when the server runs offline, except for the
 steps that must write or download (`install`, `dependency:go-offline`), and asks
 for `-Dmaven.repo.local` when `MAVEN_EXECUTION_REPO_PATH` is set.
 
-A Maven tool that gets an unknown `module` is not an MCP error: it reports
+A Maven-backed tool that gets an unknown `module` is not an MCP error: it reports
 `runner_error`, and the message lists the available module selectors (at most
-`MAX_RESULTS`).
+`MAX_RESULTS`). `explain_dependency_resolution` reports it as
+`build.outcome: "runner_error"` with `status: "resolution_failed"` and repeats the
+message in `error`. `list_maven_test_classes` starts no Maven process and answers
+an unknown `module` with `-32602`.

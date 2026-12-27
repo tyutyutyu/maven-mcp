@@ -34,6 +34,7 @@ pub use build_result::{
 };
 pub use classpath::{ClasspathKind, MavenClasspathPaths, MavenClasspathResult};
 pub(crate) use console_output::strip_ansi;
+pub(crate) use dependencies::validate_coordinate_filter;
 pub use dependencies::{
     DependencyNode, DependencyPathNode, DependencyPathStatus, DependencyResolutionExplanation,
     DependencyResolutionPath, DependencyResolutionResult, DependencyResolutionStatus,
@@ -91,9 +92,7 @@ use {
     crate::config::{
         ChildEnvironment, JavaEnvironment, MavenExecutionConfig, ProjectExecutionConfig,
     },
-    dependencies::{
-        parse_dependency_resolution, parse_dependency_tree, validate_coordinate_filter,
-    },
+    dependencies::{parse_dependency_resolution, parse_dependency_tree},
     effective_pom::parse_effective_pom,
     focused_test::{MAX_SCANNED_LINE_BYTES, MAX_TEST_SELECTOR_BYTES, TestGoalOutput},
     nix::{sys::signal::Signal, unistd::Pid},

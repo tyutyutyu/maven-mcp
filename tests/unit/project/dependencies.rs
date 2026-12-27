@@ -310,7 +310,10 @@ async fn dependency_explanation_reports_empty_failure_truncation_and_invalid_out
         .unwrap()
         .explain_dependency_resolution(None, None, Some("g:a;touch"))
         .await;
-    assert_eq!(unsafe_filter.status, DependencyResolutionStatus::Invalid);
+    assert_eq!(
+        unsafe_filter.status,
+        DependencyResolutionStatus::ResolutionFailed
+    );
     assert_eq!(unsafe_filter.build.outcome, MavenBuildOutcome::RunnerError);
 }
 

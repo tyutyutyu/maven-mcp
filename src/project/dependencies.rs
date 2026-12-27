@@ -58,7 +58,7 @@ pub struct DependencyTreeResult {
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[schemars(
-    description = "Resolution result state: available, empty (no matching dependency), incomplete (partial result), resolution_failed (Maven could not resolve) or invalid (output could not be parsed)"
+    description = "Resolution result state: available, empty (no matching dependency), incomplete (partial result), resolution_failed (Maven did not resolve the dependencies, see build.outcome) or invalid (output could not be parsed)"
 )]
 pub enum DependencyResolutionStatus {
     Available,
@@ -178,7 +178,7 @@ impl MavenRunner {
             Ok(arguments) => arguments,
             Err(error) => {
                 let build = self.failed(started, &error);
-                return invalid_dependency_resolution(build, error.to_string());
+                return unstarted_dependency_resolution(build, self.redacted(&error.to_string()));
             }
         };
         arguments.push(OsString::from("-Dverbose"));
@@ -245,7 +245,7 @@ impl MavenRunner {
     }
 }
 
-pub(super) fn validate_coordinate_filter(value: &str) -> Result<()> {
+pub(crate) fn validate_coordinate_filter(value: &str) -> Result<()> {
     if value.is_empty()
         || value.len() > 512
         || !value.chars().all(|character| {
@@ -287,12 +287,13 @@ struct DependencyExplanationBuilder {
     paths: Vec<DependencyResolutionPath>,
 }
 
-fn invalid_dependency_resolution(
+/// The result of a request that ends before its Maven run, such as for an unknown module.
+fn unstarted_dependency_resolution(
     build: MavenBuildResult,
     error: String,
 ) -> DependencyResolutionResult {
     DependencyResolutionResult {
-        status: DependencyResolutionStatus::Invalid,
+        status: DependencyResolutionStatus::ResolutionFailed,
         explanations: Vec::new(),
         incomplete: false,
         error: Some(error),
