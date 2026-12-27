@@ -133,12 +133,7 @@ async fn call_scenario(scenario: &Scenario) -> Result<Value> {
     let (client, _) = server
         .connect_with_limits(&[("MAX_SOURCE_BYTES", "65536")])
         .await?;
-    // The classpath goal writes and removes its output files here, which changes the times of
-    // this one directory. Nothing else may change, and no file may stay in it.
-    let classpath_output = Path::new("target/maven-mcp");
-    fs::create_dir_all(project_root.join(classpath_output))?;
-    let mut project_files_before = snapshot_file_tree(project_root)?;
-    project_files_before.remove(classpath_output);
+    let project_files_before = snapshot_file_tree(project_root)?;
 
     let mut arguments = scenario
         .arguments
@@ -163,8 +158,7 @@ async fn call_scenario(scenario: &Scenario) -> Result<Value> {
         .context("the response has no structured content")?;
 
     client.cancel().await?;
-    let mut project_files_after = snapshot_file_tree(project_root)?;
-    project_files_after.remove(classpath_output);
+    let project_files_after = snapshot_file_tree(project_root)?;
     ensure!(
         project_files_before == project_files_after,
         "repository inspection changed a project or Maven repository file"

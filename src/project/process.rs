@@ -37,7 +37,7 @@ const PIPE_HOLDER_GRACE: Duration = Duration::from_secs(2);
 
 /// A file or directory in the project that a Maven child writes into.
 pub(super) trait ProjectOutput: Sync {
-    /// Fails unless the project root is unchanged and the output is still inside it.
+    /// Fails unless the project root is unchanged and the output is still in place.
     fn require_contained(&self) -> Result<()>;
 }
 

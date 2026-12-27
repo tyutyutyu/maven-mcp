@@ -195,9 +195,10 @@ The ignored Cargo tests in `tests/real_maven_smoke.rs` check that real Maven
 reproduces the versioned `tests/fixtures/dependency_tree.txt` capture and that
 the server's dependency, classpath, class search and effective-POM tools work
 against real Maven over STDIO, including that the `build` classpath omits a
-`test` scope dependency that the `test` classpath includes, and that the index
-of a multi-module project whose sibling SNAPSHOT is not built cannot be created
-offline. A synthetic reactor of 40 modules with 250 dependencies each, whose
+`test` scope dependency that the `test` classpath includes, and that a
+multi-module project whose sibling SNAPSHOT is not built is indexed offline
+without a `target/` directory being created, and that the sibling is indexed
+after `compile`. A synthetic reactor of 40 modules with 250 dependencies each, whose
 classpaths exceed `MAX_MAVEN_OUTPUT_BYTES`, checks that the classpath and the
 index are still built, also when `.mvn/maven.config` forces colored output.
 

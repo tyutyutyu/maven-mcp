@@ -118,18 +118,31 @@ except `run_maven`, adds `--batch-mode`, `--no-transfer-progress` and
 ignored when the output is read. `run_maven` passes its arguments as described in
 [Arbitrary Maven goals and arguments](#arbitrary-maven-goals-and-arguments).
 
+An index build of a multi-module project with
+[unbuilt sibling modules](tool-behavior.md#unbuilt-sibling-modules) also runs
+`test-compile` before the classpath goal and asks Maven to skip compilation and
+resource processing. The other plugins that the project binds up to that phase
+run with the local user's permissions, and plugins may still compile or write
+under `target/`.
+
 `get_maven_classpath` and the index-backed tools do not read the classpath from
 Maven's output, so a large reactor is not limited by `MAX_MAVEN_OUTPUT_BYTES`.
-`dependency:build-classpath` writes one file per module into
-`target/maven-mcp/` of the project root (`-Dmdep.outputFile`, with
-`-Dmdep.outputAbsoluteArtifactFilename=true`). The server reads the files of its
-own run and removes them while it holds the Maven permit; the directory stays.
+`dependency:build-classpath` writes one file per module (`-Dmdep.outputFile`,
+with `-Dmdep.outputAbsoluteArtifactFilename=true`). `get_maven_classpath` puts
+the files into `target/maven-mcp/` of the project root, and that directory stays.
+An index build puts them into a new directory below the temporary directory of
+the server (`TMPDIR`, else `/tmp`), which only the user can access and which is
+removed after the run, so that it writes no file of its own into the project. The
+server reads the files of its own run and removes them while it holds the Maven
+permit.
 A module that runs the goal without leaving a readable file makes the classpath
 incomplete, for example when its POM configures another `outputFile` for the
 goal. It is also incomplete when Maven's log does not show which modules ran the
-goal, for example with `-q` in `.mvn/maven.config` or `MAVEN_ARGS`. When `target/maven-mcp/` cannot be used inside the project (it is not
-writable, or `target` is a symbolic link that leads outside), or the plugin
-ignores the property, the classpath is read from Maven's output as before.
+goal, for example with `-q` in `.mvn/maven.config` or `MAVEN_ARGS`. When the
+directory cannot be used (`target/maven-mcp/` is not writable or `target` is a
+symbolic link that leads outside; for an index build, the temporary directory is
+not writable), or the plugin ignores the property, the classpath is read from
+Maven's output as before.
 `maven-dependency-plugin` releases older than 2.0 are not supported.
 
 ## Maven child environment

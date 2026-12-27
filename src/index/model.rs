@@ -307,7 +307,7 @@ pub struct JarContentMatch {
 pub struct JarContentSearch {
     pub results: Vec<JarContentMatch>,
     #[schemars(
-        description = "The search skipped an entry above MAX_SOURCE_BYTES or stopped at the result limit or the aggregate size budget; the results are a partial result and an empty list does not prove absence"
+        description = "The search skipped an entry above MAX_SOURCE_BYTES or stopped at the result limit or the aggregate size budget, or the index lacks unbuilt_modules; the results are a partial result and an empty list does not prove absence"
     )]
     pub incomplete: bool,
     pub scanned_bytes: usize,
@@ -354,7 +354,7 @@ pub struct SourceMatch {
 pub struct SourceSearch {
     pub results: Vec<SourceMatch>,
     #[schemars(
-        description = "Some sources JAR was not searched completely (result limit, size budget, or a partly read source), also one without a match; the results are a partial result and an empty list does not prove absence"
+        description = "Some sources JAR was not searched completely (result limit, size budget, or a partly read source), also one without a match, or the index lacks unbuilt_modules; the results are a partial result and an empty list does not prove absence"
     )]
     pub incomplete: bool,
     pub scanned_bytes: usize,

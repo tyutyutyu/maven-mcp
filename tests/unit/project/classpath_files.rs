@@ -117,6 +117,36 @@ async fn a_missing_or_unreadable_classpath_file_makes_the_classpath_incomplete()
 }
 
 #[tokio::test]
+async fn index_classpath_runs_write_nothing_into_the_project() {
+    let (root, config) = wrapper_project(&classpath_writing_wrapper(
+        "printf '%s\\n' \"$template\" >> templates\nwrite core /repository/a.jar",
+    ));
+    let runner = MavenRunner::discover(&config).unwrap();
+
+    for classpath in [
+        runner.build_index_classpath_paths().await,
+        runner.build_unbuilt_reactor_classpath_paths().await,
+    ] {
+        assert!(!classpath.paths_incomplete);
+        assert_eq!(classpath.paths, [PathBuf::from("/repository/a.jar")]);
+    }
+
+    assert!(!root.path().join("target").exists());
+    let project = root.path().canonicalize().unwrap();
+    let templates = fs::read_to_string(root.path().join("templates")).unwrap();
+    let directories = templates
+        .lines()
+        .map(|template| Path::new(template).parent().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(directories.len(), 2, "{templates}");
+    assert_ne!(directories[0], directories[1]);
+    for directory in directories {
+        assert!(!directory.starts_with(&project), "{directory:?}");
+        assert!(!directory.exists(), "{directory:?}");
+    }
+}
+
+#[tokio::test]
 async fn classpath_runs_read_and_delete_only_their_own_files() {
     let (root, config) = wrapper_project(&classpath_writing_wrapper("write core ''"));
     // Such as the file of a run that another server process has in progress.

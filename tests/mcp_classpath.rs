@@ -730,6 +730,241 @@ async fn unbuilt_sibling_classpath_failure_suggests_installing_it() -> Result<()
     Ok(())
 }
 
+/// A Maven Wrapper of `write_sibling_reactor`: the plain classpath goal cannot resolve the
+/// unbuilt `core`, the goal behind `test-compile` prints `classpath.txt`, and `compile` builds
+/// `core` from the `core-built` directory. Every run appends its arguments to `maven-runs`.
+const UNBUILT_SIBLING_WRAPPER: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$PWD/maven-runs"
+case " $* " in
+  *" test-compile dependency:build-classpath "*)
+    if [ -f "$PWD/fail-fallback" ]; then
+      printf '%s\n' '[ERROR] the fallback failed on purpose'
+      exit 1
+    fi
+    printf '%s\n' 'Dependencies classpath:' "$(cat "$PWD/classpath.txt")" ;;
+  *" dependency:build-classpath "*)
+    printf '%s\n' '[ERROR] Could not find artifact org.example:core:jar:1.0-SNAPSHOT'
+    exit 1 ;;
+  *" compile "*)
+    mkdir -p "$PWD/core/target"
+    cp -R "$PWD/core-built" "$PWD/core/target/classes"
+    printf '%s\n' '[INFO] BUILD SUCCESS' ;;
+  *) printf '%s\n' '[INFO] BUILD SUCCESS' ;;
+esac
+"#;
+
+/// The controlled project as a reactor whose `core` is not built. Its classpath holds the
+/// repository JAR `alpha` and both class directories of `core`.
+async fn unbuilt_sibling_project() -> Result<(TestServer, PathBuf)> {
+    let (server, project) = controlled_project().await?;
+    write_sibling_reactor(&project, "1.0-SNAPSHOT")?;
+    std::fs::write(project.join("mvnw"), UNBUILT_SIBLING_WRAPPER)?;
+    support::write_class_directory(
+        &project.join("core-built"),
+        &class_list(&["org/core/CoreOne"]),
+    )?;
+    support::set_controlled_classpath(
+        &project,
+        &[
+            repository_jar(&project, "alpha"),
+            project.join("core/target/classes"),
+            project.join("core/target/test-classes"),
+        ],
+    )?;
+    Ok((server, project))
+}
+
+/// The arguments of every Maven run of `UNBUILT_SIBLING_WRAPPER`.
+fn maven_runs(project: &Path) -> Vec<String> {
+    std::fs::read_to_string(project.join("maven-runs"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn an_unbuilt_sibling_is_left_out_and_named_by_every_index_response() -> Result<()> {
+    let (server, project) = unbuilt_sibling_project().await?;
+    let (client, _) = server.connect_with_limits(LONG_MAVEN).await?;
+    let project_path = project.display().to_string();
+
+    assert_eq!(
+        class_names(&client, &project, "One").await?,
+        names(&["org.t.AlphaOne"])
+    );
+    let runs = maven_runs(&project);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(!runs[0].contains("test-compile"), "{runs:?}");
+    for argument in [
+        " --offline ",
+        " test-compile dependency:build-classpath -DincludeScope=test ",
+        " -Dmaven.main.skip=true ",
+        " -Dmaven.test.skip=true ",
+        " -Dmaven.resources.skip=true",
+    ] {
+        assert!(runs[1].contains(argument), "{argument:?}: {runs:?}");
+    }
+    // Neither run gets a classpath file inside the project.
+    assert!(!project.join("target/maven-mcp").exists());
+
+    let class = json!({ "class_name": "org.t.AlphaOne" });
+    let jar = "org.t:alpha:1.0";
+    for (tool, request) in [
+        ("index_stats", json!({})),
+        ("search_classes", json!({ "query": "CoreOne" })),
+        ("search_jars", json!({ "query": "core" })),
+        ("search_jar_entries", json!({ "query": "CoreOne" })),
+        ("list_jar_classes", json!({ "jar": jar })),
+        ("get_class_source", class.clone()),
+        (
+            "get_jar_entry",
+            json!({ "jar": jar, "entry": "org/t/AlphaOne.class" }),
+        ),
+        ("describe_class", class.clone()),
+        ("search_class_members", json!({ "query": "missing" })),
+        ("search_jar_content", json!({ "query": "missing" })),
+        (
+            "search_type_hierarchy",
+            json!({ "type_name": "org.t.AlphaOne" }),
+        ),
+        ("search_source", json!({ "query": "missing" })),
+        ("get_declaration_source", class.clone()),
+        ("get_declaration_doc", class.clone()),
+        (
+            "search_class_references",
+            json!({ "class_name": "org.t.AlphaOne", "direction": "inbound" }),
+        ),
+        ("search_providers", json!({})),
+        ("list_artifact_versions", json!({ "artifact_id": "alpha" })),
+        ("refresh_maven_project", json!({})),
+    ] {
+        let mut request = request;
+        request["project_path"] = json!(project_path);
+        let response = call(&client, tool, request).await?;
+        assert_eq!(
+            response["unbuilt_modules"],
+            json!(["core"]),
+            "{tool}: {response}"
+        );
+        if matches!(tool, "search_jar_content" | "search_source") {
+            assert_eq!(response["incomplete"], true, "{tool}: {response}");
+        }
+    }
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sibling_built_later_is_indexed_by_the_next_request() -> Result<()> {
+    let (server, project) = unbuilt_sibling_project().await?;
+    let (client, _) = server.connect_with_limits(LONG_MAVEN).await?;
+    let project_path = project.display().to_string();
+    let search = json!({ "project_path": project_path, "query": "One" });
+    let both = names(&["org.core.CoreOne", "org.t.AlphaOne"]);
+
+    // Without a `test-jar` dependency Maven lists no `test-classes` directory.
+    support::set_controlled_classpath(
+        &project,
+        &[
+            repository_jar(&project, "alpha"),
+            project.join("core/target/classes"),
+        ],
+    )?;
+
+    let partial = call(&client, "search_classes", search.clone()).await?;
+    assert_eq!(partial["unbuilt_modules"], json!(["core"]));
+    // The index with an unbuilt module is cached like any other.
+    call(&client, "search_classes", search.clone()).await?;
+    assert_eq!(maven_runs(&project).len(), 2);
+
+    // Built outside the server.
+    let classes = project.join("core/target/classes");
+    support::write_class_directory(&classes, &class_list(&["org/core/CoreOne"]))?;
+    let complete = call(&client, "search_classes", search.clone()).await?;
+    assert_eq!(complete.get("unbuilt_modules"), None, "{complete}");
+    assert_eq!(class_names(&client, &project, "One").await?, both);
+
+    // Removed again, then built by the server.
+    std::fs::remove_dir_all(project.join("core/target"))?;
+    let partial = call(&client, "search_classes", search.clone()).await?;
+    assert_eq!(partial["unbuilt_modules"], json!(["core"]));
+    call(
+        &client,
+        "run_maven_lifecycle",
+        json!({ "project_path": project_path, "phase": "compile" }),
+    )
+    .await?;
+    let complete = call(&client, "search_classes", search).await?;
+    assert_eq!(complete.get("unbuilt_modules"), None, "{complete}");
+    assert_eq!(class_names(&client, &project, "One").await?, both);
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_fallback_reports_the_first_classpath_failure() -> Result<()> {
+    let (server, project) = unbuilt_sibling_project().await?;
+    std::fs::write(project.join("fail-fallback"), "")?;
+    let (client, _) = server.connect_with_limits(LONG_MAVEN).await?;
+
+    let message = call_error(
+        &client,
+        "search_classes",
+        json!({ "project_path": project.display().to_string(), "query": "One" }),
+    )
+    .await;
+
+    assert_contains_all(
+        &message,
+        &[
+            "Could not find artifact org.example:core:jar:1.0-SNAPSHOT",
+            "Category: unresolved_reactor_sibling.",
+        ],
+    );
+    assert!(!message.contains("on purpose"), "{message}");
+    assert_eq!(maven_runs(&project).len(), 2);
+
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_fallback_still_fails_on_every_other_unindexable_entry() -> Result<()> {
+    let (server, project) = unbuilt_sibling_project().await?;
+    let (client, _) = server.connect_with_limits(LONG_MAVEN).await?;
+    for missing in [
+        repository_jar(&project, "missing"),
+        project.join("core/target/core-1.0-SNAPSHOT.jar"),
+        project.join("core/target/generated/classes"),
+        project.join("unknown/target/classes/nested"),
+    ] {
+        support::set_controlled_classpath(
+            &project,
+            &[
+                repository_jar(&project, "alpha"),
+                project.join("core/target/classes"),
+                missing.clone(),
+            ],
+        )?;
+        let message = call_error(
+            &client,
+            "search_classes",
+            json!({ "project_path": project.display().to_string(), "query": "One" }),
+        )
+        .await;
+        assert!(
+            message.contains("1 selected classpath entries cannot be indexed (1 missing:"),
+            "{missing:?}: {message}"
+        );
+    }
+
+    client.cancel().await?;
+    Ok(())
+}
+
 fn make_executable(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))

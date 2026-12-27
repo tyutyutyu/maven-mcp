@@ -184,7 +184,10 @@ continue at step 3 with `<root>/stable/maven-mcp` as the binary path.
 - **Lazy project index.** The first index-dependent request of a project builds
   its index from that project's Maven classpath only; artifacts elsewhere in the
   local Maven repository are never searched. Later requests reuse the index
-  while its stamps are unchanged (see [Index lifecycle](docs/index-lifecycle.md#index-lifecycle)). The
+  while its stamps are unchanged (see [Index lifecycle](docs/index-lifecycle.md#index-lifecycle)). A
+  multi-module project with [unbuilt sibling modules](docs/tool-behavior.md#unbuilt-sibling-modules),
+  such as a fresh clone, is indexed without their classes; the responses name
+  them in `unbuilt_modules`. The
   [persistent index cache](docs/index-lifecycle.md#persistent-index-cache) is derived, deletable data,
   and the server never writes the local Maven repository itself.
 - **Maven execution.** At most one Maven process runs at a time across the
@@ -220,7 +223,7 @@ meaning each:
 | canonical project root | `project_path` after symlinks and relative components are resolved. Caches, runners, test results, and stored results are keyed by it. |
 | trusted directory tree | One directory configured in `MAVEN_TRUSTED_PROJECT_DIRECTORIES` together with everything below it. A canonical project root must be equal to or below one of them. |
 | lazy project index | The per-project index of classpath JARs, sources, and classfile facts. It is built by the first index-dependent request (the first query) of a canonical project root, never at startup; a request that has to build it is a cold request. |
-| partial result | A successful result that limits stopped from being complete, marked by `incomplete: true` or `truncated: true`. An empty partial result does not prove that something is absent. |
+| partial result | A successful result that limits or unbuilt reactor modules stopped from being complete, marked by `incomplete: true`, `truncated: true` or a non-empty `unbuilt_modules`. An empty partial result does not prove that something is absent. |
 | deferred result | A complete result too large for one MCP response, replaced by a `deferred_result` marker and read with `read_tool_result_page`. It is not a partial result. |
 
 ### Documentation language
@@ -311,6 +314,15 @@ The server exposes the following MCP tools:
 - `read_tool_result_page` – returns the next bounded page of a tool result that
   was too large for one MCP response and came back as a `deferred_result`
   marker (see [Oversized results and paging](docs/tool-behavior.md#oversized-results-and-paging)).
+
+Every response built from the project index, also that of
+`refresh_maven_project`, has an optional `unbuilt_modules` field: the selectors
+of the reactor modules that are not built, so the index lacks their classes and
+resources. It is omitted when empty. While it is present, `search_source` and
+`search_jar_content` also report `incomplete: true`. Build the modules, for
+example with `run_maven_lifecycle` and `compile`, and the next request indexes
+them (see
+[Unbuilt sibling modules](docs/tool-behavior.md#unbuilt-sibling-modules)).
 
 Project inspection and execution use the same request `project_path`:
 

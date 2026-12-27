@@ -13,8 +13,8 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use rmcp::{
-    RoleClient, ServiceError, ServiceExt,
-    model::{CallToolRequestParams, ErrorCode},
+    RoleClient, ServiceExt,
+    model::CallToolRequestParams,
     service::RunningService,
     transport::{ConfigureCommandExt, TokioChildProcess},
 };
@@ -166,7 +166,8 @@ const SCOPED_PROJECT_POM: &str = r#"<project xmlns="http://maven.apache.org/POM/
 "#;
 
 /// A two-module reactor in which `app` depends on the SNAPSHOT of `lib`. The group differs
-/// from the synthetic `org.example:lib` artifact of the local repository.
+/// from the synthetic `org.example:lib` artifact of the local repository. The resources and
+/// compiler plugins have the versions of `COMPILED_PROJECT`, whose preparation resolves them.
 const REACTOR_POM: &str = r#"<project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion>
   <groupId>org.example.reactor</groupId>
@@ -177,9 +178,15 @@ const REACTOR_POM: &str = r#"<project xmlns="http://maven.apache.org/POM/4.0.0">
     <module>lib</module>
     <module>app</module>
   </modules>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
   <build>
     <pluginManagement>
       <plugins>
+        <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-resources-plugin</artifactId><version>3.5.0</version></plugin>
+        <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.15.0</version></plugin>
         <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-dependency-plugin</artifactId><version>3.8.1</version></plugin>
       </plugins>
     </pluginManagement>
@@ -550,41 +557,59 @@ async fn real_maven_build_classpath_excludes_test_scope_dependencies() -> Result
     Ok(())
 }
 
-/// Reproduces the current behavior: the classpath goal runs without a lifecycle phase, so
-/// Maven 3.9 looks for the unbuilt sibling in the local repository, and no index is built.
+/// A fresh clone: nothing is built and no reactor artifact is installed. The classpath goal
+/// without a lifecycle phase cannot resolve the sibling, so the index comes from the second
+/// run, which skips compilation and resource processing.
 #[tokio::test]
 #[ignore = "needs a pinned real Maven; run scripts/real-maven-smoke.sh"]
-async fn real_maven_cannot_index_a_reactor_with_an_unbuilt_sibling_offline() -> Result<()> {
+async fn real_maven_indexes_a_reactor_with_an_unbuilt_sibling_offline() -> Result<()> {
     let environment = SmokeEnvironment::from_env()?;
     let project = SmokeProject::with_pom(&environment, REACTOR_POM)?;
     write_reactor_modules(&project.project)?;
+    // The external dependency of the reactor, which must be searchable.
+    let app_pom = project.project.join("app/pom.xml");
+    let pom = std::fs::read_to_string(&app_pom)?.replace(
+        "</dependencies>",
+        "<dependency><groupId>org.libs</groupId><artifactId>helper</artifactId><version>2.0</version></dependency></dependencies>",
+    );
+    std::fs::write(app_pom, pom)?;
     let client = connect(&environment, &project).await?;
 
-    let arguments = json!({ "project_path": project.project_path(), "query": "Lib" });
-    let outcome = client
-        .call_tool(
-            CallToolRequestParams::new("search_classes").with_arguments(
-                arguments
-                    .as_object()
-                    .context("tool arguments must be an object")?
-                    .clone(),
-            ),
-        )
-        .await;
-    let Err(ServiceError::McpError(error)) = outcome else {
-        bail!("search_classes must fail with an MCP error: {outcome:?}");
-    };
-    assert_eq!(error.code, ErrorCode::INTERNAL_ERROR, "{error:?}");
-    for expected in [
-        "Could not find artifact org.example.reactor:lib:jar:1.0-SNAPSHOT",
-        "Category: unresolved_reactor_sibling.",
-    ] {
-        assert!(error.message.contains(expected), "{}", error.message);
-    }
-    // The classpath files go into the root `target`; no module was built.
-    for directory in ["target/classes", "lib/target", "app/target"] {
+    let found = call(
+        &client,
+        "search_classes",
+        json!({ "project_path": project.project_path(), "query": "Foo" }),
+    )
+    .await?;
+    assert_eq!(
+        found["results"][0]["jar"]["coordinate"], "org.libs:helper:2.0",
+        "{found:#}"
+    );
+    assert_eq!(found["unbuilt_modules"], json!(["lib"]), "{found:#}");
+    // Neither the server nor Maven removes a `target` directory, so none of them was written
+    // into, not even for a moment.
+    for directory in ["target", "lib/target", "app/target"] {
         assert!(!project.project.join(directory).exists(), "{directory}");
     }
+
+    let built = call(
+        &client,
+        "run_maven_lifecycle",
+        json!({ "project_path": project.project_path(), "phase": "compile" }),
+    )
+    .await?;
+    assert_eq!(built["outcome"], "success", "{built:#}");
+    let found = call(
+        &client,
+        "search_classes",
+        json!({ "project_path": project.project_path(), "query": "reactor.Lib" }),
+    )
+    .await?;
+    assert_eq!(
+        found["results"][0]["jar"]["coordinate"], "org.example.reactor:lib:1.0-SNAPSHOT",
+        "{found:#}"
+    );
+    assert_eq!(found.get("unbuilt_modules"), None, "{found:#}");
 
     client.cancel().await?;
     Ok(())
@@ -670,6 +695,7 @@ async fn real_maven_builds_the_classpath_of_a_large_reactor() -> Result<()> {
         format!("{LARGE_GROUP}:synthetic-dependency-249:1.0.0"),
         "{found:#}"
     );
+    // Only `get_maven_classpath` writes its classpath files into the project.
     let left = std::fs::read_dir(project.project.join("target/maven-mcp"))?.count();
     assert_eq!(left, 0);
 

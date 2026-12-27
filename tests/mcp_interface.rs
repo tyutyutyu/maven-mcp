@@ -776,6 +776,46 @@ async fn declaration_doc_schema_shares_the_addressing_and_unresolved_contract() 
 }
 
 #[tokio::test]
+async fn index_backed_output_schemas_name_unbuilt_modules_as_optional() -> Result<()> {
+    let tools = listed_tools().await?;
+    for name in [
+        "index_stats",
+        "search_classes",
+        "search_jars",
+        "search_jar_entries",
+        "list_jar_classes",
+        "get_class_source",
+        "get_jar_entry",
+        "describe_class",
+        "search_class_members",
+        "search_jar_content",
+        "search_type_hierarchy",
+        "search_source",
+        "get_declaration_source",
+        "get_declaration_doc",
+        "search_class_references",
+        "search_providers",
+        "list_artifact_versions",
+        "refresh_maven_project",
+    ] {
+        let schema = output_schema(&tools, name);
+        assert_schema_properties(schema, name, &["unbuilt_modules"]);
+        // The marker branch and the normal one hold every required field.
+        assert!(
+            schema
+                .get("anyOf")
+                .is_none_or(|required| { !required.to_string().contains("unbuilt_modules") }),
+            "{name}: unbuilt_modules must be optional"
+        );
+        assert!(
+            tool_description(&tools, name).contains("unbuilt_modules"),
+            "{name} does not describe unbuilt_modules"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_tool_is_a_protocol_error() -> Result<()> {
     let (_server, client, _) = project_client().await?;
 

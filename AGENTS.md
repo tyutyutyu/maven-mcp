@@ -153,8 +153,9 @@ that it links. This file is the source of agent-specific development rules.
 - `src/project/jacoco.rs`: JaCoCo report parsing, the coverage summary and the gaps.
 - `src/project/reactor_modules.rs`: reactor module discovery from the POMs:
   relative, POM-file and profile modules, and the skipped ones.
-- `src/project/classpath_output.rs`: the per-module classpath files of one run below
-  `target/maven-mcp`, their containment and removal.
+- `src/project/classpath_output.rs`: the per-module classpath files of one run, below
+  `target/maven-mcp` or, for an index build, in a private temporary directory, their
+  containment and removal.
 - `src/project/console_output.rs`: reads Maven's console output: ANSI removal,
   compiler diagnostics with their continuation lines and test failure counters.
 - `src/project/argument_policy.rs`: the arguments that `run_maven` rejects unless
@@ -269,9 +270,12 @@ that it links. This file is the source of agent-specific development rules.
   `stale_reactor_outputs` set, and the next request builds it again. An
   incomplete classpath, including a selected
   entry that cannot be indexed, must never produce a cached index; it is an
-  explicit error. Reactor outputs (JARs and class directories below a module
-  `target`) are indexed under the module coordinate, and evicted runners or
-  indexes still held by requests stay counted in the memory budget.
+  explicit error. The one exception is a missing `target/classes` or
+  `target/test-classes` of a discovered reactor module, which is not built: it is
+  left out, stamped as absent and named in `unbuilt_modules`, while every other
+  unindexable entry remains an error. Reactor outputs (JARs and class directories
+  below a module `target`) are indexed under the module coordinate, and evicted
+  runners or indexes still held by requests stay counted in the memory budget.
 - Whatever an index build retains is claimed from that budget before or as it is
   allocated, and compressed cache payloads are claimed while they are held. The
   request that builds an index never waits for its cache write: it runs after

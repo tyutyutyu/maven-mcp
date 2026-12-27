@@ -284,6 +284,49 @@ fn reactor_outputs_outside_the_root_and_of_pom_file_modules_are_indexed() {
 }
 
 #[test]
+fn only_a_missing_class_directory_of_a_module_is_unbuilt() {
+    let temporary = TempDir::new().unwrap();
+    let root = temporary.path().canonicalize().unwrap().join("project");
+    let core = root.join("core");
+    write_module_pom(&core, "core", "1.0");
+    std::fs::create_dir_all(core.join("target")).unwrap();
+    std::fs::write(core.join("target/test-classes"), "a file").unwrap();
+    let modules = [root.clone(), core.clone()];
+    let reactor = ReactorLayout {
+        root: &root,
+        modules: &modules,
+    };
+    let unbuilt = core.join("target/classes");
+    let other = [
+        root.join("unknown/classes"),
+        core.join("target/other/classes"),
+        core.join("target/core-1.0.jar"),
+    ];
+
+    let scoped = MavenIndex::build_scoped(
+        None,
+        &reactor,
+        &[std::slice::from_ref(&unbuilt), &other].concat(),
+        50,
+        1024,
+    )
+    .unwrap();
+
+    assert_eq!(scoped.unbuilt, [core.join("pom.xml")]);
+    let missing = scoped
+        .unindexed
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.reason))
+        .collect::<Vec<_>>();
+    assert_eq!(missing, other.map(|path| (path, UnindexedReason::Missing)));
+    // Something that exists where the directory belongs does not count as unbuilt.
+    assert_eq!(
+        reactor.unbuilt_output(&core.join("target/test-classes")),
+        None
+    );
+}
+
+#[test]
 fn estimated_index_bytes_grow_with_indexed_content() {
     let empty = TempDir::new().unwrap();
     let (_root, small) = fixture();
@@ -302,4 +345,17 @@ fn estimated_index_bytes_grow_with_indexed_content() {
     assert!(empty > 0);
     assert!(small.estimated_bytes() > empty);
     assert!(many.estimated_bytes() > small.estimated_bytes());
+}
+
+#[test]
+fn estimated_index_bytes_grow_with_unbuilt_module_selectors() {
+    let (_root, mut index) = fixture();
+    let complete = index.estimated_bytes();
+
+    index.set_unbuilt_modules(vec!["core".to_owned()]);
+    let one = index.estimated_bytes();
+    assert!(one > complete);
+
+    index.set_unbuilt_modules(vec!["core".to_owned(), "modules/a".repeat(100)]);
+    assert!(index.estimated_bytes() > one + 900);
 }

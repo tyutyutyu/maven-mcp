@@ -8,6 +8,21 @@ becomes the GitHub Release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- A multi-module project whose sibling modules are not built, such as a fresh
+  clone, can now be indexed offline. Only after the classpath goal failed with
+  `unresolved_reactor_sibling`, the index build runs it once more behind
+  `test-compile` and asks Maven to skip compilation and resource processing.
+  Every index-backed response names the modules that the index lacks in
+  `unbuilt_modules` and marks a partial result. This run executes the other
+  plugins that the project binds up to `test-compile`, and plugins may still
+  compile or write under `target/`. See
+  [Unbuilt sibling modules](docs/tool-behavior.md#unbuilt-sibling-modules).
+- Index builds no longer create `target/maven-mcp/` in the project: Maven writes
+  their temporary classpath files into a private directory below the temporary
+  directory of the server. `get_maven_classpath` is unchanged.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

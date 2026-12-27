@@ -1,7 +1,7 @@
 //! Index construction: which artifacts are read, on which workers, and what is merged.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -46,6 +46,9 @@ impl BuildResources<'_> {
 pub struct ScopedIndex {
     pub index: MavenIndex,
     pub unindexed: Vec<UnindexedClasspathEntry>,
+    /// The POMs of the reactor modules whose selected class directory does not exist, in
+    /// path order; the index holds nothing of those directories.
+    pub unbuilt: Vec<PathBuf>,
     pub records: RecordReuse,
 }
 
@@ -331,6 +334,8 @@ impl MavenIndex {
     /// packaged JARs and class directories such as `target/classes`. A selected entry that
     /// is missing, outside both, or a reactor output without resolvable module coordinates
     /// is not indexed and is reported in [`ScopedIndex::unindexed`], never dropped silently.
+    /// The one exception is a missing `target/classes` or `target/test-classes` of a reactor
+    /// module, which is not built yet and is reported in [`ScopedIndex::unbuilt`].
     pub fn build_scoped(
         repository_root: Option<&Path>,
         reactor: &ReactorLayout<'_>,
@@ -364,15 +369,21 @@ impl MavenIndex {
         let repository_root = repository_root.as_deref();
         let mut jars = BTreeMap::new();
         let mut unindexed = Vec::new();
+        let mut unbuilt = BTreeSet::new();
         for path in classpath {
             crate::blocking::checkpoint()?;
             let path = match path.canonicalize() {
                 Ok(path) => path,
                 Err(_) => {
-                    unindexed.push(UnindexedClasspathEntry {
-                        path: path.clone(),
-                        reason: UnindexedReason::Missing,
-                    });
+                    match reactor.unbuilt_output(path) {
+                        Some(module) => {
+                            unbuilt.insert(module);
+                        }
+                        None => unindexed.push(UnindexedClasspathEntry {
+                            path: path.clone(),
+                            reason: UnindexedReason::Missing,
+                        }),
+                    }
                     continue;
                 }
             };
@@ -408,6 +419,7 @@ impl MavenIndex {
         Ok(ScopedIndex {
             index,
             unindexed,
+            unbuilt: unbuilt.into_iter().collect(),
             records,
         })
     }
@@ -430,6 +442,7 @@ impl MavenIndex {
             max_results,
             max_source_bytes,
             stale_reactor_outputs: false,
+            unbuilt_modules: Vec::new(),
         };
         let (records, reuse) = read_records(jars, max_source_bytes, resources)?;
 

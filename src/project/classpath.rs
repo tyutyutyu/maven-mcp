@@ -10,6 +10,17 @@ use super::{
     ProjectOutput, executed_modules, run_trace::MavenOperation, strip_ansi,
 };
 
+/// Run before the classpath goal so that Maven resolves an unbuilt reactor sibling to its
+/// output directory.
+const UNBUILT_REACTOR_PHASE: &str = "test-compile";
+/// Asks Maven to skip the compilation and resource processing of that phase. A plugin or POM
+/// configuration may ignore them.
+const UNBUILT_REACTOR_PROPERTIES: [&str; 3] = [
+    "-Dmaven.main.skip=true",
+    "-Dmaven.test.skip=true",
+    "-Dmaven.resources.skip=true",
+];
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[schemars(description = "Which classpath to resolve: build (compile) or test")]
@@ -40,6 +51,17 @@ pub struct MavenClasspathPaths {
     pub build: MavenBuildResult,
 }
 
+/// What a classpath run is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClasspathRun {
+    /// The `get_maven_classpath` tool.
+    Tool,
+    /// The first run of an index build.
+    Index,
+    /// The second run of an index build, behind [`UNBUILT_REACTOR_PHASE`].
+    UnbuiltReactor,
+}
+
 impl MavenRunner {
     pub async fn build_classpath(
         &self,
@@ -59,7 +81,34 @@ impl MavenRunner {
         module: Option<&str>,
         kind: ClasspathKind,
     ) -> MavenClasspathPaths {
+        self.run_classpath_goal(module, kind, ClasspathRun::Tool)
+            .await
+    }
+
+    /// The test classpath of the whole reactor for an index build. Unlike
+    /// [`Self::build_classpath_paths`], it writes no file into the project.
+    pub async fn build_index_classpath_paths(&self) -> MavenClasspathPaths {
+        self.run_classpath_goal(None, ClasspathKind::Test, ClasspathRun::Index)
+            .await
+    }
+
+    /// The test classpath of a reactor with unbuilt sibling modules: the goal runs behind
+    /// `test-compile` with compilation and resource processing skipped, so an unbuilt sibling
+    /// is listed as its output directory, which may not exist. Like
+    /// [`Self::build_index_classpath_paths`], it writes no file into the project itself.
+    pub async fn build_unbuilt_reactor_classpath_paths(&self) -> MavenClasspathPaths {
+        self.run_classpath_goal(None, ClasspathKind::Test, ClasspathRun::UnbuiltReactor)
+            .await
+    }
+
+    async fn run_classpath_goal(
+        &self,
+        module: Option<&str>,
+        kind: ClasspathKind,
+        purpose: ClasspathRun,
+    ) -> MavenClasspathPaths {
         let started = Instant::now();
+        let unbuilt_reactor = purpose == ClasspathRun::UnbuiltReactor;
         let refused = |error: String| MavenClasspathPaths {
             artifacts: Vec::new(),
             paths: Vec::new(),
@@ -71,19 +120,27 @@ impl MavenRunner {
             Ok(arguments) => arguments,
             Err(error) => return refused(error.to_string()),
         };
+        arguments.extend(unbuilt_reactor.then(|| OsString::from(UNBUILT_REACTOR_PHASE)));
         arguments.push(OsString::from("dependency:build-classpath"));
         arguments.push(OsString::from(match kind {
             ClasspathKind::Build => "-DincludeScope=compile",
             ClasspathKind::Test => "-DincludeScope=test",
         }));
         arguments.push(OsString::from("-Dmdep.outputAbsoluteArtifactFilename=true"));
+        if unbuilt_reactor {
+            arguments.extend(UNBUILT_REACTOR_PROPERTIES.map(OsString::from));
+        }
         let (_permit, wait) = match self.acquire_permit(MavenOperation::Classpath).await {
             Ok(acquired) => acquired,
             Err(error) => return refused(error.to_string()),
         };
         // The project is only written after the permit wait, which it may have changed in.
         // Without a usable output directory the classpath is read from stdout.
-        let output = ClasspathOutput::prepare(self).ok();
+        let output = match purpose {
+            ClasspathRun::Tool => ClasspathOutput::in_project(self),
+            ClasspathRun::Index | ClasspathRun::UnbuiltReactor => ClasspathOutput::private(self),
+        }
+        .ok();
         arguments.extend(output.as_ref().map(ClasspathOutput::argument));
         let executed = self
             .execute_permitted(
