@@ -8,6 +8,8 @@ becomes the GitHub Release notes.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-27
+
 ### Added
 
 - While a tool call with a progress token runs, the server sends
