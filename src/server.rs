@@ -20,6 +20,7 @@ mod handler;
 mod index_build;
 mod index_persist;
 mod persistence;
+mod progress;
 mod project_index;
 mod requests;
 mod response_limit;

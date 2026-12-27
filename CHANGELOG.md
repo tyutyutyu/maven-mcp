@@ -10,6 +10,10 @@ becomes the GitHub Release notes.
 
 ### Added
 
+- While a tool call with a progress token runs, the server sends
+  `notifications/progress` at once and then every 15 seconds, so a host that
+  resets its request timeout on progress no longer aborts long Maven runs and
+  first index builds. See [Troubleshooting](README.md#troubleshooting).
 - Host configuration examples for Claude Code (`.mcp.json` and `claude mcp
   add`), Cursor (`.cursor/mcp.json`) and VS Code (`.vscode/mcp.json`). See
   [Host configuration](README.md#host-configuration).

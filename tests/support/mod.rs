@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use rmcp::{
-    RoleClient, ServiceExt,
+    ClientHandler, RoleClient, ServiceExt,
     service::RunningService,
     transport::{ConfigureCommandExt, TokioChildProcess},
 };
@@ -204,6 +204,19 @@ impl TestServer {
         Ok((client, process_id, stderr))
     }
 
+    /// Like [`Self::connect_with_limits`], but `handler` receives what the server sends.
+    pub async fn connect_with_handler<H: ClientHandler>(
+        &self,
+        handler: H,
+        limits: &[(&str, &str)],
+    ) -> Result<RunningService<RoleClient, H>> {
+        let transport = TokioChildProcess::new(self.server_command(limits))?;
+        tokio::time::timeout(Duration::from_secs(300), handler.serve(transport))
+            .await
+            .context("STDIO MCP server startup timed out")?
+            .context("STDIO MCP client initialization failed")
+    }
+
     async fn serve(transport: TokioChildProcess) -> Result<(RunningService<RoleClient, ()>, u32)> {
         let process_id = transport.id().context("missing STDIO server process id")?;
         let client = tokio::time::timeout(Duration::from_secs(300), ().serve(transport))
@@ -213,7 +226,8 @@ impl TestServer {
         Ok((client, process_id))
     }
 
-    fn server_command(&self, limits: &[(&str, &str)]) -> tokio::process::Command {
+    /// The server process of this fixture, for a test that speaks to it without a client.
+    pub fn server_command(&self, limits: &[(&str, &str)]) -> tokio::process::Command {
         tokio::process::Command::new(env!("CARGO_BIN_EXE_maven-mcp")).configure(|command| {
             command
                 .env("MAX_RESULTS", "50")

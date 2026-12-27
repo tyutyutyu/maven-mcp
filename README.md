@@ -636,8 +636,13 @@ times out while starting the server either could not run the binary or is
 waiting for a binary that exited with a configuration error; check both as shown
 above. A long first call is the first project index: classpath resolution
 through Maven plus reading every classpath JAR, from seconds to a few minutes.
-Keep a configured host tool timeout (Codex `tool_timeout_sec`, Copilot and Claude
-Code `timeout`) at least as long as `MAVEN_TIMEOUT_SECONDS` (300 seconds by default). A Maven run
+For a call with a progress token, the server sends `notifications/progress` at
+once and then every 15 seconds while the call runs, so a host that resets its tool
+timeout on progress (Copilot CLI) waits for a Maven run as long as
+`MAVEN_TIMEOUT_SECONDS` allows. A host without progress-based reset, or with a
+limit on the total time, still needs a tool timeout (Codex `tool_timeout_sec`,
+Copilot and Claude Code `timeout`) at least as long as `MAVEN_TIMEOUT_SECONDS`
+(300 seconds by default). A Maven run
 that reaches `MAVEN_TIMEOUT_SECONDS` is stopped together with its process group
 and reported as `Maven failed with outcome Timeout`. Later calls and new sessions
 are fast, because they reuse the in-memory index and the

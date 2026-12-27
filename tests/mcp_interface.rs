@@ -1,17 +1,27 @@
 //! The public MCP tool catalog and error contract over STDIO: build identity, tool names,
-//! annotations, input and output schemas, terminology and error semantics.
+//! annotations, input and output schemas, terminology, error semantics and progress.
 
 mod support;
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
 
-use anyhow::Result;
-use rmcp::model::CallToolRequestParams;
+use anyhow::{Context, Result};
+use rmcp::model::{
+    CallToolRequest, CallToolRequestParams, ClientRequest, ProgressNotificationParam, ServerResult,
+};
+use rmcp::service::{NotificationContext, PeerRequestOptions};
+use rmcp::{ClientHandler, RoleClient};
 use serde_json::{Map, Value, json};
 use support::TestServer;
-use support::calls::call_error;
-use support::project::{assert_schema_properties, listed_tools, output_schema, project_client};
+use support::calls::{arguments, call_error, structured};
+use support::project::{
+    LONG_MAVEN, assert_schema_properties, listed_tools, output_schema, project_client,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::sync::mpsc;
 
 #[tokio::test]
 async fn initialize_reports_the_embedded_build_identity() -> Result<()> {
@@ -901,6 +911,247 @@ async fn test_tool_schemas_cover_the_test_phase_and_the_report_sources() -> Resu
             name == "get_jacoco_coverage_gaps",
             "{name}: {required:?}"
         );
+    }
+    Ok(())
+}
+
+/// Forwards every progress notification of the server to the test.
+struct ProgressRecorder(mpsc::UnboundedSender<ProgressNotificationParam>);
+
+impl ClientHandler for ProgressRecorder {
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let _ = self.0.send(params);
+    }
+}
+
+/// A server process spoken to in JSON-RPC lines: the `rmcp` client names a progress token in
+/// every request, and it does not keep the order of notifications and responses.
+struct RawClient {
+    _child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: Lines<BufReader<tokio::process::ChildStdout>>,
+    /// Every message of the server, in the order it was written.
+    received: Vec<Value>,
+}
+
+impl RawClient {
+    async fn start(server: &TestServer, limits: &[(&str, &str)]) -> Result<Self> {
+        let mut child = server
+            .server_command(limits)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdin = child.stdin.take().context("missing server stdin")?;
+        let stdout = child.stdout.take().context("missing server stdout")?;
+        let mut client = Self {
+            _child: child,
+            stdin,
+            stdout: BufReader::new(stdout).lines(),
+            received: Vec::new(),
+        };
+        client
+            .send(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "progress-test", "version": "1.0" }
+                }
+            }))
+            .await?;
+        client.response(1).await?;
+        client
+            .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await?;
+        Ok(client)
+    }
+
+    async fn send(&mut self, message: Value) -> Result<()> {
+        self.stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await?;
+        Ok(())
+    }
+
+    /// Sends a `run_maven` call, with `_meta.progressToken` when `token` is given.
+    async fn run_maven(&mut self, id: u64, project: &Path, token: Option<&str>) -> Result<()> {
+        let mut params = json!({
+            "name": "run_maven",
+            "arguments": {
+                "project_path": project.display().to_string(),
+                "arguments": ["validate"]
+            }
+        });
+        if let Some(token) = token {
+            params["_meta"] = json!({ "progressToken": token });
+        }
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params}))
+            .await
+    }
+
+    async fn next_message(&mut self) -> Result<Value> {
+        let line = tokio::time::timeout(Duration::from_secs(10), self.stdout.next_line())
+            .await
+            .context("no message from the server in time")??
+            .context("server closed stdout")?;
+        let message: Value = serde_json::from_str(&line)?;
+        self.received.push(message.clone());
+        Ok(message)
+    }
+
+    async fn response(&mut self, id: u64) -> Result<Value> {
+        loop {
+            let message = self.next_message().await?;
+            if message["id"] == id {
+                return Ok(message);
+            }
+        }
+    }
+
+    /// The positions of the progress notifications for `token` among the received messages.
+    fn progress_positions(&self, token: &str) -> Vec<usize> {
+        self.received
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| {
+                message["method"] == "notifications/progress"
+                    && message["params"]["progressToken"] == token
+            })
+            .map(|(position, _)| position)
+            .collect()
+    }
+
+    fn response_position(&self, id: u64) -> Option<usize> {
+        self.received.iter().position(|message| message["id"] == id)
+    }
+}
+
+fn without_duration(mut result: Value) -> Value {
+    let duration = result
+        .as_object_mut()
+        .and_then(|fields| fields.remove("duration_ms"));
+    assert!(duration.is_some(), "{result}");
+    result
+}
+
+const HELD_MAVEN_BODY: &str = "echo '[INFO] BUILD SUCCESS'";
+
+#[tokio::test]
+async fn a_running_call_reports_progress_and_returns_its_usual_result() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().context("project fixture")?.to_owned();
+    let gate = support::MavenReportGate::new(&project, HELD_MAVEN_BODY)?;
+    let (sender, mut progress) = mpsc::unbounded_channel();
+    let client = server
+        .connect_with_handler(ProgressRecorder(sender), LONG_MAVEN)
+        .await?;
+
+    let request = CallToolRequestParams::new("run_maven").with_arguments(arguments(json!({
+        "project_path": project.display().to_string(),
+        "arguments": ["validate"]
+    })));
+    // The client chooses the progress token of the request.
+    let handle = client
+        .send_cancellable_request(
+            ClientRequest::CallToolRequest(CallToolRequest::new(request)),
+            PeerRequestOptions::no_options(),
+        )
+        .await?;
+    let token = handle.progress_token.clone();
+    let first = tokio::time::timeout(Duration::from_secs(10), progress.recv())
+        .await
+        .context("no progress while Maven was held")?
+        .context("progress channel closed")?;
+    gate.wait_started().await?;
+    gate.release()?;
+    let ServerResult::CallToolResult(response) = handle.await_response().await? else {
+        panic!("run_maven must answer with a tool result");
+    };
+    client.cancel().await?;
+
+    assert_eq!(first.progress_token, token);
+    assert_eq!(first.progress, 1.0);
+    assert_eq!(first.total, None);
+    assert_eq!(first.message.as_deref(), Some("running"));
+
+    let mut raw = RawClient::start(&server, LONG_MAVEN).await?;
+    raw.run_maven(2, &project, None).await?;
+    let without_token = raw.response(2).await?;
+    assert_eq!(
+        without_duration(structured(response)),
+        without_duration(without_token["result"]["structuredContent"].clone())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn progress_needs_a_token_and_never_follows_the_response() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().context("project fixture")?.to_owned();
+    let gate = support::MavenReportGate::new(&project, HELD_MAVEN_BODY)?;
+    let mut client = RawClient::start(&server, LONG_MAVEN).await?;
+
+    client.run_maven(2, &project, Some("cancelled")).await?;
+    while client.progress_positions("cancelled").is_empty() {
+        client.next_message().await?;
+    }
+    client
+        .send(json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": { "requestId": 2 }
+        }))
+        .await?;
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}))
+        .await?;
+    client.response(3).await?;
+    gate.release()?;
+
+    let before_untokened = client.received.len();
+    client.run_maven(4, &project, None).await?;
+    let untokened = client.response(4).await?;
+    assert_eq!(
+        untokened["result"]["structuredContent"]["status"], "success",
+        "{untokened}"
+    );
+    assert_eq!(
+        client.received.len(),
+        before_untokened + 1,
+        "a call without a token gets its response only: {:?}",
+        &client.received[before_untokened..]
+    );
+
+    client.run_maven(5, &project, Some("succeeded")).await?;
+    let succeeded = client.response(5).await?;
+    assert_eq!(
+        succeeded["result"]["structuredContent"]["status"], "success",
+        "{succeeded}"
+    );
+    let outside = project.join("no-such-project");
+    client.run_maven(6, &outside, Some("failed")).await?;
+    let failed = client.response(6).await?;
+    assert!(
+        failed["error"].is_object() || failed["result"]["isError"] == true,
+        "{failed}"
+    );
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}))
+        .await?;
+    client.response(7).await?;
+
+    assert_eq!(client.progress_positions("cancelled").len(), 1);
+    assert_eq!(client.response_position(2), None);
+    for (token, id) in [("succeeded", 5), ("failed", 6)] {
+        let positions = client.progress_positions(token);
+        let response = client.response_position(id).context("response")?;
+        assert_eq!(positions.len(), 1, "{token}: {:?}", client.received);
+        assert!(positions[0] < response, "{token}: {:?}", client.received);
     }
     Ok(())
 }
