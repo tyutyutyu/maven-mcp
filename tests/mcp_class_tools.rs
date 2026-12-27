@@ -49,6 +49,7 @@ async fn case_colliding_classes_are_listed_and_an_ambiguous_name_is_a_protocol_e
         "describe_class",
         "get_class_source",
         "get_declaration_source",
+        "get_declaration_doc",
     ] {
         let error = call_error(
             &client,
@@ -1104,5 +1105,129 @@ async fn each_jar_is_diagnosed_under_its_own_archive_budget() -> Result<()> {
         "{health}"
     );
     client.cancel().await?;
+    Ok(())
+}
+
+const DOCUMENTED_JAVA: &str = r#"package org.example;
+
+/** A documented class. */
+public class Documented {
+    /**
+     * Takes a number.
+     */
+    public void put(int value) {}
+
+    public void put(String value) {}
+}
+"#;
+
+#[tokio::test]
+async fn declaration_doc_returns_the_comment_of_a_class_and_of_a_selected_overload() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let documented = support::member_class(
+        "org/example/Documented",
+        &[],
+        &[("put", "(I)V"), ("put", "(Ljava/lang/String;)V")],
+    );
+    server.replace_helper_classes(&[("org/example/Documented.class", &documented)])?;
+    server
+        .replace_helper_sources(&[("org/example/Documented.java", DOCUMENTED_JAVA.as_bytes())])?;
+    let project_path = server.project_path().unwrap().display().to_string();
+    let client = server.connect().await?;
+    let doc = |member: Option<(&str, &str)>| {
+        let mut request = json!({
+            "project_path": project_path,
+            "class_name": "org.example.Documented"
+        });
+        if let Some((name, descriptor)) = member {
+            request["member_name"] = json!(name);
+            request["descriptor"] = json!(descriptor);
+        }
+        call(&client, "get_declaration_doc", request)
+    };
+
+    let class = doc(None).await?;
+    assert_eq!(class["results"][0]["doc"], "/** A documented class. */");
+    assert_eq!(class["results"][0]["start_line"], 3);
+    assert_eq!(class["results"][0]["end_line"], 3);
+
+    let method = doc(Some(("put", "(I)V"))).await?;
+    let result = &method["results"][0];
+    assert_eq!(result["source"], "sources_jar");
+    assert_eq!(result["documented"], true);
+    assert_eq!(result["doc"], "/**\n     * Takes a number.\n     */");
+    assert_eq!(
+        (
+            &result["start_line"],
+            &result["end_line"],
+            &result["declaration_line"]
+        ),
+        (&json!(5), &json!(7), &json!(8))
+    );
+    assert_eq!(result["jar"]["coordinate"], "org.libs:helper:2.0:sources");
+
+    let undocumented = doc(Some(("put", "(Ljava/lang/String;)V"))).await?;
+    let result = &undocumented["results"][0];
+    assert_eq!(result["documented"], false);
+    assert_eq!(result.get("doc"), None);
+    assert_eq!(result.get("start_line"), None);
+    assert_eq!(result["declaration_line"], 10);
+
+    let unproven = doc(Some(("put", "(J)V"))).await?;
+    assert_eq!(unproven["results"], json!([]));
+    assert_eq!(unproven["unresolved"], json!([]));
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn declaration_doc_reads_the_javadoc_jar_only_without_a_sources_jar() -> Result<()> {
+    let server = TestServer::start_with_project().await?;
+    let project = server.project_path().unwrap();
+    let artifact = project.join("execution-repository/org/libs/helper/2.0");
+    support::write_jar(
+        &artifact.join("helper-2.0-javadoc.jar"),
+        &[(
+            "org/example/Foo.html",
+            b"<html><body><main><h1>Class Foo</h1><p>From the page.</p></main></body></html>",
+        )],
+    )?;
+    let request = json!({
+        "project_path": project.display().to_string(),
+        "class_name": "org.example.Foo"
+    });
+    let client = server.connect().await?;
+
+    let with_sources = call(&client, "get_declaration_doc", request.clone()).await?;
+    assert_eq!(with_sources["results"][0]["source"], "sources_jar");
+
+    std::fs::remove_file(artifact.join("helper-2.0-sources.jar"))?;
+    let without_sources = call(&client, "get_declaration_doc", request.clone()).await?;
+    let result = &without_sources["results"][0];
+    assert_eq!(result["source"], "javadoc_jar");
+    assert_eq!(result["doc"], "Class Foo\nFrom the page.");
+    assert_eq!(result["entry"], "org/example/Foo.html");
+    assert_eq!(result["jar"]["coordinate"], "org.libs:helper:2.0:javadoc");
+    client.cancel().await?;
+
+    let (limited, _) = server
+        .connect_with_limits(&[
+            ("MAX_SOURCE_BYTES", "65536"),
+            ("MAX_JAR_INFLATED_BYTES", "4096"),
+        ])
+        .await?;
+    support::write_jar(
+        &artifact.join("helper-2.0-javadoc.jar"),
+        &[("org/example/Foo.html", &[b'a'; 8192])],
+    )?;
+    let error = call_error(&limited, "get_declaration_doc", request).await;
+    assert_contains_all(
+        &error,
+        &[
+            "-32602",
+            "archive `helper-2.0-javadoc.jar` exceeds `MAX_JAR_INFLATED_BYTES`",
+        ],
+    );
+    limited.cancel().await?;
     Ok(())
 }

@@ -344,6 +344,22 @@ scenarios:
           name: org.example.Foo
           entry: org/example/Foo.java
 
+  - id: scoped-source-declaration-without-documentation
+    title: Report a declaration without a documentation comment
+    description: The source declares the class without a Javadoc comment, which the result states instead of being empty.
+    tool: get_declaration_doc
+    arguments:
+      class_name: org.example.Foo
+    expect:
+      result_count: 1
+      contains:
+        - class_name: org.example.Foo
+          kind: class
+          source: sources_jar
+          entry: org/example/Foo.java
+          documented: false
+          declaration_line: 1
+
   - id: scoped-source-declaration-unresolved-member
     title: Report a member the source does not declare
     description: The classfile field value has no declaration in the scoped source, so it is reported as unresolved instead of an arbitrary source fragment.

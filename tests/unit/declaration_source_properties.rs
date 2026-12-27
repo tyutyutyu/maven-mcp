@@ -353,7 +353,7 @@ proptest! {
         source in source_soup(),
         language in language(),
     ) {
-        let tokens = Lexer::tokenize(&source, language);
+        let tokens = Lexer::tokenize(&source, language).tokens;
         let mut previous_end = 0;
         for token in &tokens {
             prop_assert!(previous_end <= token.start && token.start < token.end);
@@ -411,6 +411,13 @@ proptest! {
                         slice.source,
                         lines[slice.start_line - 1..slice.end_line].join("\n")
                     );
+                    if let Some(documentation) = slice.documentation {
+                        prop_assert!(1 <= documentation.start_line);
+                        prop_assert!(documentation.start_line <= documentation.end_line);
+                        prop_assert!(documentation.end_line <= slice.start_line.max(lines.len()));
+                        prop_assert!(source.contains(&documentation.text));
+                        prop_assert!(documentation.text.starts_with('/'));
+                    }
                 }
                 SliceOutcome::Unresolved { candidate_lines, .. } => {
                     for line in candidate_lines {
@@ -432,8 +439,8 @@ proptest! {
             .map(|(trivia, lexeme)| format!("{trivia}{lexeme}"))
             .chain([tail])
             .collect::<String>();
-        let plain_tokens = Lexer::tokenize(&plain, language);
-        let spaced_tokens = Lexer::tokenize(&spaced, language);
+        let plain_tokens = Lexer::tokenize(&plain, language).tokens;
+        let spaced_tokens = Lexer::tokenize(&spaced, language).tokens;
         prop_assert_eq!(texts(&plain, &plain_tokens), expected.clone(), "{:?}", plain);
         prop_assert_eq!(texts(&spaced, &spaced_tokens), expected, "{:?}", spaced);
         prop_assert_eq!(
@@ -501,6 +508,7 @@ fn an_unterminated_text_block_ends_on_the_last_line_of_the_source() {
             start_line: 1,
             end_line: 2,
             source: "class C {\n    String x = \"\"\"".to_owned(),
+            documentation: None,
         })
     );
 }

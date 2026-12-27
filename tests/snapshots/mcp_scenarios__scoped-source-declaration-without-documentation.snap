@@ -1,0 +1,30 @@
+---
+source: tests/mcp_scenarios.rs
+expression: execution.response
+---
+{
+  "results": [
+    {
+      "class_name": "org.example.Foo",
+      "kind": "class",
+      "name": "org.example.Foo",
+      "source": "sources_jar",
+      "jar": {
+        "coordinate": "org.libs:helper:2.0:sources",
+        "group_id": "org.libs",
+        "artifact_id": "helper",
+        "version": "2.0",
+        "classifier": "sources",
+        "path": "org/libs/helper/2.0/helper-2.0-sources.jar",
+        "class_count": 0,
+        "entry_count": 1
+      },
+      "entry": "org/example/Foo.java",
+      "documented": false,
+      "declaration_line": 1,
+      "truncated": false
+    }
+  ],
+  "ambiguous_candidates": [],
+  "unresolved": []
+}
