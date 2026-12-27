@@ -181,6 +181,56 @@ pub(super) fn preflight_archive(
     cancel: &CancellationToken,
 ) -> Result<ArchiveFile> {
     let mut file = ArchiveFile::open(path)?;
+    let DeclaredDirectory {
+        count,
+        size,
+        end,
+        tail_start,
+    } = read_end_records(&mut file, path)?;
+    if count > budget.jar_entries as u64 {
+        return Err(budget.jar_entries_limit(path, count).into());
+    }
+    if count > budget.remaining_entries() {
+        return Err(budget.index_entries_limit(path, count).into());
+    }
+    if size > MAX_CENTRAL_DIRECTORY_BYTES {
+        return Err(central_directory_limit(path, size).into());
+    }
+    let start = end
+        .checked_sub(size)
+        .context("invalid central directory size")?;
+    // The tail already holds the rest of the directory, often all of it.
+    if start < tail_start {
+        file.load(start, end.min(tail_start))?;
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let (entries, files) = count_central_entries(&mut file, path, size, budget, cancel)?;
+    if entries as u64 != count {
+        bail!("central directory entry count mismatch");
+    }
+    file.preflighted = Some(CheckedDirectory {
+        start,
+        entries,
+        files,
+    });
+    Ok(file)
+}
+
+/// What the end records declare of the central directory.
+struct DeclaredDirectory {
+    /// Entries.
+    count: u64,
+    /// Bytes.
+    size: u64,
+    /// The position behind the directory.
+    end: u64,
+    /// The position from which the tail of the file is loaded.
+    tail_start: u64,
+}
+
+/// Loads the tail of the file and reads its end of central directory record, the ZIP64 one
+/// when the classic fields overflow.
+fn read_end_records(file: &mut ArchiveFile, path: &Path) -> Result<DeclaredDirectory> {
     let length = file.length;
     let tail_start = length - length.min(TAIL_BYTES);
     file.load(tail_start, length)?;
@@ -220,23 +270,23 @@ pub(super) fn preflight_archive(
         size = u64::from_le_bytes(header[40..48].try_into()?);
         central_end = zip64_offset;
     }
-    if count > budget.jar_entries as u64 {
-        return Err(budget.jar_entries_limit(path, count).into());
-    }
-    if count > budget.remaining_entries() {
-        return Err(budget.index_entries_limit(path, count).into());
-    }
-    if size > MAX_CENTRAL_DIRECTORY_BYTES {
-        return Err(central_directory_limit(path, size).into());
-    }
-    let start = central_end
-        .checked_sub(size)
-        .context("invalid central directory size")?;
-    // The tail already holds the rest of the directory, often all of it.
-    if start < tail_start {
-        file.load(start, central_end.min(tail_start))?;
-    }
-    file.seek(SeekFrom::Start(start))?;
+    Ok(DeclaredDirectory {
+        count,
+        size,
+        end: central_end,
+        tail_start,
+    })
+}
+
+/// Walks the `size` bytes of central headers from the current position and charges each entry;
+/// returns how many entries and, of those, how many files there are.
+fn count_central_entries(
+    file: &mut ArchiveFile,
+    path: &Path,
+    size: u64,
+    budget: &mut ArchiveBudget,
+    cancel: &CancellationToken,
+) -> Result<(usize, usize)> {
     let (mut consumed, mut entries, mut files) = (0u64, 0usize, 0usize);
     let mut name = Vec::new();
     while consumed < size {
@@ -271,15 +321,7 @@ pub(super) fn preflight_archive(
         }
         file.seek(SeekFrom::Current((variable_bytes - names) as i64))?;
     }
-    if entries as u64 != count {
-        bail!("central directory entry count mismatch");
-    }
-    file.preflighted = Some(CheckedDirectory {
-        start,
-        entries,
-        files,
-    });
-    Ok(file)
+    Ok((entries, files))
 }
 
 /// The position of the end of central directory record in `tail`, the end of the file: the
