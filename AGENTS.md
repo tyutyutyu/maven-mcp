@@ -32,8 +32,35 @@ that it links. This file is the source of agent-specific development rules.
   the only version source, and the commit embedded
   through `MAVEN_MCP_BUILD_COMMIT`) for `--version`, `serverInfo.version` and stats.
 - `src/config.rs`: environment configuration and request-independent limits.
-- `src/index.rs`: Maven layout recognition, JAR/ZIP processing, the in-memory
-  index, and all search operations.
+- `src/index.rs`: the module root of the index layer (Maven layout recognition,
+  JAR/ZIP processing, the in-memory index and all search operations); it only
+  declares the modules below `src/index/` and names what they share. No file there
+  exceeds 800 lines and no function 80 lines.
+- `src/index/model.rs`: the public results and arguments of the index operations.
+- `src/index/record.rs`: what the index holds of one JAR or class directory.
+- `src/index/maven_index.rs`: the `MavenIndex` type, its statistics and the selection
+  of its JARs and classes.
+- `src/index/build.rs`: index construction: which artifacts are read, on which
+  workers, and what is merged.
+- `src/index/layout.rs`: Maven repository layout: coordinates, attached JARs and
+  containment in the repository.
+- `src/index/reactor.rs`: reactor module outputs and the identity of every selected
+  classpath entry.
+- `src/index/archive.rs`: class archives (JARs and class directories): their budgets,
+  entries, the bounded whole-entry read and the multi-release manifest rule.
+- `src/index/facts.rs`: the hierarchy, reference and provider facts of one binary JAR.
+- `src/index/classfile.rs`: class file parsing and the description of one class.
+- `src/index/api_diff.rs`: the public and protected API comparison of two versions.
+- `src/index/pom.rs`: the POM descriptor of one artifact.
+- `src/index/health.rs`: the files of one artifact version in the local repository.
+- `src/index/search/`: the searches and lookups over a built index: `classes.rs` (JAR,
+  class and member names, class descriptions), `content.rs` (JAR entries, resource and
+  source text), `graph.rs` (type hierarchy, class references, providers), `source.rs`
+  (class source entry resolution) and `declarations.rs` (declaration source and
+  documentation).
+- `src/index/instrumentation.rs`: the counters through which unit tests observe a search.
+- `src/index/declaration_source.rs`: locates one declaration and its documentation
+  comment in Java or Kotlin source text.
 - `src/index/repository_root.rs`: derives the canonical local repository root from the
   classpath entries (configured root, innermost `repository` directory shared by all entries,
   else the common ancestor of the group directories) and rejects a classpath that mixes
