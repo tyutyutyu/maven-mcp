@@ -92,7 +92,28 @@ that it links. This file is the source of agent-specific development rules.
   rebuild on damage, the byte budget, and skipping a busy or locked cache.
 - `src/project_cache.rs`: per-project runner and index cache: file fingerprints,
   generations, single-flight index builds, and the shared memory budget.
-- `src/server.rs`: MCP request/output types, tool definitions, and handlers.
+- `src/server.rs`: the module root of the server layer; it only declares the modules below
+  `src/server/`, re-exports the argument types and holds the `MavenMcpServer` state. No file
+  there exceeds 800 lines.
+- `src/server/requests.rs`: the argument types of the tools, with the shared `ProjectPath`,
+  and the response types that only the server defines.
+- `src/server/tools_index.rs`: the tools that read the project index or the artifacts of the
+  local repository.
+- `src/server/tools_maven.rs`: the tools of the Maven project: its model, the Maven runs and
+  the reports they leave.
+- `src/server/handler.rs`: construction and shutdown, the pools of blocking jobs, the
+  combined tool router, the server instructions and the `ServerHandler`.
+- `src/server/result_paging.rs`: deferring oversized results and `read_tool_result_page`.
+- `src/server/project_index.rs`: the trusted project root, its runner, the lazy index, the
+  single build per generation, invalidation and refresh.
+- `src/server/classpath_resolution.rs`: the classpath of one build, from the stored manifest
+  or Maven, with its repository root and resolution inputs.
+- `src/server/index_build.rs`: one index build: classpath checks, artifact stamps, memory
+  budget, artifact scan and publication.
+- `src/server/index_persist.rs`: what a published build writes to the on-disk cache, and
+  forgetting the stored classpaths of a project.
+- `src/server/runtime_publish.rs`: publication of the runtime status.
+- `src/server/failure.rs`: the MCP errors of failed heavy jobs, reads and lookups.
 - `src/server/persistence.rs`: the ordered background writes of the index cache.
 - `src/server/classpath_failure.rs`: cause categories of classpath resolution failures,
   their next steps and the internal-error mapping.
@@ -451,7 +472,8 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
   not introduce synonyms such as "trusted tree", "opt-in project", "configured
   project", or "startup index". A new shared term is added to that table in the
   same change that first uses it.
-- Keep the tool descriptions in `src/server.rs`, the tool list in `README.md`,
+- Keep the tool descriptions in `src/server/tools_*.rs` and
+  `src/server/result_paging.rs`, the tool list in `README.md`,
   and the guides (including `docs/`) consistent; `tests/mcp_interface.rs` and
   `tests/public_governance.rs` check the shared terms and every relative
   Markdown link.
@@ -464,8 +486,9 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 When adding a tool or changing a public tool contract, update all of the
 following together:
 
-1. The request/output type, tool description and tool annotations in
-   `src/server.rs`, using the README terminology. A description of a tool that
+1. The request type in `src/server/requests.rs`, the output type, and the tool
+   description and annotations in `src/server/tools_index.rs` or
+   `src/server/tools_maven.rs`, using the README terminology. A description of a tool that
    returns third-party artifact content says that the content is untrusted.
 2. The indexing or search logic and its unit tests.
 3. The expected tool-name list and `outputSchema` checks in
