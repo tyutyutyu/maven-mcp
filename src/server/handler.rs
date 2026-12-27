@@ -13,6 +13,7 @@ use tracing::Instrument;
 use super::MavenMcpServer;
 use super::failure::heavy_work_error;
 use super::persistence::Persistence;
+use super::progress::{PROGRESS_HEARTBEAT_INTERVAL, report_progress};
 use super::response_limit::{self, set_result_serialization_limit};
 use super::result_paging::{deferrable_tool_router, result_serialization_limit};
 use super::result_store::ResultStore;
@@ -166,8 +167,12 @@ impl ServerHandler for MavenMcpServer {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
         let cancellation = context.ct.clone();
+        let progress_target = context
+            .meta
+            .get_progress_token()
+            .map(|token| (context.peer.clone(), token));
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let (result, outcome) = async {
+        let execution = async {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => (
@@ -182,9 +187,11 @@ impl ServerHandler for MavenMcpServer {
                     (result, outcome)
                 }
             }
-        }
-        .instrument(trace.span())
-        .await;
+        };
+        let (result, outcome) =
+            report_progress(progress_target, PROGRESS_HEARTBEAT_INTERVAL, execution)
+                .instrument(trace.span())
+                .await;
         trace.finish(outcome);
         result
     }

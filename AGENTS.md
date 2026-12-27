@@ -119,6 +119,8 @@ that it links. This file is the source of agent-specific development rules.
   their next steps and the internal-error mapping.
 - `src/server/tool_call.rs`: the central `tools/call` debug trace (`call_id`,
   known tool name, outcome, duration).
+- `src/server/progress.rs`: the progress heartbeat of a running `tools/call`
+  that named a progress token.
 - `src/server/response_limit.rs`: the bounded structured `Json` output wrapper,
   the complete-result size check, the `deferred_result` marker, result pages and
   the deferrable output schemas.
