@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use super::{ArchiveBudget, ArchiveLimit, ClassArchive, preflight_archive};
-use crate::blocking::Cancelled;
+use crate::{blocking::Cancelled, utf8::drop_cut_character};
 
 /// Elements whose content is not documentation.
 const SKIPPED_ELEMENTS: [&str; 6] = ["script", "style", "noscript", "nav", "header", "footer"];
@@ -104,18 +104,6 @@ pub(super) fn read_class_page(
         truncated,
         entry_count: names.len(),
     }))
-}
-
-/// Removes the start of a UTF-8 character that a cut left at the end of `bytes`.
-fn drop_cut_character(bytes: &mut Vec<u8>) {
-    let tail = bytes
-        .utf8_chunks()
-        .last()
-        .map_or(&[][..], |chunk| chunk.invalid());
-    if std::str::from_utf8(tail).is_err_and(|error| error.error_len().is_none()) {
-        let length = bytes.len() - tail.len();
-        bytes.truncate(length);
-    }
 }
 
 /// The page `a/b/Outer.Inner.html` of `a.b.Outer$Inner`: the exact entry, else the first one

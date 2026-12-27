@@ -269,11 +269,12 @@ No source fragment is guessed. Without `member_name` the class itself is
 returned; with `member_name` but without `descriptor`, several classfile
 overloads are still reported in `ambiguous_candidates`.
 
-Each source is read up to `MAX_SOURCE_BYTES`. When it was cut, `truncated` is
-`true` on both results and unresolved entries, a declaration that runs past the
-limit ends at the last code token that was read, and an overload whose parameter
-list was cut off is never returned as a match: it is reported as `ambiguous`
-together with a complete match, and as `unproven` when no complete match exists. An artifact without a `-sources.jar`
+Each source is read up to `MAX_SOURCE_BYTES`, cut at a UTF-8 character boundary.
+When it was cut, `truncated` is `true` on both results and unresolved entries, a
+declaration that runs past the limit ends at the last code token that was read,
+and an overload whose parameter list was cut off is never returned as a match:
+it is reported as `ambiguous` together with a complete match, and as `unproven`
+when no complete match exists. An artifact without a `-sources.jar`
 produces neither a result nor an unresolved entry. A Kotlin file facade (`UtilsKt`)
 has no type declaration in its source, so its class and top-level members are
 reported as `not_found`; `get_class_source` returns the whole file.

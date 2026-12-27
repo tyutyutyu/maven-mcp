@@ -32,6 +32,7 @@ that it links. This file is the source of agent-specific development rules.
   the only version source, and the commit embedded
   through `MAVEN_MCP_BUILD_COMMIT`) for `--version`, `serverInfo.version` and stats.
 - `src/config.rs`: environment configuration and request-independent limits.
+- `src/utf8.rs`: the cut of byte-limited text at a UTF-8 character boundary.
 - `src/index.rs`: the module root of the index layer (Maven layout recognition,
   JAR/ZIP processing, the in-memory index and all search operations); it only
   declares the modules below `src/index/` and names what they share. No file there

@@ -22,3 +22,4 @@ mod property_config;
 pub mod redaction;
 pub mod runtime_stats;
 pub mod server;
+mod utf8;

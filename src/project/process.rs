@@ -28,6 +28,7 @@ use super::{
 };
 use crate::config::{ChildEnvironment, JavaEnvironment};
 use crate::redaction::redact_cut_start;
+use crate::utf8::drop_cut_character;
 
 const JENV_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -304,13 +305,15 @@ impl MavenRunner {
     }
 
     /// The redacted captured output of one stream: the tail of a failed run that exceeded the
-    /// capture limit, else the captured prefix.
-    fn redact_output(&self, output: BoundedOutput, failed: bool) -> (String, usize) {
+    /// capture limit, else the captured prefix, which ends with a whole character.
+    fn redact_output(&self, mut output: BoundedOutput, failed: bool) -> (String, usize) {
         if failed && output.truncated {
-            self.redact_tail(&output.whole_lines_tail())
-        } else {
-            self.redact(&output.bytes)
+            return self.redact_tail(&output.whole_lines_tail());
         }
+        if output.truncated {
+            drop_cut_character(&mut output.bytes);
+        }
+        self.redact(&output.bytes)
     }
 
     /// Like [`Self::redact`], for output whose start was cut off.

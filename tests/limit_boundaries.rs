@@ -4,7 +4,7 @@
 mod support;
 
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use serde_json::json;
 use support::TestServer;
 use support::calls::{Client, call};
 
@@ -23,23 +23,6 @@ struct Boundary {
 impl Boundary {
     fn truncated(&self) -> bool {
         self.content.len() > BYTE_LIMIT
-    }
-
-    /// Whether the limit falls inside a character.
-    fn splits_a_character(&self) -> bool {
-        self.truncated() && self.kept.len() < BYTE_LIMIT
-    }
-
-    /// For output that is decoded lossily: the part of a split character may show up as
-    /// replacement characters, but nothing else may follow the kept prefix.
-    fn assert_lossy(&self, returned: &Value) {
-        let returned = returned.as_str().expect("returned text");
-        let returned = if self.splits_a_character() {
-            returned.trim_end_matches(char::REPLACEMENT_CHARACTER)
-        } else {
-            returned
-        };
-        assert_eq!(returned, self.kept, "{}", self.label);
     }
 }
 
@@ -156,7 +139,7 @@ async fn max_source_bytes_keeps_whole_sources_and_cuts_longer_ones() -> Result<(
         .await?;
         let source = &found["results"][0];
         assert_eq!(source["truncated"], case.truncated(), "{label}: {found}");
-        case.assert_lossy(&source["source"]);
+        assert_eq!(source["source"], case.kept, "{label}");
 
         let found = call(
             &client,
@@ -187,6 +170,30 @@ async fn max_source_bytes_keeps_whole_sources_and_cuts_longer_ones() -> Result<(
 }
 
 #[tokio::test]
+async fn max_source_bytes_cuts_a_declaration_at_a_whole_character() -> Result<()> {
+    let class = support::member_class("org/example/Foo", &[], &[]);
+    let head = "class Foo { int ";
+    // The limit falls inside the last character of an identifier.
+    let kept = format!("{head}{}", "a".repeat(BYTE_LIMIT - 1 - head.len()));
+    let server = TestServer::start_with_project().await?;
+    server.replace_helper_classes(&[("org/example/Foo.class", &class)])?;
+    server.replace_helper_sources(&[("org/example/Foo.java", format!("{kept}é").as_bytes())])?;
+    let client = connect(&server, "MAX_SOURCE_BYTES", BYTE_LIMIT).await?;
+    let project = server.project_path().context("fixture project")?;
+
+    let found = call(
+        &client,
+        "get_declaration_source",
+        json!({ "project_path": project.display().to_string(), "class_name": "org.example.Foo" }),
+    )
+    .await?;
+    assert_eq!(found["results"][0]["source"], kept, "{found}");
+    assert_eq!(found["results"][0]["truncated"], true, "{found}");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn max_maven_output_bytes_keeps_whole_streams_and_cuts_longer_ones() -> Result<()> {
     let server = TestServer::start_with_project().await?;
     let project = server.project_path().context("fixture project")?;
@@ -213,7 +220,7 @@ async fn max_maven_output_bytes_keeps_whole_streams_and_cuts_longer_ones() -> Re
             ("stderr", "stderr_truncated"),
         ] {
             assert_eq!(run[flag], case.truncated(), "{label}: {run}");
-            case.assert_lossy(&run[stream]);
+            assert_eq!(run[stream], case.kept, "{label}: {stream}");
         }
     }
     client.cancel().await?;

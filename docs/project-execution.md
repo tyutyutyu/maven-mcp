@@ -630,7 +630,8 @@ the parsed `dependencies`, `artifacts` or `failures`, `report_status` and
 `stdout_truncated` and `stderr_truncated` are `true` whenever the returned
 stream is partial: it reached `MAX_MAVEN_OUTPUT_BYTES` or the selector
 shortened it. Request `output: "full"` to read the complete output of a
-successful run.
+successful run. The captured output of a successful run that reached the limit
+ends at a UTF-8 character boundary.
 
 This is a **behavior change**: before, every run returned the complete bounded
 output, which made almost every Maven-backed result larger than

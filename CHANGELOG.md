@@ -32,6 +32,10 @@ becomes the GitHub Release notes.
 
 ### Fixed
 
+- `get_class_source`, `get_declaration_source` and the captured stdout and stderr
+  of a successful Maven run no longer return U+FFFD when `MAX_SOURCE_BYTES` or
+  `MAX_MAVEN_OUTPUT_BYTES` falls inside a multibyte UTF-8 character. The text
+  ends at the previous character boundary.
 - The output schema of `get_jacoco_coverage` and `get_jacoco_coverage_gaps` and
   the [coverage guide](docs/project-execution.md#coverage-reports) now describe a
   JaCoCo report as `stale` when it is older than a file below the module's

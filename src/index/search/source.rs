@@ -4,9 +4,12 @@ use std::{collections::HashMap, path::Path};
 
 use anyhow::{Context, Result};
 
-use crate::index::{
-    ArchiveEntry, ArchiveFile, BoundedEntryReader, InflateBudget, MavenIndex, NamedArchive,
-    SourceResult, normalize_class_query,
+use crate::{
+    index::{
+        ArchiveEntry, ArchiveFile, BoundedEntryReader, InflateBudget, MavenIndex, NamedArchive,
+        SourceResult, normalize_class_query,
+    },
+    utf8::drop_cut_character,
 };
 
 /// Source entry names that may declare one indexed class, in resolution order.
@@ -131,7 +134,10 @@ pub(in crate::index) fn read_source(
     let mut bytes = Vec::with_capacity(declared_size.min(max_bytes));
     entry.read_bounded(max_bytes, &mut bytes)?;
     let truncated = bytes.len() > max_bytes;
-    bytes.truncate(max_bytes);
+    if truncated {
+        bytes.truncate(max_bytes);
+        drop_cut_character(&mut bytes);
+    }
     Ok(Some((
         name,
         String::from_utf8_lossy(&bytes).into_owned(),

@@ -13,6 +13,7 @@ use crate::{
         MavenIndex, NamedArchive, SCAN_CHECKPOINT_INTERVAL, SourceMatch, SourceSearch, file_label,
         is_addressable, note_scanned_unit,
     },
+    utf8::drop_cut_character,
 };
 
 /// Compiles a `search_source` regular expression; the server validates a request with it too.
@@ -184,21 +185,6 @@ fn is_text_resource(entry: &str) -> bool {
                 | "yml"
         )
     )
-}
-
-/// Length of `bytes` without a trailing UTF-8 sequence cut off by truncation;
-/// invalid bytes elsewhere are kept for lossy decoding.
-fn complete_utf8_prefix_len(bytes: &[u8]) -> usize {
-    let mut offset = 0;
-    loop {
-        match std::str::from_utf8(&bytes[offset..]) {
-            Ok(_) => return bytes.len(),
-            Err(error) => match error.error_len() {
-                Some(invalid_len) => offset += error.valid_up_to() + invalid_len,
-                None => return offset + error.valid_up_to(),
-            },
-        }
-    }
 }
 
 fn matching_context(text: &str, query: &str) -> Option<(usize, String)> {
@@ -423,7 +409,7 @@ impl MavenIndex {
             scan.truncated |= truncated;
             bytes.truncate(self.max_source_bytes);
             if truncated {
-                bytes.truncate(complete_utf8_prefix_len(&bytes));
+                drop_cut_character(&mut bytes);
             }
             used = used.saturating_add(bytes.len());
             let text = String::from_utf8_lossy(&bytes);
