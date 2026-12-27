@@ -517,7 +517,7 @@ fn response_limit_configuration_rejects_zero_invalid_and_too_small_values() {
 
 #[tokio::test]
 async fn the_documented_paging_example_matches_the_real_marker_and_pages() -> Result<()> {
-    let blocks = readme_json_blocks("### Oversized results and paging")?;
+    let blocks = readme_json_blocks("docs/tool-behavior.md", "## Oversized results and paging")?;
     let [documented_marker, request, documented_page] = blocks.as_slice() else {
         panic!("the paging section must document a marker, a request and a page: {blocks:?}");
     };

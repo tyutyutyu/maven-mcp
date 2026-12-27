@@ -34,7 +34,7 @@ time.
 
 [`AGENTS.md`](AGENTS.md) describes the architecture contracts, layer
 boundaries, test rules and the checklist for changing an MCP tool; it applies
-to human contributors as well. [Local Development](README.md#local-development)
+to human contributors as well. [Local Development](docs/development.md#local-development)
 explains the test levels.
 
 ## Making a change
@@ -47,10 +47,10 @@ explains the test levels.
    child-process STDIO MCP client; they must not depend on your `~/.m2`, a
    network port or a real Maven installation. Review snapshot changes with
    `cargo insta review`; never accept them blindly.
-4. Update `README.md` when user-visible behavior, tools, configuration or
-   commands change, and add a `CHANGELOG.md` entry under `Unreleased` for every
+4. Update `README.md` or the linked document under `docs/` when user-visible
+   behavior, tools, configuration or commands change, and add a `CHANGELOG.md` entry under `Unreleased` for every
    user-facing change (see
-   [Changelog and release notes](README.md#changelog-and-release-notes)).
+   [Changelog and release notes](docs/releases.md#changelog-and-release-notes)).
 5. Run the checks:
 
    ```bash

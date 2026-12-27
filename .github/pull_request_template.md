@@ -20,10 +20,10 @@ complete local paths (use placeholders such as <PROJECT_ROOT> or <HOME>).
 - [ ] A changed MCP tool or public response shape follows the "Checklist for
       MCP Tool Changes" in `AGENTS.md`, or this pull request changes no tool.
 - [ ] `CHANGELOG.md` has an entry under `Unreleased` for every user-facing change
-      (see "Changelog and release notes" in `README.md`), or this pull request has
+      (see "Changelog and release notes" in `docs/releases.md`), or this pull request has
       no user-facing change.
-- [ ] `README.md` is updated when user-visible behavior, tools, configuration, or
-      commands change.
+- [ ] `README.md` or the linked document under `docs/` is updated when
+      user-visible behavior, tools, configuration, or commands change.
 - [ ] The diff, tests, fixtures and this description contain no credentials,
       private source code, Maven settings, raw logs or complete local paths.
 - [ ] I have the right to contribute this change under the project's MIT

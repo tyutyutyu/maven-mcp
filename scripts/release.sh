@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native versioned releases of maven-mcp (README.md, "Releases"). The [package] version in
+# Native versioned releases of maven-mcp (docs/releases.md, "Releases"). The [package] version in
 # Cargo.toml is the only version source: Cargo.lock, the CHANGELOG.md section, the release
 # tag, the archive name, `maven-mcp --version` and the MCP serverInfo.version all derive
 # from it. Every package and archive manifest is checked against the release privacy rule:

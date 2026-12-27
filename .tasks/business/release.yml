@@ -3,7 +3,7 @@
 version: "3"
 
 # Native versioned releases. These tasks only check and build locally; the Release
-# workflow uploads and publishes after a pushed tag (README.md, "Releases").
+# workflow uploads and publishes after a pushed tag (docs/releases.md, "Releases").
 tasks:
   check:
     desc: Check version identity (Cargo.toml, Cargo.lock, CHANGELOG.md, optional TAG) and the package manifest

@@ -2,8 +2,7 @@
 
 All user-facing changes to `maven-mcp` are recorded in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
-follow the beta [versioning rules](README.md#versioning-and-compatibility) in
-`README.md`. Every pull request with a user-facing change adds an entry under
+follow the beta [versioning rules](docs/releases.md#versioning-and-compatibility). Every pull request with a user-facing change adds an entry under
 `Unreleased`; a release moves those entries into a dated version section, which
 becomes the GitHub Release notes.
 
@@ -11,11 +10,14 @@ becomes the GitHub Release notes.
 
 ### Added
 
+- Host configuration examples for Claude Code (`.mcp.json` and `claude mcp
+  add`), Cursor (`.cursor/mcp.json`) and VS Code (`.vscode/mcp.json`). See
+  [Host configuration](README.md#host-configuration).
 - The `get_declaration_doc` tool returns the Javadoc or KDoc comment of a class,
   field or method from the sources JAR, addressed like
   `get_declaration_source`. Without a sources JAR, a class is documented by the
   text of its page in the `-javadoc.jar`. See
-  [Declaration documentation](README.md#declaration-documentation).
+  [Declaration documentation](docs/tool-behavior.md#declaration-documentation).
 
 ### Security
 
@@ -36,7 +38,7 @@ becomes the GitHub Release notes.
 
 - Maven no longer keeps running after the server was killed (`SIGKILL`, out of
   memory) or crashed: the kernel stops Maven's process group. See
-  [Maven processes after an abrupt server end](README.md#maven-processes-after-an-abrupt-server-end)
+  [Maven processes after an abrupt server end](docs/project-execution.md#maven-processes-after-an-abrupt-server-end)
   for the limits.
 - `SIGHUP` stops the server and its Maven processes like `SIGTERM`.
 - A damaged class file on which the classfile parser stops, such as one with a
@@ -118,6 +120,11 @@ becomes the GitHub Release notes.
 
 ### Changed
 
+- `README.md` is now a short entry document. The detailed sections moved to
+  linked documents under `docs/`, listed in its
+  [Documentation](README.md#documentation) section. The crates.io package
+  includes `docs/*.md`; a release archive still holds `README.md` without the
+  `docs/` documents.
 - **Behavior change:** a Maven run that exits while another process still holds
   its output open, such as after `spring-boot:start`, no longer ends as `timeout`
   after `MAVEN_TIMEOUT_SECONDS`. Two seconds after Maven's exit the server stops
@@ -201,7 +208,8 @@ becomes the GitHub Release notes.
   (`inner_classes`) and the `throws` clauses of methods and constructors.
 - `compare_artifact_api` reports visibility, `static`, `final` and `abstract`
   changes, changed `permits` lists and changed `throws` clauses in the new
-  `changes` list of a changed class. See "API changes" in `README.md`.
+  `changes` list of a changed class. See
+  [API changes](docs/tool-behavior.md#api-changes).
 - `index_stats`, the statistics of `refresh_maven_project`,
   `maven-mcp stats --json` and, per binary JAR, `diagnose_artifact` report
   `skipped_oversized_classes`: the class files above `MAX_SOURCE_BYTES`.
@@ -266,12 +274,12 @@ becomes the GitHub Release notes.
   `summary`, `failures` and `report_error` from the Surefire and Failsafe
   reports of the run. Every test failure names its report set in `source`
   (`surefire` or `failsafe`), and `run_maven_test` results list the read sets in
-  `report_sources`. See "Test reports" in `README.md`.
+  `report_sources`. See [Test reports](docs/project-execution.md#test-reports).
 - `run_maven_test` accepts Surefire selector patterns in `test_class`: wildcards
   (`*IT`, `com.acme.*Test`, `Outer$*`), `?`, `[`/`]`, `Class#method` and
   comma-separated lists; `test_method` accepts patterns too. Whitespace, path
-  separators, NUL, `-` and every other character stay rejected. See "Test
-  selectors" in `README.md`.
+  separators, NUL, `-` and every other character stay rejected. See
+  [Test selectors](docs/project-execution.md#test-selectors).
 - A focused test run that executed no test is no longer a silent success:
   `run_maven_test` results carry `tests_executed`, `report_status` has the new
   value `no_tests_matched` for a selector without a match, and `report_error`
@@ -313,15 +321,15 @@ becomes the GitHub Release notes.
   The descriptions of `get_artifact_pom`, `get_class_source`,
   `get_declaration_source`, `get_jar_entry`, `search_jar_content`,
   `search_providers` and `search_source` say that the returned content is
-  untrusted third-party data. See "Tool annotations and untrusted content" in
-  `README.md`.
+  untrusted third-party data. See
+  [Tool annotations and untrusted content](docs/tool-behavior.md#tool-annotations-and-untrusted-content).
 - Structured test failures carry `exception_type`, a bounded and redacted
   `stack_trace`, the `location` and `module` of the first project frame, and
   `duration_ms`, also when the report has no failure message.
 - A scheduled, non-required `Real Maven` GitHub Actions workflow runs the real
   Maven smoke on JDK 17, 21 and 25. The smoke now also builds a two-module
   JUnit 5 project and checks the test, lifecycle, coverage and `run_maven`
-  tools against it. See "Hosted CI" in `README.md`.
+  tools against it. See [Hosted CI](docs/development.md#hosted-ci).
 
 ### Changed
 
@@ -346,7 +354,8 @@ becomes the GitHub Release notes.
   prefixes), or set `MAVEN_MCP_CHILD_ENVIRONMENT=inherit` to restore the earlier
   behavior. Invalid values of either variable stop the server at startup. The
   persisted classpath identity now covers only variables that the Maven child
-  receives. See "Maven child environment" in `README.md`.
+  receives. See
+  [Maven child environment](docs/project-execution.md#maven-child-environment).
 - **Breaking:** `run_maven` no longer passes every argument unchanged. The new
   `MAVEN_ALLOW_ARBITRARY_EXECUTION` setting is `false` by default: the server
   adds `--offline` (unless `MAVEN_EXECUTION_NETWORK=true`) and
@@ -356,12 +365,13 @@ becomes the GitHub Release notes.
   file (`-af`, `--at-file`), quoted arguments, and `exec`, `antrun`,
   `install:install-file` and deploy goals. Set
   `MAVEN_ALLOW_ARBITRARY_EXECUTION=true` to restore the earlier pass-through, or
-  `MAVEN_EXECUTION_NETWORK=true` if only downloads are needed. See "Arbitrary
-  Maven goals and arguments" in `README.md`.
+  `MAVEN_EXECUTION_NETWORK=true` if only downloads are needed. See
+  [Arbitrary Maven goals and arguments](docs/project-execution.md#arbitrary-maven-goals-and-arguments).
 - **Breaking:** while `MAVEN_EXECUTION_NETWORK` is not `true`, a Maven Wrapper
   whose distribution is not cached now fails the call instead of downloading it.
   Run `./mvnw --version` in the project once while online, or set
-  `MAVEN_EXECUTION_NETWORK=true`. See "Maven Wrapper bootstrap" in `README.md`.
+  `MAVEN_EXECUTION_NETWORK=true`. See
+  [Maven Wrapper bootstrap](docs/project-execution.md#maven-wrapper-bootstrap).
 - **Behavior change:** `list_maven_test_classes` reads the compiled classes in
   `target/test-classes` when a module has them: it lists nested classes
   (`Outer$Inner`), Kotlin tests under their declared names and only the classes
@@ -370,12 +380,12 @@ becomes the GitHub Release notes.
   files. The tool takes optional `module`, `query` and `limit` arguments, is
   capped by `MAX_RESULTS`, and its result adds `source` (`classes`, `files` or
   `mixed`), `truncated` and, when something could not be read, `skipped_entries`;
-  an unreadable entry no longer fails the call. See "Test class listing" in
-  `README.md`.
+  an unreadable entry no longer fails the call. See
+  [Test class listing](docs/project-execution.md#test-class-listing).
 - **Behavior change:** test and JaCoCo reports are read only from the `target`
   report directories of the root project and its reactor modules, no longer from
   every directory below the project root. Reports in a relocated build or output
-  directory are not found. See "Report locations" in `README.md`.
+  directory are not found. See [Report locations](docs/project-execution.md#report-locations).
 - **Behavior change:** more than 4096 report files no longer make the test
   reports `invalid` or the coverage result fail. The newest 4096 files of a
   report set are read, and the result carries `incomplete` and
@@ -384,7 +394,7 @@ becomes the GitHub Release notes.
 - **Behavior change:** JaCoCo coverage counts every class once. Unit and
   integration reports of a module are merged per source line and per class, and
   an aggregate report replaces the own reports of the modules that it covers.
-  See "Coverage reports" in `README.md`.
+  See [Coverage reports](docs/project-execution.md#coverage-reports).
 - A named pipe at a report location is waited for at most 10 seconds per report
   set and then counts as unreadable.
 - Test report discovery and parsing run outside the async runtime, so other
@@ -411,7 +421,8 @@ becomes the GitHub Release notes.
   ends with `Category: <category>. Next step: <sentence>`, which names, for
   example, `MAVEN_EXECUTION_NETWORK`, `dependency:go-offline`,
   `MAX_MAVEN_OUTPUT_BYTES` or the `run_maven` call that builds an unbuilt sibling
-  module. See "Classpath resolution failures" in `README.md`.
+  module. See
+  [Classpath resolution failures](docs/index-lifecycle.md#classpath-resolution-failures).
 - The `unknown reactor module` message of the Maven tools lists the available
   module selectors.
 - **Behavior change:** Maven-backed tools (`run_maven`, `run_maven_lifecycle`,
@@ -486,10 +497,12 @@ becomes the GitHub Release notes.
   can read: `HOME`, `PATH`, `JAVA_HOME`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`,
   `M2_HOME`, every `MAVEN_*`, `MVNW_*`, `JENV_*` and proxy variable, and every
   variable the reactor POMs, `.mvn` configuration, settings, toolchains or
-  `mavenrc` files reference (see "Environment in the classpath key" in
-  `README.md`). A stored classpath also records the variables its parent,
-  imported BOM and dependency POMs outside the reactor reference as
-  `${env.NAME}`, and is resolved again when one of them changes. `run_maven`, `run_maven_lifecycle` and `refresh_maven_project`
+  `mavenrc` files reference (see
+  [Environment in the classpath key](docs/index-lifecycle.md#environment-in-the-classpath-key)).
+  A stored classpath also records the variables its parent, imported BOM and
+  dependency POMs outside the reactor reference as `${env.NAME}`, and is
+  resolved again when one of them changes. `run_maven`, `run_maven_lifecycle`
+  and `refresh_maven_project`
   forget every stored classpath of the project. This raised the on-disk index
   cache format to 4 (`index-v4.sqlite3`), so existing caches are rebuilt once on
   first use.

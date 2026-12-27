@@ -29,7 +29,7 @@ for more detail when needed.
 
 `maven-mcp` is beta software (`0.y.z`). Only the latest release is supported,
 as described under
-[Maturity, support and deprecation](README.md#maturity-support-and-deprecation).
+[Maturity, support and deprecation](docs/releases.md#maturity-support-and-deprecation).
 
 | Version | Supported |
 | --- | --- |
@@ -54,12 +54,12 @@ properties, for example:
 - data from one project context (index, test results, stored oversized
   results) that is returned to a request for another project;
 - a credential pattern that the documented
-  [redaction](README.md#redaction-and-data-minimization) should remove but
+  [redaction](docs/project-execution.md#redaction-and-data-minimization) should remove but
   returns, or source code, secrets or tool results that reach logs, disk or
   the runtime status file against the documentation;
 - a Maven child process that survives EOF, SIGINT, SIGTERM, SIGHUP, a timeout, a
   cancellation or a killed server, outside the
-  [documented limits](README.md#maven-processes-after-an-abrupt-server-end);
+  [documented limits](docs/project-execution.md#maven-processes-after-an-abrupt-server-end);
 - non-protocol output on stdout, or a crafted archive or request that crashes
   the server.
 

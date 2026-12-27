@@ -60,7 +60,7 @@
     {
       "customType": "regex",
       "description": "Cargo tools pinned in CI workflows, the gate script and their documentation",
-      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/", "/^scripts/.+\\.sh$/", "/^README\\.md$/", "/^AGENTS\\.md$/"],
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/", "/^scripts/.+\\.sh$/", "/^README\\.md$/", "/^docs/.+\\.md$/", "/^AGENTS\\.md$/"],
       "matchStrings": ["cargo install (?<depName>cargo-(?:deny|llvm-cov)) --version (?<currentValue>[0-9][^\\s]*)"],
       "datasourceTemplate": "crate"
     }
