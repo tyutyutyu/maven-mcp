@@ -517,11 +517,14 @@ that only a profile declares counts as missing coverage only once it has a
   For the exact union of all counters, merge the execution data with
   `jacoco:merge` and write one report from it.
 
-A module is `stale` when one of the reports that count for it is older than its
-compiled classes. With more than 4096 report files, the newest 4096 are read,
-and the result carries `incomplete` and `skipped_reports`;
-`get_jacoco_coverage_gaps` also sets `incomplete` when its list is cut at the
-result limit.
+A module is `stale` when one of the reports that count for it is older than a
+file below its `target/classes` or `target/test-classes` directory, compiled
+classes and copied resources alike. Sources are not compared, so a source edit
+that was not compiled is not detected.
+
+With more than 4096 report files, the newest 4096 are read, and the result
+carries `incomplete` and `skipped_reports`; `get_jacoco_coverage_gaps` also sets
+`incomplete` when its list is cut at the result limit.
 
 ## Arbitrary Maven goals and arguments
 

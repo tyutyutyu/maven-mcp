@@ -30,6 +30,14 @@ becomes the GitHub Release notes.
   and the explanations of the parsed lines. A rejected `coordinate_filter` stays
   `-32602`.
 
+### Fixed
+
+- The output schema of `get_jacoco_coverage` and `get_jacoco_coverage_gaps` and
+  the [coverage guide](docs/project-execution.md#coverage-reports) now describe a
+  JaCoCo report as `stale` when it is older than a file below the module's
+  `target/classes` or `target/test-classes`. A source edit that was not compiled
+  is not detected. The staleness check itself is unchanged.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added
