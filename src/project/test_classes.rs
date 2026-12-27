@@ -167,24 +167,7 @@ fn compiled_classes(
     }
     classes.sort();
     let mut lookup = ClassLookup::new(directory, module, modules);
-    // Classes whose tests are in a `@Nested` class.
-    let mut containers = BTreeSet::new();
-    for name in &classes {
-        crate::blocking::checkpoint()?;
-        // An abstract base with `@Nested` tests need not match the includes itself.
-        if !is_nested(name) {
-            continue;
-        }
-        if let ClassRead::Parsed(facts) = lookup.own(name)
-            && facts.is_nested_test()
-        {
-            let mut enclosed = name.as_str();
-            while let Some((enclosing, _)) = enclosed.rsplit_once('$') {
-                containers.insert(enclosing.to_owned());
-                enclosed = enclosing;
-            }
-        }
-    }
+    let containers = nested_test_containers(&classes, &mut lookup)?;
     for name in &classes {
         crate::blocking::checkpoint()?;
         if !matches_includes(top_level(name)) {
@@ -208,6 +191,31 @@ fn compiled_classes(
         }
     }
     Ok(true)
+}
+
+/// The classes whose tests are in a `@Nested` class.
+fn nested_test_containers(
+    classes: &[String],
+    lookup: &mut ClassLookup,
+) -> Result<BTreeSet<String>> {
+    let mut containers = BTreeSet::new();
+    for name in classes {
+        crate::blocking::checkpoint()?;
+        // An abstract base with `@Nested` tests need not match the includes itself.
+        if !is_nested(name) {
+            continue;
+        }
+        if let ClassRead::Parsed(facts) = lookup.own(name)
+            && facts.is_nested_test()
+        {
+            let mut enclosed = name.as_str();
+            while let Some((enclosing, _)) = enclosed.rsplit_once('$') {
+                containers.insert(enclosing.to_owned());
+                enclosed = enclosing;
+            }
+        }
+    }
+    Ok(containers)
 }
 
 /// Adds the classes named by the test source files of the modules that are not in `compiled`.

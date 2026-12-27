@@ -104,6 +104,30 @@ that it links. This file is the source of agent-specific development rules.
 - `src/server/result_store.rs`: the bounded, project-scoped, process-local store
   of oversized tool results (16 results, byte budget, 300 s sliding TTL up to 1800 s,
   oldest first).
+- `src/project.rs`: the module root of the Maven runner layer (project discovery, Maven
+  child processes and the structured results of their runs); it only declares the modules
+  below `src/project/` and names what they share. No file there exceeds 800 lines and no
+  function 80 lines.
+- `src/project/model.rs`: the project model and the arguments and raw result of a Maven
+  run, with the `output` selector.
+- `src/project/build_result.rs`: the classification of a run: outcome, policy notice,
+  diagnostics and reactor summary.
+- `src/project/discovery.rs`: trusted path resolution, the canonical project root and the
+  selection of the Maven executable.
+- `src/project/runner.rs`: the `MavenRunner` type: its construction, the Maven arguments,
+  `run_maven`, redaction and the result of a request that fails before Maven runs.
+- `src/project/process.rs`: the Maven and jenv child processes: the permit, spawning,
+  bounded output, timeout and process-group cleanup.
+- `src/project/test_runs.rs`: lifecycle and focused test runs and the test class listing.
+- `src/project/focused_test.rs`: the focused test selector and what the Maven output says
+  about the executed tests.
+- `src/project/test_results.rs`: the public results of the structured test runs.
+- `src/project/surefire.rs`: parsing of the Surefire and Failsafe XML reports.
+- `src/project/effective_pom.rs`: the effective POM: its run, output file and parsing.
+- `src/project/dependencies.rs`: the dependency tree and the explanation of dependency
+  resolution.
+- `src/project/classpath.rs`: the classpath goal and the coordinates of its entries.
+- `src/project/jacoco.rs`: JaCoCo report parsing, the coverage summary and the gaps.
 - `src/project/reactor_modules.rs`: reactor module discovery from the POMs:
   relative, POM-file and profile modules, and the skipped ones.
 - `src/project/classpath_output.rs`: the per-module classpath files of one run below
