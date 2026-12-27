@@ -14,7 +14,7 @@ keywords = ["mcp", "maven", "java", "stdio", "agent"]
 categories = ["development-tools", "command-line-utilities"]
 # The crates.io package is an allowlist of public sources and documents; scripts/release.sh
 # check also rejects private workspace data, test logs/eval output and credential files.
-include = ["/src/**/*.rs", "/Cargo.lock", "/LICENSE", "/README.md", "/CHANGELOG.md"]
+include = ["/src/**/*.rs", "/Cargo.lock", "/LICENSE", "/README.md", "/CHANGELOG.md", "/docs/*.md"]
 
 [dependencies]
 anyhow = "=1.0.105"

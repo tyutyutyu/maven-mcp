@@ -170,14 +170,15 @@ pub fn repository_snapshot(
     Ok(entries)
 }
 
-/// The `json` code blocks below one README heading, in order, up to the next heading.
-pub fn readme_json_blocks(heading: &str) -> Result<Vec<Value>> {
-    let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))?;
+/// The `json` code blocks below one heading of the README or of a document it links, in
+/// order, up to the next heading.
+pub fn readme_json_blocks(document: &str, heading: &str) -> Result<Vec<Value>> {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(document))?;
     anyhow::ensure!(
-        readme.lines().any(|line| line == heading),
-        "README.md misses {heading:?}"
+        text.lines().any(|line| line == heading),
+        "{document} misses {heading:?}"
     );
-    let mut lines = readme.lines().skip_while(|line| *line != heading).skip(1);
+    let mut lines = text.lines().skip_while(|line| *line != heading).skip(1);
     let mut blocks = Vec::new();
     while let Some(line) = lines.next() {
         if line.starts_with('#') {

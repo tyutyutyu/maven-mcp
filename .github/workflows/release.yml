@@ -1,6 +1,6 @@
 name: Release
 
-# A pushed v<version> tag on a main commit produces one native beta release (README.md,
+# A pushed v<version> tag on a main commit produces one native beta release (docs/releases.md,
 # "Releases"): the complete Verify workflow, a draft GitHub pre-release with the CHANGELOG.md
 # notes, one reproducible archive and SHA-256 checksum per supported Linux target, and, after
 # approval of the `release` environment, the crates.io package and the published GitHub

@@ -8,11 +8,11 @@ no paid support, no service-level agreement and no guaranteed response time.
 
 1. Use the latest release. During the beta only the latest release is
    supported (see
-   [Maturity, support and deprecation](README.md#maturity-support-and-deprecation)).
+   [Maturity, support and deprecation](docs/releases.md#maturity-support-and-deprecation)).
 2. Check that you are on a [supported platform](README.md#supported-platforms).
 3. Work through [Troubleshooting](README.md#troubleshooting) and the relevant
-   README section, for example
-   [Opt-in Project Execution](README.md#opt-in-project-execution) for trusted
+   documentation section, for example
+   [Opt-in Project Execution](docs/project-execution.md#opt-in-project-execution) for trusted
    directories.
 4. Search the existing [issues](https://github.com/tyutyutyu/maven-mcp/issues),
    including closed ones.

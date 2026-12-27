@@ -7,8 +7,8 @@ the child-process lifecycle. Startup must not scan a local Maven repository or
 bind the process to one project; repository- or project-dependent tool requests
 must carry an explicit absolute `project_path`.
 
-The primary user documentation is `README.md`. This file is the source of
-agent-specific development rules.
+The primary user documentation is `README.md` with the documents under `docs/`
+that it links. This file is the source of agent-specific development rules.
 
 ## Technology and Prerequisites
 
@@ -164,7 +164,7 @@ agent-specific development rules.
   Dogfood manifests and results are private and stay outside the repository.
 - `scripts/release.sh`, `.github/workflows/release.yml`, `tests/release.rs`:
   native versioned releases (version identity, changelog notes, package and
-  archive privacy checks, reproducible archives); see "Releases" in `README.md`.
+  archive privacy checks, reproducible archives); see "Releases" in `docs/releases.md`.
 - `CHANGELOG.md`: user-facing changes; add an `Unreleased` entry for every
   user-facing change.
 
@@ -215,11 +215,11 @@ agent-specific development rules.
   must resolve to the enclosing class source. Single-class lookups resolve the
   query to an indexed binary name: the exact spelling first, otherwise the only
   spelling that matches case-insensitively, else an explicit ambiguity error (see
-  "Class names and letter case" in `README.md`). Class names that differ only in
+  "Class names and letter case" in `docs/tool-behavior.md`). Class names that differ only in
   letter case are separate classes. Source lookup then selects the sources JAR entry
   through the recorded classfile `SourceFile` attribute before the
   `{outer}.java`/`{outer}.kt` convention (see "Source entry resolution" in
-  `README.md`).
+  `docs/tool-behavior.md`).
 - Searches are case-insensitive, and `limit` is capped by `MAX_RESULTS`. Keep
   result ordering deterministic so snapshots do not become flaky.
   `search_source` is case-insensitive by default, for substrings and regular
@@ -401,7 +401,7 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
   project", or "startup index". A new shared term is added to that table in the
   same change that first uses it.
 - Keep the tool descriptions in `src/server.rs`, the tool list in `README.md`,
-  and the guides consistent; `tests/mcp_interface.rs` and
+  and the guides (including `docs/`) consistent; `tests/mcp_interface.rs` and
   `tests/public_governance.rs` check the shared terms and every relative
   Markdown link.
 - Public documents must be complete on their own. Planning notes, private test
@@ -423,10 +423,11 @@ following together:
 4. At least one relevant YAML scenario when the behavior can be expressed as a
    user-facing search example.
 5. Snapshots, but only after manually reviewing the diff.
-6. The tool list and relevant usage guidance in `README.md`.
+6. The tool list in `README.md` and the relevant usage guidance there or in the
+   `docs/` document of the topic.
 
 A change to a public response shape is an API change. Document it in
-`README.md`.
+`README.md` or the `docs/` document of the topic.
 
 ## Testing
 
@@ -479,7 +480,7 @@ two-module JUnit 5 project that they build; its POM files pin every plugin and
 library that the offline run may resolve, and the script prepares its repository
 again when they change. The scheduled, non-required `Real Maven` workflow
 (`.github/workflows/real-maven.yml`) runs the script on JDK 17, 21 and 25; see
-"Hosted CI" in `README.md`. Run the smoke after changing how the server invokes
+"Hosted CI" in `docs/development.md`. Run the smoke after changing how the server invokes
 Maven or parses its output and reports.
 
 The complete pre-handoff verification gate is:
@@ -650,8 +651,17 @@ scripts/run-inspector.sh --cli --method tools/list
 
 ## Documentation and Handoff
 
-- Update `README.md` when user-visible behavior, tools, configuration, or run
-  commands change.
+- Update `README.md` or the `docs/` document of the topic when user-visible
+  behavior, tools, configuration, or run commands change.
+- `README.md` is the short entry document and stays under 800 lines: overview,
+  getting started, host configuration, tool list, environment variables,
+  troubleshooting and supported platforms. Details go into `docs/`, linked from
+  the README: `tool-behavior.md`, `index-lifecycle.md`, `project-execution.md`
+  (trust, Maven runs, test reports, redaction, logging), `running.md` (startup,
+  runtime statistics, local installation), `releases.md`, `development.md`,
+  `platforms.md`, `agent-log-analyzer.md`, `benchmark.md` and
+  `dependency-maintenance.md`. The
+  crates.io package ships `docs/*.md`; a release archive holds only the README.
 - Before handoff, run checks proportionate to the change risk. The mandatory
   final gate for public MCP or broad changes is `scripts/test-pyramid.sh`.
 - At the end of every task, after the required verification and before handoff,

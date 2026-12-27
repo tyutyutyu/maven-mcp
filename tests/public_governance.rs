@@ -205,7 +205,7 @@ fn governance_documents_reference_no_private_workspace_data() -> Result<()> {
 }
 
 /// Public Markdown documents whose language, terminology and links are checked.
-const PUBLIC_MARKDOWN: [&str; 9] = [
+const PUBLIC_MARKDOWN: [&str; 18] = [
     "README.md",
     "AGENTS.md",
     "CONTRIBUTING.md",
@@ -213,7 +213,16 @@ const PUBLIC_MARKDOWN: [&str; 9] = [
     "SUPPORT.md",
     "SECURITY.md",
     "CHANGELOG.md",
+    "docs/agent-log-analyzer.md",
+    "docs/benchmark.md",
     "docs/dependency-maintenance.md",
+    "docs/development.md",
+    "docs/index-lifecycle.md",
+    "docs/platforms.md",
+    "docs/project-execution.md",
+    "docs/releases.md",
+    "docs/running.md",
+    "docs/tool-behavior.md",
     PULL_REQUEST_TEMPLATE,
 ];
 /// The shared terms that `README.md` defines and the maintenance rule names.
@@ -235,7 +244,7 @@ const RETIRED_TERMS: [&str; 5] = [
     "the opt-in project",
     "the configured project",
 ];
-/// The `README.md` paragraph that lists what the release privacy check rejects; naming
+/// The `docs/releases.md` paragraph that lists what the release privacy check rejects; naming
 /// private paths there documents the check and is not a reference to them.
 const RELEASE_PRIVACY_PARAGRAPH: &str = "`scripts/release.sh check` also checks";
 
@@ -350,10 +359,11 @@ fn readme_reaches_the_architecture_and_security_model_in_english() -> Result<()>
         "(#getting-started)",
         "(#architecture-and-security-model)",
         "(#terminology)",
-        "(#opt-in-project-execution)",
-        "(#redaction-and-data-minimization)",
-        "(#local-development)",
-        "(#releases)",
+        "(#host-configuration)",
+        "(docs/project-execution.md#opt-in-project-execution)",
+        "(docs/project-execution.md#redaction-and-data-minimization)",
+        "(docs/development.md#local-development)",
+        "(docs/releases.md#releases)",
         "(AGENTS.md)",
         "(SECURITY.md)",
     ] {
@@ -386,12 +396,13 @@ fn readme_reaches_the_architecture_and_security_model_in_english() -> Result<()>
             "[SECURITY.md](SECURITY.md)",
         ],
     );
-    let local_development = readme
+    let development = read("docs/development.md")?;
+    let local_development = development
         .split("\n## Local Development\n")
         .nth(1)
-        .context("README.md misses ## Local Development")?;
+        .context("docs/development.md misses ## Local Development")?;
     assert_contains_all(
-        "README.md",
+        "docs/development.md",
         local_development,
         &[
             "cargo test --locked",
@@ -400,6 +411,65 @@ fn readme_reaches_the_architecture_and_security_model_in_english() -> Result<()>
             "There are four separate verification levels:",
         ],
     );
+    Ok(())
+}
+
+#[test]
+fn readme_stays_a_short_entry_document_that_links_every_guide() -> Result<()> {
+    let readme = read("README.md")?;
+    let lines = readme.lines().count();
+    assert!(lines < 800, "README.md has {lines} lines");
+    let links = link_targets(&readme)?;
+    for guide in PUBLIC_MARKDOWN
+        .iter()
+        .filter(|document| document.starts_with("docs/"))
+    {
+        assert!(
+            links
+                .iter()
+                .any(|target| target.split('#').next() == Some(*guide)),
+            "README.md does not link {guide}"
+        );
+    }
+    for entry in std::fs::read_dir(Path::new(REPO).join("docs"))? {
+        let name = format!("docs/{}", entry?.file_name().to_string_lossy());
+        assert!(
+            PUBLIC_MARKDOWN.contains(&name.as_str()),
+            "{name} is not checked as a public document"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn readme_configures_every_documented_host_with_the_same_command() -> Result<()> {
+    let readme = read("README.md")?;
+    let command = "/home/<user>/.local/share/maven-mcp/releases/current/maven-mcp";
+    let trusted = "/home/<user>/work/trusted-projects";
+    for (heading, key) in [
+        ("Claude Code project configuration", "mcpServers"),
+        ("GitHub Copilot CLI configuration", "mcpServers"),
+        ("Cursor project configuration", "mcpServers"),
+        ("VS Code workspace configuration", "servers"),
+    ] {
+        let block = readme
+            .split(&format!("\n### {heading}\n"))
+            .nth(1)
+            .and_then(|section| section.split("\n```json\n").nth(1))
+            .and_then(|rest| rest.split("\n```\n").next())
+            .with_context(|| format!("README.md misses the JSON example of {heading:?}"))?;
+        let config: serde_json::Value =
+            serde_json::from_str(block).with_context(|| format!("parse {heading:?}"))?;
+        let server = &config[key]["maven-mcp"];
+        assert_eq!(server["command"], command, "{heading}");
+        assert_eq!(server["args"], serde_json::json!(["--jenv"]), "{heading}");
+        assert_eq!(
+            server["env"]["MAVEN_TRUSTED_PROJECT_DIRECTORIES"], trusted,
+            "{heading}"
+        );
+    }
+    assert!(readme.contains("\n### Codex project configuration\n"));
+    assert!(readme.contains(&format!("command = \"{command}\"")));
     Ok(())
 }
 
@@ -499,7 +569,7 @@ fn public_documents_require_no_private_workspace_references() -> Result<()> {
                 );
             }
         }
-        let checked = if document == "README.md" {
+        let checked = if document == "docs/releases.md" {
             without_paragraph(&text, RELEASE_PRIVACY_PARAGRAPH)
         } else {
             text

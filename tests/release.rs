@@ -213,6 +213,14 @@ fn crates_io_package_lists_only_public_sources_and_documents() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     let listing = String::from_utf8(output.stdout)?;
+    let linked = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/docs"))?
+        .map(|entry| {
+            Ok(format!(
+                "docs/{}",
+                entry?.file_name().to_string_lossy().into_owned()
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let documents = BTreeSet::from([
         ".cargo_vcs_info.json",
         "CHANGELOG.md",
@@ -225,14 +233,20 @@ fn crates_io_package_lists_only_public_sources_and_documents() -> Result<()> {
     let unexpected = listing
         .lines()
         .filter(|file| {
-            !documents.contains(file) && !(file.starts_with("src/") && file.ends_with(".rs"))
+            !documents.contains(file)
+                && !linked.iter().any(|document| document == file)
+                && !(file.starts_with("src/") && file.ends_with(".rs"))
         })
         .collect::<Vec<_>>();
     assert!(
         unexpected.is_empty(),
         "unexpected package files: {unexpected:?}"
     );
-    for required in ["CHANGELOG.md", "LICENSE", "README.md", "src/main.rs"] {
+    let required = ["CHANGELOG.md", "LICENSE", "README.md", "src/main.rs"];
+    for required in required
+        .into_iter()
+        .chain(linked.iter().map(String::as_str))
+    {
         assert!(listing.lines().any(|file| file == required), "{required}");
     }
 
@@ -621,12 +635,13 @@ fn release_workflow_gates_builds_and_publishes_the_selected_channels() -> Result
 }
 
 #[test]
-fn readme_documents_the_beta_channels_versioning_upgrade_and_rollback() -> Result<()> {
-    let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))?;
+fn release_guide_documents_the_beta_channels_versioning_upgrade_and_rollback() -> Result<()> {
+    let releases =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/releases.md"))?;
     for statement in [
-        "## Releases",
-        "### Versioning and compatibility",
-        "### Upgrade and rollback",
+        "# Releases",
+        "## Versioning and compatibility",
+        "## Upgrade and rollback",
         "GitHub Releases",
         "crates.io",
         "beta",
@@ -635,15 +650,18 @@ fn readme_documents_the_beta_channels_versioning_upgrade_and_rollback() -> Resul
         "sha256sum --check",
         "cargo install maven-mcp --version",
         "CHANGELOG.md",
-        "### Maturity, support and deprecation",
+        "## Maturity, support and deprecation",
         "**Breaking:**",
         "`Deprecated:`",
         "only the latest release is supported",
     ] {
-        assert!(readme.contains(statement), "README.md misses {statement:?}");
+        assert!(
+            releases.contains(statement),
+            "docs/releases.md misses {statement:?}"
+        );
     }
     for target in SUPPORTED_TARGETS {
-        assert!(readme.contains(&format!("maven-mcp-<version>-{target}.tar.gz")));
+        assert!(releases.contains(&format!("maven-mcp-<version>-{target}.tar.gz")));
     }
     Ok(())
 }

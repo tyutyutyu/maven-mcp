@@ -8,7 +8,8 @@ Renovate (`renovate.json`) opens update pull requests for:
 - the developer and CI Rust toolchain pinned in `rust-toolchain.toml`
   (`rust-lang/rust` releases);
 - GitHub Actions (pinned by digest) and the CI Cargo tools `cargo-deny` and
-  `cargo-llvm-cov` (in the workflows, `scripts/`, `README.md`, and `AGENTS.md`);
+  `cargo-llvm-cov` (in the workflows, `scripts/`, `README.md`, `docs/`, and
+  `AGENTS.md`);
 - the Node.js version in `.node-version` and the locked Node.js tools in
   `tools/package.json` and `tools/package-lock.json` (MCP Inspector, Promptfoo,
   and the npm `packageManager` pin).

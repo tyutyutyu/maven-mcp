@@ -557,7 +557,7 @@ async fn failed_refresh_is_an_error_and_leaves_the_project_invalidated() -> Resu
 
 #[tokio::test]
 async fn the_documented_refresh_example_runs_and_reports_the_documented_fields() -> Result<()> {
-    let blocks = readme_json_blocks("### Explicit refresh")?;
+    let blocks = readme_json_blocks("docs/index-lifecycle.md", "## Explicit refresh")?;
     let [request, documented] = blocks.as_slice() else {
         panic!("Explicit refresh must document one request and one response: {blocks:?}");
     };
