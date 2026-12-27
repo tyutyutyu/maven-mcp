@@ -660,6 +660,7 @@ returned or retained. It protects these fields:
   `run_maven_test` and `run_maven_lifecycle`, and the `failures` returned by
   `get_last_maven_test_failures`;
 - `projects[].properties` and `error` of `get_effective_pom`;
+- `error` of `explain_dependency_resolution`;
 - `descriptor.properties` of `get_artifact_pom`.
 
 The step replaces the complete value of an `Authorization` or

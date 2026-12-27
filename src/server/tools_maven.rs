@@ -10,10 +10,10 @@ use super::requests::{
 };
 use super::response_limit::Json;
 use crate::project::{
-    CoverageGapResult, CoverageSummaryResult, DependencyResolutionResult,
-    DependencyResolutionStatus, DependencyTreeResult, EffectivePomResult, FocusedTestInvocation,
-    FocusedTestResult, LastTestFailures, MavenClasspathResult, MavenInvocation,
-    MavenLifecycleResult, MavenProject, MavenRunResult, TestClassList,
+    CoverageGapResult, CoverageSummaryResult, DependencyResolutionResult, DependencyTreeResult,
+    EffectivePomResult, FocusedTestInvocation, FocusedTestResult, LastTestFailures,
+    MavenClasspathResult, MavenInvocation, MavenLifecycleResult, MavenProject, MavenRunResult,
+    TestClassList, validate_coordinate_filter,
 };
 
 #[tool_router(router = maven_tool_router, vis = "pub(super)")]
@@ -239,6 +239,11 @@ impl MavenMcpServer {
         Parameters(request): Parameters<DependencyResolutionRequest>,
     ) -> Result<Json<DependencyResolutionResult>, ErrorData> {
         let runner = self.runner_for(&request.project_path)?;
+        // A rejected argument is a protocol error; an unknown module is a `runner_error` result.
+        if let Some(filter) = request.coordinate_filter.as_deref() {
+            validate_coordinate_filter(filter)
+                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        }
         let mut result = runner
             .explain_dependency_resolution(
                 request.module.as_deref(),
@@ -246,15 +251,6 @@ impl MavenMcpServer {
                 request.coordinate_filter.as_deref(),
             )
             .await;
-        if matches!(&result.status, DependencyResolutionStatus::Invalid) {
-            return Err(ErrorData::invalid_params(
-                result
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "invalid dependency resolution request".to_owned()),
-                None,
-            ));
-        }
         result.build.apply_output(request.output);
         Ok(Json(result))
     }

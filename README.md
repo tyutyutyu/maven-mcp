@@ -351,7 +351,9 @@ Project inspection and execution use the same request `project_path`:
   project and dependency diagnostics resolved by Maven.
 - `explain_dependency_resolution` – ties selected and omitted dependency
   versions to modules and complete paths, marking `direct`, `nearest`,
-  `dependency-management`, `conflict`, or `duplicate` mediation.
+  `dependency-management`, `conflict`, or `duplicate` mediation. A malformed
+  dependency line gives a result, not an MCP error: `status: "invalid"`,
+  `incomplete: true` and `error`, with the parsed lines still explained.
 - `get_jacoco_coverage`, `get_jacoco_coverage_gaps` – read-only summaries of
   existing JaCoCo XML reports and the least-covered classes; these tools do not
   start a Maven process. See [Coverage reports](docs/project-execution.md#coverage-reports).

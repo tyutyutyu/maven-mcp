@@ -31,8 +31,9 @@
 //! |                                 | `limit` above `MAX_RESULTS`                 | capped                       |
 //! | `explain_dependency_resolution` | dependency tree                             | explanations                 |
 //! |                                 | filter that matches no coordinate           | `empty`                      |
-//! |                                 | invalid filter, unknown module              | -32602                       |
-//! |                                 | malformed dependency tree                   | -32602                       |
+//! |                                 | invalid filter                              | -32602                       |
+//! |                                 | unknown module                              | `runner_error` result        |
+//! |                                 | malformed dependency tree                   | `invalid`, `incomplete`      |
 //! |                                 | unknown `scope`                             | tool error                   |
 //! |                                 | Maven failure                               | `resolution_failed`          |
 //! |                                 | more explanations than `MAX_RESULTS`        | `incomplete`                 |
@@ -729,14 +730,6 @@ async fn explain_dependency_resolution_rejects_invalid_arguments() -> Result<()>
             .await;
         assert!(error.contains("unsupported characters"), "{error}");
     }
-    // Unlike the other Maven-backed tools, this one reports an unknown module as an error.
-    let error = fixture
-        .invalid_params(
-            "explain_dependency_resolution",
-            json!({ "module": "absent" }),
-        )
-        .await;
-    assert!(error.contains("unknown reactor module"), "{error}");
     let error = fixture
         .tool_error(
             "explain_dependency_resolution",
@@ -744,6 +737,43 @@ async fn explain_dependency_resolution_rejects_invalid_arguments() -> Result<()>
         )
         .await?;
     assert!(error.contains("unknown variant"), "{error}");
+
+    fixture.stop().await
+}
+
+#[tokio::test]
+async fn explain_dependency_resolution_reports_an_unknown_module_as_a_runner_error() -> Result<()> {
+    let fixture = Fixture::start().await?;
+
+    let unknown = fixture
+        .call(
+            "explain_dependency_resolution",
+            json!({ "module": "absent" }),
+        )
+        .await?;
+    assert_eq!(unknown["status"], "resolution_failed");
+    assert_eq!(unknown["explanations"], json!([]));
+    assert_eq!(unknown["incomplete"], false);
+    assert_eq!(unknown["build"]["outcome"], "runner_error");
+    for message in [&unknown["error"], &unknown["build"]["run"]["stderr"]] {
+        let message = message.as_str().expect("runner error text");
+        assert!(
+            message.contains("unknown reactor module: absent"),
+            "{message}"
+        );
+    }
+
+    let sensitive = fixture
+        .call(
+            "explain_dependency_resolution",
+            json!({ "module": "token=module-secret-value" }),
+        )
+        .await?;
+    for message in [&sensitive["error"], &sensitive["build"]["run"]["stderr"]] {
+        let message = message.as_str().expect("runner error text");
+        assert!(message.contains("token=<redacted>"), "{message}");
+        assert!(!message.contains("module-secret-value"), "{message}");
+    }
 
     fixture.stop().await
 }
@@ -761,11 +791,27 @@ async fn explain_dependency_resolution_reports_maven_failures_and_malformed_tree
     assert_eq!(failed["explanations"], json!([]));
     assert_eq!(failed["build"]["outcome"], "build_failure");
 
-    print_dependency_tree(&fixture.project, &["[INFO] \\- not-a-coordinate"])?;
-    let error = fixture
-        .invalid_params("explain_dependency_resolution", json!({}))
-        .await;
-    assert!(error.contains("malformed dependency entries"), "{error}");
+    print_dependency_tree(
+        &fixture.project,
+        &[
+            "[INFO] +- org.libs:helper:jar:2.0:compile",
+            "[INFO] \\- not-a-coordinate",
+        ],
+    )?;
+    let malformed = fixture
+        .call("explain_dependency_resolution", json!({}))
+        .await?;
+    assert_eq!(malformed["status"], "invalid");
+    assert_eq!(malformed["incomplete"], true);
+    assert_eq!(
+        malformed["explanations"][0]["artifact"],
+        "org.libs:helper:jar"
+    );
+    assert_eq!(
+        malformed["error"],
+        "Maven dependency tree contained malformed dependency entries"
+    );
+    assert_eq!(malformed["build"]["outcome"], "success");
 
     fixture.stop().await
 }

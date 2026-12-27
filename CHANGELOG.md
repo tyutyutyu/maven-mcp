@@ -22,6 +22,13 @@ becomes the GitHub Release notes.
 - Index builds no longer create `target/maven-mcp/` in the project: Maven writes
   their temporary classpath files into a private directory below the temporary
   directory of the server. `get_maven_classpath` is unchanged.
+- **Behavior change:** `explain_dependency_resolution` no longer answers an
+  unknown `module` or a malformed Maven dependency tree with invalid params
+  (`-32602`). An unknown `module` is a result with `status: "resolution_failed"`
+  and `build.outcome: "runner_error"`, like in the other Maven-backed tools. A
+  malformed tree is a result with `status: "invalid"`, `incomplete: true`, `error`
+  and the explanations of the parsed lines. A rejected `coordinate_filter` stays
+  `-32602`.
 
 ## [0.1.0] - 2026-12-27
 
