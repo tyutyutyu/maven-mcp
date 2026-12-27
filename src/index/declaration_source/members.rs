@@ -90,6 +90,7 @@ impl SourceOutline<'_> {
                         type_parameters: None,
                         receiver: None,
                         parameters: (open, close),
+                        header: declaration.constructor_header,
                     }),
                 });
             }
@@ -251,6 +252,9 @@ impl SourceOutline<'_> {
         };
         let is_record = keyword_text == "record";
         let primary_parameters = self.primary_parameters(index, end, is_record);
+        let constructor_header = primary_parameters
+            .filter(|(open, _)| self.word(open - 1) == Some("constructor"))
+            .map(|_| index);
         if let Some((_, close)) = primary_parameters {
             index = close + 1;
         }
@@ -265,6 +269,7 @@ impl SourceOutline<'_> {
                 is_companion,
                 type_parameters,
                 primary_parameters,
+                constructor_header,
                 body,
             }),
         }
@@ -369,6 +374,7 @@ impl SourceOutline<'_> {
                 type_parameters: header.type_parameters,
                 receiver: None,
                 parameters: (open, close),
+                header: None,
             }),
         }
     }
@@ -464,6 +470,7 @@ impl SourceOutline<'_> {
                         type_parameters: None,
                         receiver: None,
                         parameters: (index + 1, close),
+                        header: None,
                     }),
                 }
             }
@@ -524,6 +531,7 @@ impl SourceOutline<'_> {
                 type_parameters,
                 receiver: (cursor > receiver_start + 1).then_some((receiver_start, cursor - 1)),
                 parameters: (open, close),
+                header: None,
             }),
         }
     }

@@ -9,6 +9,14 @@ becomes the GitHub Release notes.
 
 ## [Unreleased]
 
+### Added
+
+- The `get_declaration_doc` tool returns the Javadoc or KDoc comment of a class,
+  field or method from the sources JAR, addressed like
+  `get_declaration_source`. Without a sources JAR, a class is documented by the
+  text of its page in the `-javadoc.jar`. See
+  [Declaration documentation](README.md#declaration-documentation).
+
 ### Security
 
 - Redaction also covers private-key blocks, Stripe, Slack, Google API, npm and

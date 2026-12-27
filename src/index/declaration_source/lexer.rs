@@ -24,26 +24,48 @@ pub(super) struct Token {
     pub(super) end_line: usize,
 }
 
+/// A documentation comment: a `/** ... */` block, or in Java a run of `///` lines. `line`
+/// and `end_line` are zero-based lines of its first and last byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DocComment {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) line: usize,
+    pub(super) end_line: usize,
+    is_line_run: bool,
+}
+
+/// The code tokens of a source and its documentation comments, both in source order.
+pub(super) struct Lexed {
+    pub(super) tokens: Vec<Token>,
+    pub(super) doc_comments: Vec<DocComment>,
+}
+
 pub(super) struct Lexer<'a> {
     source: &'a str,
     position: usize,
     line: usize,
     language: SourceLanguage,
+    doc_comments: Vec<DocComment>,
 }
 
 impl<'a> Lexer<'a> {
-    pub(super) fn tokenize(source: &'a str, language: SourceLanguage) -> Vec<Token> {
+    pub(super) fn tokenize(source: &'a str, language: SourceLanguage) -> Lexed {
         let mut lexer = Self {
             source,
             position: 0,
             line: 0,
             language,
+            doc_comments: Vec::new(),
         };
         let mut tokens = Vec::new();
         while let Some(token) = lexer.next_token(0) {
             tokens.push(token);
         }
-        tokens
+        Lexed {
+            tokens,
+            doc_comments: lexer.doc_comments,
+        }
     }
 
     fn rest(&self) -> &'a str {
@@ -125,14 +147,58 @@ impl<'a> Lexer<'a> {
             if self.current().is_some_and(char::is_whitespace) {
                 self.bump();
             } else if self.starts_with("//") {
-                while self.current().is_some_and(|character| character != '\n') {
-                    self.bump();
-                }
+                self.skip_line_comment();
             } else if self.starts_with("/*") {
-                self.skip_block_comment();
+                self.read_block_comment();
             } else {
                 return;
             }
+        }
+    }
+
+    /// A Java `///` comment is documentation; consecutive such lines are one comment.
+    fn skip_line_comment(&mut self) {
+        let is_documentation = self.language == SourceLanguage::Java && self.starts_with("///");
+        let (start, line) = (self.position, self.line);
+        while self.current().is_some_and(|character| character != '\n') {
+            self.bump();
+        }
+        if !is_documentation {
+            return;
+        }
+        let end = start + self.source[start..self.position].trim_end().len();
+        match self.doc_comments.last_mut() {
+            Some(previous)
+                if previous.is_line_run
+                    && previous.end_line + 1 == line
+                    && self.source[previous.end..start].trim().is_empty() =>
+            {
+                previous.end = end;
+                previous.end_line = line;
+            }
+            _ => self.doc_comments.push(DocComment {
+                start,
+                end,
+                line,
+                end_line: line,
+                is_line_run: true,
+            }),
+        }
+    }
+
+    /// Skips a block comment and records it when it is a terminated `/** ... */` comment.
+    fn read_block_comment(&mut self) {
+        let is_documentation = self.starts_with("/**") && !self.starts_with("/**/");
+        let (start, line) = (self.position, self.line);
+        self.skip_block_comment();
+        if is_documentation && self.source[start..self.position].ends_with("*/") {
+            self.doc_comments.push(DocComment {
+                start,
+                end: self.position,
+                line,
+                end_line: self.line,
+                is_line_run: false,
+            });
         }
     }
 

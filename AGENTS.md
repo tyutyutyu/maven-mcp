@@ -45,6 +45,9 @@ agent-specific development rules.
   ZIP reader that selected another central directory than the preflight checked.
 - `src/index/index_workers.rs`: the bounded threads of one index build, with results
   in item order.
+- `src/index/javadoc_jar.rs`: the class page of a `-javadoc.jar` as tag-stripped text,
+  the documentation fallback for artifacts without a sources JAR; read on request
+  after the archive preflight, never indexed.
 - `src/index/fuzzing.rs`: the entry points of the fuzz targets, built only with the
   `fuzzing` Cargo feature; see "Fuzzing".
 - `src/index/memory.rs`: the size estimate of the index, the upper bound of an artifact

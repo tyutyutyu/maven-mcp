@@ -37,6 +37,7 @@ mod entry_names;
 #[doc(hidden)]
 pub mod fuzzing;
 mod index_workers;
+mod javadoc_jar;
 mod memory;
 mod persisted;
 pub(crate) use index_workers::extra_worker_bytes;
@@ -603,6 +604,76 @@ pub struct DeclarationSourceLookup {
     pub results: Vec<DeclarationSource>,
     pub ambiguous_candidates: Vec<DeclarationCandidate>,
     pub unresolved: Vec<UnresolvedDeclaration>,
+}
+
+/// Where the documentation of a declaration was read from.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(
+    description = "sources_jar holds the documentation comment of the source; javadoc_jar holds the text of the generated class page, read when the artifact has no sources JAR"
+)]
+pub enum DocumentationOrigin {
+    SourcesJar,
+    JavadocJar,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct DeclarationDoc {
+    pub class_name: String,
+    pub kind: DeclarationKind,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub descriptor: Option<String>,
+    pub source: DocumentationOrigin,
+    /// The sources or Javadoc JAR that was read.
+    pub jar: JarSummary,
+    pub entry: String,
+    #[schemars(
+        description = "false when the declaration has no documentation comment (sources_jar) or the class page has no text (javadoc_jar)"
+    )]
+    pub documented: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "First line of the declaration; absent for javadoc_jar")]
+    pub declaration_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "First line of the documentation comment")]
+    pub start_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(description = "Last line of the documentation comment")]
+    pub end_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(
+        description = "The comment as written in the source, or the tag-stripped text of the class page"
+    )]
+    pub doc: Option<String>,
+    #[schemars(
+        description = "The source or class page was cut at MAX_SOURCE_BYTES; the content is a partial result"
+    )]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
+pub struct DeclarationDocLookup {
+    pub results: Vec<DeclarationDoc>,
+    pub ambiguous_candidates: Vec<DeclarationCandidate>,
+    pub unresolved: Vec<UnresolvedDeclaration>,
+}
+
+/// The arguments that select declarations.
+#[derive(Debug, Clone, Copy)]
+struct DeclarationQuery<'a> {
+    class_name: &'a str,
+    member_name: Option<&'a str>,
+    descriptor: Option<&'a str>,
+    jar_selector: Option<&'a str>,
+    version: Option<&'a str>,
+}
+
+/// The selected declarations: what was made of each located one, and what was not located.
+struct LocatedDeclarations<T> {
+    results: Vec<T>,
+    ambiguous_candidates: Vec<DeclarationCandidate>,
+    unresolved: Vec<UnresolvedDeclaration>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -2114,6 +2185,114 @@ impl MavenIndex {
         version: Option<&str>,
         budgets: &mut SourceBudgets,
     ) -> Result<DeclarationSourceLookup> {
+        let query = DeclarationQuery {
+            class_name,
+            member_name,
+            descriptor,
+            jar_selector,
+            version,
+        };
+        let LocatedDeclarations {
+            mut results,
+            ambiguous_candidates,
+            unresolved,
+        } = self.locate_declarations(
+            query,
+            budgets,
+            |located, candidate, slice| located.found(candidate, slice),
+            |_, _| Ok(None),
+        )?;
+        results.sort_by(|left, right| {
+            (
+                &left.source_jar.coordinate,
+                &left.entry,
+                left.start_line,
+                &left.descriptor,
+            )
+                .cmp(&(
+                    &right.source_jar.coordinate,
+                    &right.entry,
+                    right.start_line,
+                    &right.descriptor,
+                ))
+        });
+        Ok(DeclarationSourceLookup {
+            results,
+            ambiguous_candidates,
+            unresolved,
+        })
+    }
+
+    /// The documentation comments of the declarations that `get_declaration_source` selects.
+    /// A class of an artifact without a sources JAR is documented by its page in the Javadoc
+    /// JAR, when there is one.
+    pub fn get_declaration_doc(
+        &self,
+        class_name: &str,
+        member_name: Option<&str>,
+        descriptor: Option<&str>,
+        jar_selector: Option<&str>,
+        version: Option<&str>,
+    ) -> Result<DeclarationDocLookup> {
+        let query = DeclarationQuery {
+            class_name,
+            member_name,
+            descriptor,
+            jar_selector,
+            version,
+        };
+        let mut page_budgets = HashMap::new();
+        let LocatedDeclarations {
+            mut results,
+            ambiguous_candidates,
+            unresolved,
+        } = self.locate_declarations(
+            query,
+            &mut SourceBudgets::configured(),
+            |located, candidate, slice| located.documented(candidate, slice),
+            |binary, class_name| match member_name {
+                Some(_) => Ok(None),
+                None => self.class_page_doc(binary, class_name, &mut page_budgets),
+            },
+        )?;
+        results.sort_by(|left, right| {
+            (
+                &left.jar.coordinate,
+                &left.entry,
+                left.declaration_line,
+                &left.descriptor,
+            )
+                .cmp(&(
+                    &right.jar.coordinate,
+                    &right.entry,
+                    right.declaration_line,
+                    &right.descriptor,
+                ))
+        });
+        Ok(DeclarationDocLookup {
+            results,
+            ambiguous_candidates,
+            unresolved,
+        })
+    }
+
+    /// Locates the selected classfile declarations in their sources. `found` turns a located
+    /// declaration into a result, and `without_sources` may supply one for a binary JAR
+    /// that has no sources JAR.
+    fn locate_declarations<T>(
+        &self,
+        query: DeclarationQuery<'_>,
+        budgets: &mut SourceBudgets,
+        found: impl Fn(LocatedSource<'_>, DeclarationCandidate, declaration_source::SourceSlice) -> T,
+        mut without_sources: impl FnMut(&JarRecord, &str) -> Result<Option<T>>,
+    ) -> Result<LocatedDeclarations<T>> {
+        let DeclarationQuery {
+            class_name,
+            member_name,
+            descriptor,
+            jar_selector,
+            version,
+        } = query;
         let query = normalize_class_query(class_name);
         let member_name = member_name.map(normalize_member_name);
         let mut results = Vec::new();
@@ -2121,6 +2300,7 @@ impl MavenIndex {
         let mut unresolved = Vec::new();
         for (binary, class_name) in self.resolve_class(&query, jar_selector, version)? {
             let Some(source_index) = self.source_jar_of(binary) else {
+                results.extend(without_sources(binary, class_name)?);
                 continue;
             };
             let candidates = declaration_candidates(
@@ -2178,7 +2358,7 @@ impl MavenIndex {
                     truncated,
                 };
                 match outline.locate(class_name, &candidate, is_compiler_generated) {
-                    SliceOutcome::Found(slice) => results.push(located.found(candidate, slice)),
+                    SliceOutcome::Found(slice) => results.push(found(located, candidate, slice)),
                     SliceOutcome::Unresolved {
                         reason,
                         candidate_lines,
@@ -2186,20 +2366,6 @@ impl MavenIndex {
                 }
             }
         }
-        results.sort_by(|left, right| {
-            (
-                &left.source_jar.coordinate,
-                &left.entry,
-                left.start_line,
-                &left.descriptor,
-            )
-                .cmp(&(
-                    &right.source_jar.coordinate,
-                    &right.entry,
-                    right.start_line,
-                    &right.descriptor,
-                ))
-        });
         unresolved.sort_by(|left, right| {
             (
                 &left.source_jar.coordinate,
@@ -2216,11 +2382,74 @@ impl MavenIndex {
                     &right.descriptor,
                 ))
         });
-        Ok(DeclarationSourceLookup {
+        Ok(LocatedDeclarations {
             results,
             ambiguous_candidates: ambiguous_candidates.into_iter().collect(),
             unresolved,
         })
+    }
+
+    /// The documentation of `class_name` from the Javadoc JAR beside `binary`. The JAR is not
+    /// part of the index: it is preflighted and read for this call only, and one that links
+    /// out of the directory of the binary JAR is not read.
+    fn class_page_doc(
+        &self,
+        binary: &JarRecord,
+        class_name: &str,
+        budgets: &mut HashMap<PathBuf, ArchiveBudget>,
+    ) -> Result<Option<DeclarationDoc>> {
+        let Some((classifier, path)) = attached_jar_candidates(
+            &binary.path,
+            binary.classifier.as_deref(),
+            JAVADOC_CLASSIFIER,
+            TEST_JAVADOC_CLASSIFIER,
+        )
+        .into_iter()
+        .filter(|(_, candidate)| candidate.is_file())
+        .filter_map(|(classifier, candidate)| Some((classifier, candidate.canonicalize().ok()?)))
+        .find(|(_, candidate)| candidate.parent() == binary.path.parent()) else {
+            return Ok(None);
+        };
+        let budget = budgets
+            .entry(path.clone())
+            .or_insert_with(ArchiveBudget::configured);
+        let Some(page) =
+            javadoc_jar::read_class_page(&path, class_name, self.max_source_bytes, budget)?
+        else {
+            return Ok(None);
+        };
+        let file_name = file_label(&path).into_owned();
+        let jar = JarSummary {
+            coordinate: format!(
+                "{}:{}:{}:{}",
+                binary.key.group_id, binary.key.artifact_id, binary.key.version, classifier
+            ),
+            group_id: binary.key.group_id.clone(),
+            artifact_id: binary.key.artifact_id.clone(),
+            version: binary.key.version.clone(),
+            classifier: Some(classifier),
+            path: binary.relative_path.rsplit_once('/').map_or_else(
+                || file_name.clone(),
+                |(parent, _)| format!("{parent}/{file_name}"),
+            ),
+            class_count: 0,
+            entry_count: page.entry_count,
+        };
+        Ok(Some(DeclarationDoc {
+            class_name: class_name.to_owned(),
+            kind: DeclarationKind::Class,
+            name: class_name.to_owned(),
+            descriptor: None,
+            source: DocumentationOrigin::JavadocJar,
+            jar,
+            entry: page.entry,
+            documented: !page.text.is_empty(),
+            declaration_line: None,
+            start_line: None,
+            end_line: None,
+            doc: (!page.text.is_empty()).then_some(page.text),
+            truncated: page.truncated,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3309,6 +3538,10 @@ const SOURCES_CLASSIFIER: &str = "sources";
 const TESTS_CLASSIFIER: &str = "tests";
 /// Classifier of the sources JAR of the `tests` artifact (`maven-source-plugin:test-jar`).
 const TEST_SOURCES_CLASSIFIER: &str = "test-sources";
+/// Classifier of the Javadoc JAR of an unclassified artifact.
+const JAVADOC_CLASSIFIER: &str = "javadoc";
+/// Classifier of the Javadoc JAR of the `tests` artifact (`maven-javadoc-plugin:test-jar`).
+const TEST_JAVADOC_CLASSIFIER: &str = "test-javadoc";
 
 /// Classifiers recognized at the end of a custom `finalName` archive.
 const OUTPUT_CLASSIFIER_SUFFIXES: [&str; 3] = [
@@ -3372,27 +3605,51 @@ fn reactor_identity(
 ///
 /// Sources JARs and paths that are not JAR files have no candidates.
 pub(crate) fn source_jar_candidates(binary_jar: &Path, classifier: Option<&str>) -> Vec<PathBuf> {
+    attached_jar_candidates(
+        binary_jar,
+        classifier,
+        SOURCES_CLASSIFIER,
+        TEST_SOURCES_CLASSIFIER,
+    )
+    .into_iter()
+    .map(|(_, path)| path)
+    .collect()
+}
+
+/// The sibling JARs attached to the binary JAR `binary_jar`, each with its classifier, in
+/// preference order: of kind `attachment`, or `test_attachment` for the `tests` artifact.
+fn attached_jar_candidates(
+    binary_jar: &Path,
+    classifier: Option<&str>,
+    attachment: &str,
+    test_attachment: &str,
+) -> Vec<(String, PathBuf)> {
     let Some(stem) = binary_jar
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_suffix(".jar"))
-        .filter(|stem| !stem.ends_with("-sources"))
+        .filter(|stem| {
+            !stem
+                .strip_suffix(attachment)
+                .is_some_and(|base| base.ends_with('-'))
+        })
     else {
         return Vec::new();
     };
-    let sibling = |name: String| binary_jar.with_file_name(format!("{name}.jar"));
+    let sibling = |base: &str, attached: String| {
+        let path = binary_jar.with_file_name(format!("{base}-{attached}.jar"));
+        (attached, path)
+    };
     let classified = classifier.and_then(|classifier| {
         let base = stem.strip_suffix(classifier)?.strip_suffix('-')?;
         Some((classifier, base))
     });
     match classified {
-        None => vec![sibling(format!("{stem}-{SOURCES_CLASSIFIER}"))],
-        Some((TESTS_CLASSIFIER, base)) => {
-            vec![sibling(format!("{base}-{TEST_SOURCES_CLASSIFIER}"))]
-        }
-        Some((_, base)) => vec![
-            sibling(format!("{stem}-{SOURCES_CLASSIFIER}")),
-            sibling(format!("{base}-{SOURCES_CLASSIFIER}")),
+        None => vec![sibling(stem, attachment.to_owned())],
+        Some((TESTS_CLASSIFIER, base)) => vec![sibling(base, test_attachment.to_owned())],
+        Some((classifier, base)) => vec![
+            sibling(base, format!("{classifier}-{attachment}")),
+            sibling(base, attachment.to_owned()),
         ],
     }
 }
@@ -4889,6 +5146,37 @@ impl LocatedSource<'_> {
             start_line: slice.start_line,
             end_line: slice.end_line,
             source: slice.source,
+            truncated: self.truncated,
+        }
+    }
+
+    fn documented(
+        self,
+        candidate: DeclarationCandidate,
+        slice: declaration_source::SourceSlice,
+    ) -> DeclarationDoc {
+        let declaration_line = slice.start_line;
+        let (start_line, end_line, doc) = match slice.documentation {
+            Some(documentation) => (
+                Some(documentation.start_line),
+                Some(documentation.end_line),
+                Some(documentation.text),
+            ),
+            None => (None, None, None),
+        };
+        DeclarationDoc {
+            class_name: self.class_name.to_owned(),
+            kind: candidate.kind,
+            name: candidate.name,
+            descriptor: candidate.descriptor,
+            source: DocumentationOrigin::SourcesJar,
+            jar: self.source_jar,
+            entry: self.entry.to_owned(),
+            documented: doc.is_some(),
+            declaration_line: Some(declaration_line),
+            start_line,
+            end_line,
+            doc,
             truncated: self.truncated,
         }
     }

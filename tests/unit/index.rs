@@ -17,6 +17,8 @@ mod build_budget;
 mod class_lookup;
 #[path = "index/corpus.rs"]
 mod corpus;
+#[path = "index/declaration_docs.rs"]
+mod declaration_docs;
 #[path = "index/declarations.rs"]
 mod declarations;
 #[path = "index/jar_shapes.rs"]

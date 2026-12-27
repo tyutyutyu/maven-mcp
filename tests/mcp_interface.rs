@@ -140,6 +140,7 @@ async fn tool_catalog_lists_exactly_the_public_tools() -> Result<()> {
         "explain_dependency_resolution",
         "get_artifact_pom",
         "get_class_source",
+        "get_declaration_doc",
         "get_declaration_source",
         "get_dependency_tree",
         "get_effective_pom",
@@ -210,6 +211,7 @@ async fn content_returning_tools_mark_their_text_as_untrusted() -> Result<()> {
     for tool in [
         "get_artifact_pom",
         "get_class_source",
+        "get_declaration_doc",
         "get_declaration_source",
         "get_jar_entry",
         "search_jar_content",
@@ -696,22 +698,70 @@ async fn invalid_source_regex_is_a_protocol_error() -> Result<()> {
 async fn declaration_descriptor_without_member_name_is_a_protocol_error() -> Result<()> {
     let (_server, client, project_path) = project_client().await?;
 
-    let descriptor_without_member = call_error(
-        &client,
-        "get_declaration_source",
-        json!({
-            "project_path": project_path,
-            "class_name": "org.example.Foo",
-            "descriptor": "()V"
-        }),
-    )
-    .await;
-    assert!(
-        descriptor_without_member.contains("member_name"),
-        "{descriptor_without_member}"
-    );
+    for tool in ["get_declaration_source", "get_declaration_doc"] {
+        let descriptor_without_member = call_error(
+            &client,
+            tool,
+            json!({
+                "project_path": project_path,
+                "class_name": "org.example.Foo",
+                "descriptor": "()V"
+            }),
+        )
+        .await;
+        assert!(
+            descriptor_without_member.contains("member_name"),
+            "{tool}: {descriptor_without_member}"
+        );
+    }
 
     client.cancel().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn declaration_doc_schema_shares_the_addressing_and_unresolved_contract() -> Result<()> {
+    let tools = listed_tools().await?;
+    let input = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| tool.input_schema.clone())
+            .expect("listed tool")
+    };
+    assert_eq!(
+        input("get_declaration_doc"),
+        input("get_declaration_source")
+    );
+
+    let schema = output_schema(&tools, "get_declaration_doc");
+    assert_schema_properties(
+        schema,
+        "get_declaration_doc",
+        &["results", "ambiguous_candidates", "unresolved"],
+    );
+    for field in [
+        "source",
+        "jar",
+        "entry",
+        "documented",
+        "declaration_line",
+        "start_line",
+        "end_line",
+        "doc",
+        "truncated",
+    ] {
+        assert!(
+            schema["$defs"]["DeclarationDoc"]["properties"]
+                .get(field)
+                .is_some(),
+            "DeclarationDoc schema misses {field}"
+        );
+    }
+    assert_eq!(
+        schema["$defs"]["DocumentationOrigin"]["enum"],
+        json!(["sources_jar", "javadoc_jar"])
+    );
     Ok(())
 }
 

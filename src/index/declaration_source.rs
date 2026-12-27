@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use super::{DeclarationCandidate, DeclarationKind, UnresolvedDeclarationReason};
 use erasure::{DescriptorMatch, descriptor_parameters};
-use lexer::{Lexer, Token, TokenKind, match_brackets};
+use lexer::{DocComment, Lexed, Lexer, Token, TokenKind, match_brackets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SourceLanguage {
@@ -39,6 +39,16 @@ pub(super) struct SourceSlice {
     pub start_line: usize,
     pub end_line: usize,
     pub source: String,
+    /// The documentation comment directly before the declaration.
+    pub documentation: Option<Documentation>,
+}
+
+/// The text of a documentation comment and its one-based lines.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Documentation {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub text: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -87,6 +97,9 @@ struct TypeDeclaration {
     type_parameters: Option<(usize, usize)>,
     /// Kotlin primary constructor or Java record header, as open and close parentheses.
     primary_parameters: Option<(usize, usize)>,
+    /// First annotation or modifier, else the `constructor` keyword, of a Kotlin primary
+    /// constructor that has that keyword.
+    constructor_header: Option<usize>,
     /// Body braces; the close is the token count when a truncated body is not closed.
     body: Option<(usize, usize)>,
 }
@@ -100,6 +113,8 @@ struct FunctionDeclaration {
     /// Kotlin extension receiver type as a half-open token range.
     receiver: Option<(usize, usize)>,
     parameters: (usize, usize),
+    /// The `constructor_header` of a primary constructor.
+    header: Option<usize>,
 }
 
 /// Type variables in scope, mapped to the half-open token range of their first bound.
@@ -112,17 +127,22 @@ pub(super) struct SourceOutline<'a> {
     source: &'a str,
     language: SourceLanguage,
     tokens: Vec<Token>,
+    doc_comments: Vec<DocComment>,
     matching: Vec<Option<usize>>,
 }
 
 impl<'a> SourceOutline<'a> {
     pub(super) fn parse(source: &'a str, language: SourceLanguage) -> Self {
-        let tokens = Lexer::tokenize(source, language);
+        let Lexed {
+            tokens,
+            doc_comments,
+        } = Lexer::tokenize(source, language);
         let matching = match_brackets(source, &tokens);
         Self {
             source,
             language,
             tokens,
+            doc_comments,
             matching,
         }
     }
@@ -205,7 +225,7 @@ impl<'a> SourceOutline<'a> {
         }
         let Some(descriptor) = candidate.descriptor.as_deref() else {
             return match found.as_slice() {
-                [member] => SliceOutcome::Found(self.slice(member.start, member.end)),
+                [member] => SliceOutcome::Found(self.slice_function(member)),
                 _ => self.unresolved_members(&found.iter().collect::<Vec<_>>()),
             };
         };
@@ -222,7 +242,7 @@ impl<'a> SourceOutline<'a> {
             }
         }
         match (proven.as_slice(), possible.is_empty()) {
-            ([member], true) => SliceOutcome::Found(self.slice(member.start, member.end)),
+            ([member], true) => SliceOutcome::Found(self.slice_function(member)),
             // No match, or only declarations whose parameter list was cut off: none is proven.
             ([], _) => unproven(),
             _ => self.unresolved_members(&[proven, possible].concat()),
@@ -291,7 +311,42 @@ impl<'a> SourceOutline<'a> {
             start_line: start_line + 1,
             end_line: end_line + 1,
             source,
+            documentation: self.documentation_before(start),
         }
+    }
+
+    /// The slice of a method or constructor. A Kotlin primary constructor can have its own
+    /// documentation comment before its header inside the class header; without one, it
+    /// shares the comment of its class, at which its slice starts.
+    fn slice_function(&self, member: &Member) -> SourceSlice {
+        let mut slice = self.slice(member.start, member.end);
+        let header = match &member.kind {
+            MemberKind::Function(function) => function.header,
+            _ => None,
+        };
+        if let Some(documentation) = header.and_then(|index| self.documentation_before(index)) {
+            slice.documentation = Some(documentation);
+        }
+        slice
+    }
+
+    /// The last documentation comment between the token at `index` and the token before it.
+    fn documentation_before(&self, index: usize) -> Option<Documentation> {
+        let from = index
+            .checked_sub(1)
+            .map_or(0, |previous| self.tokens[previous].end);
+        let to = self.tokens[index].start;
+        let before = self
+            .doc_comments
+            .partition_point(|comment| comment.start < to);
+        self.doc_comments[..before]
+            .last()
+            .filter(|comment| comment.start >= from)
+            .map(|comment| Documentation {
+                start_line: comment.line + 1,
+                end_line: comment.end_line + 1,
+                text: self.source[comment.start..comment.end].to_owned(),
+            })
     }
 
     /// Splits the contents of the bracket pair `open`..`close` at top-level commas.
