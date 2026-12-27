@@ -294,6 +294,12 @@ impl MavenIndex {
                     + versions.iter().map(|version| text(version)).sum::<usize>()
             })
             .sum::<usize>();
+        total += array::<String>(self.unbuilt_modules.len())
+            + self
+                .unbuilt_modules
+                .iter()
+                .map(|selector| text(selector))
+                .sum::<usize>();
         total as u64
     }
 }

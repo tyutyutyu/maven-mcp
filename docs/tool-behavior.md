@@ -371,8 +371,9 @@ counts the entries per reason and names their files; no index is cached, so the
 next request retries. Repeated classfile fact strings are stored once per JAR and referenced
 by compact numeric identifiers, so large dependency sets do not retain a
 separate allocation for every constant-pool reference. The effective classpath
-must be fully resolvable; for example, a reactor dependency on an unbuilt sibling
-SNAPSHOT can prevent the index from being created. In that case the MCP error
+must be fully resolvable; the one exception is a reactor module that is not built
+(see [Unbuilt sibling modules](#unbuilt-sibling-modules)). When it cannot be
+resolved, the MCP error
 includes a bounded, redacted summary of Maven's error output, regardless of
 whether Maven wrote it to stdout or stderr. If Maven's classpath output is
 truncated or malformed (for example cut off by `MAX_MAVEN_OUTPUT_BYTES`), the
@@ -380,6 +381,50 @@ request fails with an explicit error instead of caching an index that would be
 incomplete; nothing is cached, so the next request retries. Every such error
 names its cause category and a next step; see
 [Classpath resolution failures](index-lifecycle.md#classpath-resolution-failures).
+
+## Unbuilt sibling modules
+
+In a multi-module project where no sibling is installed or built, such as a
+fresh clone, `dependency:build-classpath` cannot resolve a sibling SNAPSHOT.
+Only after it failed with the category `unresolved_reactor_sibling`, the index
+build runs
+`test-compile dependency:build-classpath -DincludeScope=test` once more, with
+`maven.main.skip`, `maven.test.skip` and `maven.resources.skip` set to `true`,
+so that Maven lists the output directory of each sibling. When this second run
+fails too, for example because the resources or compiler plugin is missing
+offline, the request reports the first failure.
+
+A `target/classes` or `target/test-classes` directory of a discovered reactor
+module that does not exist means that the module is not built: the index is
+built without it. Every other entry that cannot be indexed still fails the
+request. Every response built from such an index names the modules in
+`unbuilt_modules`, as the selectors of `inspect_maven_project.modules`, and
+`search_source` and `search_jar_content` report `incomplete: true`. An empty
+result then does not prove absence. External dependencies are searchable in
+full. `get_maven_classpath`, `get_artifact_pom`, `diagnose_artifact` and
+`compare_artifact_api` do not use the index and are unchanged.
+
+To add a module, build it, with `run_maven_lifecycle` `compile` (or
+`test_compile` when its test classes are a `test-jar` dependency) or outside the
+server. The next index-dependent request indexes it. The stored classpath of the
+[persistent index cache](index-lifecycle.md#persistent-index-cache) is not reused
+while a listed directory is missing.
+
+Limits:
+
+- The second run is not guaranteed to compile nothing. It runs the other plugins
+  that the project binds up to `test-compile`, so code generators and similar
+  plugins may run and write under `target/`. A POM that configures the compiler's
+  skip parameters itself, or another compiler plugin, may still compile.
+- Built means that the directory exists. A partly built or emptied directory is
+  indexed as it is.
+- A module with nothing to compile has no output directory even after a
+  successful build. While it is not installed, it stays in `unbuilt_modules`;
+  `compile` does not clear this, installing the reactor does (`run_maven` with
+  `["install","-DskipTests"]`).
+- A sibling that the second run lists as a directory is read from there, also
+  when an installed JAR of it is in the local repository. When the first run
+  succeeds, an installed sibling is read from that JAR, which can be stale.
 
 ## Content and source search
 

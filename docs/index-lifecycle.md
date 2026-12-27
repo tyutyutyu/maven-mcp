@@ -20,7 +20,9 @@ each check in detail.
    resolves the project's classpath. If the
    [persistent index cache](#persistent-index-cache) holds a valid classpath for
    the project, that classpath is reused. Otherwise Maven runs
-   `dependency:build-classpath`. Then the index is built from the classpath
+   `dependency:build-classpath`, and, only when a reactor sibling cannot be
+   resolved, [once more behind `test-compile`](tool-behavior.md#unbuilt-sibling-modules).
+   Then the index is built from the classpath
    entries, reusing every valid stored record, and is kept in memory for that
    project. Concurrent first requests share one build.
 3. **Later requests in the same process.** Every request checks the stamps listed
@@ -39,6 +41,7 @@ How a change reaches the index:
 | Root or module `pom.xml` edited, added or removed | automatically, on the next request | The reactor model is read again and the index is dropped. The classpath is resolved through Maven again, because the stored classpath is keyed by the same POM stamps. |
 | Maven Wrapper (`mvnw`, `.mvn/wrapper/maven-wrapper.properties`), Maven executable, `.mvn/maven.config`, `.mvn/jvm.config`, `.mvn/extensions.xml` | automatically, on the next request | Same as a POM change. The runner, including the wrapper or `mvn` selection, is rediscovered. |
 | A classpath JAR or its `-sources.jar` modified, or a `.class` file below a classpath class directory edited, added or removed | automatically, on the next request | The index is dropped and rebuilt. With the persistent cache, a still-valid stored classpath is reused, so Maven does not run, and only the changed entry is read again. Without the persistent cache, Maven resolves the classpath again. |
+| The class directory of an [unbuilt module](tool-behavior.md#unbuilt-sibling-modules) created | automatically, on the next request | The index is dropped and rebuilt, and Maven resolves the classpath again. |
 | A classpath JAR deleted | automatically, on the next request | The index is dropped, and the stored classpath is not reused, so Maven resolves the classpath again. |
 | `run_maven`, `run_maven_lifecycle` or `run_maven_test` finished | always | The model is read again, the index is dropped, and the project's stored classpath is forgotten. |
 | A parent POM outside the project, `settings.xml`, `toolchains.xml`, a Maven installation's `conf`, an imported BOM, or a dependency re-resolved outside this server (for example a new SNAPSHOT) | not by the in-memory cache | Call `refresh_maven_project` (see [Explicit refresh](#explicit-refresh)). After a restart, the persistent cache checks most of these inputs before it reuses a classpath. Only the explicit refresh covers every case. |
@@ -421,7 +424,7 @@ either.
 | Category | Cause | Next step |
 | --- | --- | --- |
 | `offline_artifact_missing` | Maven ran with `--offline` and an artifact or plugin is not in the local repository. | For a trusted project, set `MAVEN_EXECUTION_NETWORK=true` and restart the server, or run `dependency:go-offline` online. |
-| `unresolved_reactor_sibling` | A reactor module depends on a sibling module that is not installed. | Call `run_maven` with `["install","-DskipTests"]`. |
+| `unresolved_reactor_sibling` | A reactor module depends on a sibling module that is not installed, and the [second run behind `test-compile`](tool-behavior.md#unbuilt-sibling-modules) failed too. | Call `run_maven` with `["install","-DskipTests"]`. |
 | `output_truncated` | The classpath output reached `MAX_MAVEN_OUTPUT_BYTES`. | Raise `MAX_MAVEN_OUTPUT_BYTES`. |
 | `malformed_output` | A module's classpath is missing or unreadable, or holds a relative path (see [Structured Maven runs and the classpath](project-execution.md#structured-maven-runs-and-the-classpath)). | Inspect the output of `dependency:build-classpath` through `run_maven`, and check that no POM configures an `outputFile` for that goal and that no `-q` option hides Maven's goal lines. |
 | `timeout` | Maven reached `MAVEN_TIMEOUT_SECONDS`. | Raise `MAVEN_TIMEOUT_SECONDS`. |

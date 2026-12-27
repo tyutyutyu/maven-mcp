@@ -161,6 +161,12 @@ impl ArtifactFingerprint {
         }
     }
 
+    /// Also stamps `directories` as class directories, whether or not they exist.
+    pub fn add_class_directories(&mut self, directories: impl IntoIterator<Item = PathBuf>) {
+        let added = ProjectFingerprint::capture_trees(directories);
+        self.class_directories.stamps.extend(added.stamps);
+    }
+
     pub fn archives_are_current(&self) -> bool {
         self.archives.is_current()
     }

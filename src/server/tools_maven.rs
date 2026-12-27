@@ -5,8 +5,8 @@ use rmcp::{ErrorData, handler::server::wrapper::Parameters, tool, tool_router};
 use super::MavenMcpServer;
 use super::requests::{
     CoverageGapRequest, DependencyResolutionRequest, DependencyTreeRequest, FocusedTestRequest,
-    MavenArgumentsRequest, MavenClasspathRequest, MavenLifecycleRequest, ProjectModuleRequest,
-    ProjectPathRequest, RefreshResult, RefreshStatus, TestClassListRequest,
+    Indexed, MavenArgumentsRequest, MavenClasspathRequest, MavenLifecycleRequest,
+    ProjectModuleRequest, ProjectPathRequest, RefreshResult, RefreshStatus, TestClassListRequest,
 };
 use super::response_limit::Json;
 use crate::project::{
@@ -36,7 +36,7 @@ impl MavenMcpServer {
     }
 
     #[tool(
-        description = "Explicitly refresh one trusted project: drop its cached model and index, abandon any running build, re-read the POMs, wrapper and Maven configuration, and rebuild the index. Starts Maven for the classpath goal through the shared execution permit and the same offline/network policy as the first index-dependent request; the refresh itself never deletes or rewrites the local Maven repository, and other projects' caches are untouched. Returns status refreshed only after the rebuild succeeded. A project_path that fails validation is an error that changes nothing; a failure after the invalidation is an error and the project stays invalidated, so the next request retries.",
+        description = "Explicitly refresh one trusted project: drop its cached model and index, abandon any running build, re-read the POMs, wrapper and Maven configuration, and rebuild the index. Starts Maven for the classpath goal through the shared execution permit and the same offline/network policy as the first index-dependent request; the refresh itself never deletes or rewrites the local Maven repository, and other projects' caches are untouched. Returns status refreshed only after the rebuild succeeded; unbuilt_modules names unbuilt reactor modules that the rebuilt index lacks. A project_path that fails validation is an error that changes nothing; a failure after the invalidation is an error and the project stays invalidated, so the next request retries.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -47,15 +47,15 @@ impl MavenMcpServer {
     async fn refresh_maven_project(
         &self,
         Parameters(request): Parameters<ProjectPathRequest>,
-    ) -> Result<Json<RefreshResult>, ErrorData> {
-        let index = self.refresh_project(&request.project_path).await?;
-        Ok(Json(RefreshResult {
+    ) -> Result<Json<Indexed<RefreshResult>>, ErrorData> {
+        let stats = self.refresh_project(&request.project_path).await?;
+        Ok(Json(stats.map(|index| RefreshResult {
             status: RefreshStatus::Refreshed,
             invalidated: true,
             model_reloaded: true,
             index_rebuilt: true,
             index,
-        }))
+        })))
     }
 
     #[tool(

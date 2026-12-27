@@ -33,6 +33,8 @@ pub struct MavenIndex {
     pub(super) max_source_bytes: usize,
     /// Set when reactor class directories changed while this index was built from them.
     pub(super) stale_reactor_outputs: bool,
+    /// Selectors of the reactor modules whose class directories did not exist.
+    pub(super) unbuilt_modules: Vec<String>,
 }
 
 pub(super) fn matches_selector(jar: &JarRecord, selector: &str) -> bool {
@@ -128,6 +130,16 @@ impl MavenIndex {
 
     pub fn has_stale_reactor_outputs(&self) -> bool {
         self.stale_reactor_outputs
+    }
+
+    /// Records the reactor modules that the index was built without.
+    pub fn set_unbuilt_modules(&mut self, modules: Vec<String>) {
+        self.unbuilt_modules = modules;
+    }
+
+    /// The reactor modules that the index was built without, because they are not built.
+    pub fn unbuilt_modules(&self) -> &[String] {
+        &self.unbuilt_modules
     }
 
     pub fn stats(&self) -> IndexStats {

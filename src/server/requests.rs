@@ -5,7 +5,9 @@ use std::ops::Deref;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::index::{ClassReferenceKind, IndexStats, ProviderDescriptorKind, ReferenceDirection};
+use crate::index::{
+    ClassReferenceKind, IndexStats, MavenIndex, ProviderDescriptorKind, ReferenceDirection,
+};
 use crate::project::{ClasspathKind, DependencyScope, LifecyclePhase, MavenOutputMode, TestKind};
 
 /// The `project_path` argument of a tool call as the client sent it, not yet resolved or
@@ -34,6 +36,45 @@ pub struct Results<T> {
 impl<T> From<Vec<T>> for Results<T> {
     fn from(results: Vec<T>) -> Self {
         Self { results }
+    }
+}
+
+/// A response built from the project index, with what that index lacks.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Indexed<T> {
+    #[serde(flatten)]
+    pub result: T,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(
+        description = "Selectors of the reactor modules that are not built, so the project index lacks their classes and resources: the response is a partial result and an empty one does not prove absence. Omitted when empty"
+    )]
+    pub unbuilt_modules: Vec<String>,
+}
+
+impl<T> Indexed<T> {
+    /// `result`, which was read from `index`.
+    pub(super) fn new(index: &MavenIndex, result: T) -> Self {
+        Self {
+            result,
+            unbuilt_modules: index.unbuilt_modules().to_vec(),
+        }
+    }
+
+    pub(super) fn map<U>(self, convert: impl FnOnce(T) -> U) -> Indexed<U> {
+        Indexed {
+            result: convert(self.result),
+            unbuilt_modules: self.unbuilt_modules,
+        }
+    }
+}
+
+impl<T, E> Indexed<Result<T, E>> {
+    pub(super) fn transpose(self) -> Result<Indexed<T>, E> {
+        let unbuilt_modules = self.unbuilt_modules;
+        self.result.map(|result| Indexed {
+            result,
+            unbuilt_modules,
+        })
     }
 }
 

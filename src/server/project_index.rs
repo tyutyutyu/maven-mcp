@@ -12,6 +12,7 @@ use rmcp::{ErrorData, model::ErrorCode};
 
 use super::MavenMcpServer;
 use super::classpath_failure::ClasspathFailure;
+use super::requests::Indexed;
 use super::runtime_publish::BuildStatusGuard;
 use crate::index::{IndexStats, MavenIndex};
 use crate::log_safety::{elapsed_ms, error_category};
@@ -48,13 +49,18 @@ impl From<ErrorData> for RunnerFailure {
 
 impl MavenMcpServer {
     /// Resolves the project's index and evaluates `work` on it as a heavy job.
-    pub(super) async fn query<T, F>(&self, project_path: &str, work: F) -> Result<T, ErrorData>
+    pub(super) async fn query<T, F>(
+        &self,
+        project_path: &str,
+        work: F,
+    ) -> Result<Indexed<T>, ErrorData>
     where
         F: FnOnce(&MavenIndex) -> T + Send + 'static,
         T: Send + 'static,
     {
         let index = self.index_for(project_path).await?;
-        self.blocking(move || work(&index)).await
+        self.blocking(move || Indexed::new(&index, work(&index)))
+            .await
     }
 
     pub(super) fn lock_projects(&self) -> Result<MutexGuard<'_, ProjectCache>, ErrorData> {
@@ -328,7 +334,7 @@ impl MavenMcpServer {
     pub(super) async fn refresh_project(
         &self,
         project_path: &str,
-    ) -> Result<IndexStats, ErrorData> {
+    ) -> Result<Indexed<IndexStats>, ErrorData> {
         let root = self.trusted_project_root(project_path)?;
         {
             let mut projects = self.lock_projects()?;
@@ -355,7 +361,7 @@ impl MavenMcpServer {
                 error.data,
             )
         })?;
-        Ok(index.stats())
+        Ok(Indexed::new(&index, index.stats()))
     }
 
     pub(super) fn artifact_repository_for(&self, project_path: &str) -> Result<PathBuf, ErrorData> {

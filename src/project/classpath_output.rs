@@ -3,8 +3,9 @@
 
 use std::{
     ffi::OsString,
-    fs::File,
+    fs::{DirBuilder, File},
     io::Read,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -19,15 +20,19 @@ const MODULE_NAME: &str = "${project.groupId}-${project.artifactId}";
 /// Bytes that are read at most from all classpath files of one run.
 const MAX_CLASSPATH_FILES_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The files of one run in `target/maven-mcp` of the project root. Created and dropped while
-/// the global Maven permit is held. Another server process may run Maven in the same project,
-/// so the names are unique to the run and no other file is read or deleted. The files are
-/// only written, read or deleted while the directory is still inside the project.
+/// The files of one run, in `target/maven-mcp` of the project root or, for an index build, in
+/// a private temporary directory of the run, so that nothing is written into the project.
+/// Created and dropped while the global Maven permit is held. Another server process may run
+/// Maven in the same project, so the names are unique to the run and no other file is read or
+/// deleted. The files are only written, read or deleted while the directory is still in place:
+/// the project's one inside the project.
 pub(super) struct ClasspathOutput<'a> {
     runner: &'a MavenRunner,
     directory: PathBuf,
     /// Start of the name of every file of this run.
     prefix: String,
+    /// The directory was created for this run and is removed with it.
+    private: bool,
 }
 
 /// What the run wrote.
@@ -38,18 +43,16 @@ pub(super) struct ClasspathFiles {
     /// Number of classpath files, readable or not.
     pub(super) count: usize,
     /// A file is not a readable regular file within the size limit, or the directory is no
-    /// longer inside the project.
+    /// longer in place.
     pub(super) unreadable: bool,
 }
 
 impl<'a> ClasspathOutput<'a> {
-    /// Fails when the directory cannot be used inside the project.
-    pub(super) fn prepare(runner: &'a MavenRunner) -> Result<Self> {
+    /// The files go into `target/maven-mcp`. Fails when that cannot be used inside the
+    /// project.
+    pub(super) fn in_project(runner: &'a MavenRunner) -> Result<Self> {
         let directory = runner.maven_output_directory("classpath")?;
-        let started = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .context("system time is before the Unix epoch")?;
-        let prefix = format!("classpath-{}-{}-", std::process::id(), started.as_nanos());
+        let prefix = run_prefix()?;
         // An existing directory may be read-only, such as one that another user's build left.
         let probe = directory.join(format!("{prefix}probe"));
         File::create_new(&probe).context("cannot write classpath output")?;
@@ -58,6 +61,28 @@ impl<'a> ClasspathOutput<'a> {
             runner,
             directory,
             prefix,
+            private: false,
+        })
+    }
+
+    /// The files go into a new temporary directory that only the user can access.
+    pub(super) fn private(runner: &'a MavenRunner) -> Result<Self> {
+        let prefix = run_prefix()?;
+        let directory = std::env::temp_dir().join(format!("maven-mcp-{prefix}files"));
+        // Creating fails on an existing entry, so a planted link is never used.
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .context("cannot prepare classpath output directory")?;
+        // Maven resolves a relative path against every module.
+        let directory = directory
+            .canonicalize()
+            .context("cannot prepare classpath output directory")?;
+        Ok(Self {
+            runner,
+            directory,
+            prefix,
+            private: true,
         })
     }
 
@@ -111,6 +136,9 @@ impl ProjectOutput for ClasspathOutput<'_> {
     fn require_contained(&self) -> Result<()> {
         self.runner.require_unchanged_root()?;
         if !is_in_place(&self.directory) {
+            if self.private {
+                bail!("classpath output directory was replaced");
+            }
             bail!("classpath output escaped project root");
         }
         Ok(())
@@ -122,7 +150,22 @@ impl Drop for ClasspathOutput<'_> {
         for path in self.files().unwrap_or_default() {
             let _ = std::fs::remove_file(path);
         }
+        if self.private {
+            let _ = std::fs::remove_dir(&self.directory);
+        }
     }
+}
+
+/// Start of the file names of a run, unique to it.
+fn run_prefix() -> Result<String> {
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system time is before the Unix epoch")?;
+    Ok(format!(
+        "classpath-{}-{}-",
+        std::process::id(),
+        started.as_nanos()
+    ))
 }
 
 /// The text of `path` when it is a regular file, not a link, of at most `limit` bytes.

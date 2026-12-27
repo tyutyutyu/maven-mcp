@@ -18,7 +18,7 @@ use crate::index_cache::{
     ClasspathManifest, ContextSources, ResolutionInputs, ResolutionSources, classpath_context,
     decode_payload, resolution_inputs,
 };
-use crate::project::{ClasspathKind, MavenBuildOutcome, MavenBuildResult};
+use crate::project::{MavenBuildOutcome, MavenBuildResult, MavenClasspathPaths};
 use crate::project_cache::RunnerSnapshot;
 
 /// Where a build's classpath came from.
@@ -49,7 +49,7 @@ type RootAndInputs = (
 impl MavenMcpServer {
     /// The classpath of the project's current context: a valid on-disk manifest when one
     /// exists and nothing invalidated it, otherwise Maven's `dependency:build-classpath`
-    /// output. The context reads the
+    /// output (see [`Self::run_classpath_goals`]). The context reads the
     /// project's configuration files, so it is derived in the blocking manifest lookup;
     /// `ownership` moves through it like through every other blocking job.
     pub(super) async fn resolve_classpath(
@@ -108,24 +108,7 @@ impl MavenMcpServer {
             ));
         }
         let started = SystemTime::now();
-        let classpath = snapshot
-            .runner
-            .build_classpath_paths(None, ClasspathKind::Test)
-            .await;
-        if classpath.build.outcome != MavenBuildOutcome::Success {
-            let failure = classify_maven_failure(
-                &classpath.build,
-                snapshot.runner.reactor_coordinates(),
-                self.config.execution.network_enabled,
-            );
-            return Err(failure.into_error(
-                &format!(
-                    "cannot build Maven classpath for project index: {}",
-                    maven_failure_detail(&classpath.build)
-                ),
-                &self.config.execution,
-            ));
-        }
+        let classpath = self.run_classpath_goals(snapshot).await?;
         if classpath.paths_incomplete {
             let (failure, problem) = if classpath.build.run.stdout_truncated {
                 (
@@ -162,6 +145,42 @@ impl MavenMcpServer {
                 repository_root,
             },
             ownership,
+        ))
+    }
+
+    /// The successful classpath run of one build. Only after a run that failed because a
+    /// reactor sibling is not built, the goal runs once more in a way that lists the sibling's
+    /// output directory; when that fails too, the first failure is reported.
+    async fn run_classpath_goals(
+        &self,
+        snapshot: &RunnerSnapshot,
+    ) -> Result<MavenClasspathPaths, ErrorData> {
+        let runner = &snapshot.runner;
+        let classpath = runner.build_index_classpath_paths().await;
+        if classpath.build.outcome == MavenBuildOutcome::Success {
+            return Ok(classpath);
+        }
+        let failure = classify_maven_failure(
+            &classpath.build,
+            runner.reactor_coordinates(),
+            self.config.execution.network_enabled,
+        );
+        if failure == ClasspathFailure::UnresolvedReactorSibling {
+            tracing::debug!(
+                reason = %"unresolved_reactor_sibling",
+                "project index classpath is resolved again behind test-compile"
+            );
+            let retried = runner.build_unbuilt_reactor_classpath_paths().await;
+            if retried.build.outcome == MavenBuildOutcome::Success {
+                return Ok(retried);
+            }
+        }
+        Err(failure.into_error(
+            &format!(
+                "cannot build Maven classpath for project index: {}",
+                maven_failure_detail(&classpath.build)
+            ),
+            &self.config.execution,
         ))
     }
 

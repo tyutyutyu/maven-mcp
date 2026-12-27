@@ -259,7 +259,7 @@ impl MavenIndex {
         if query.is_empty() {
             return Ok(JarContentSearch {
                 results: Vec::new(),
-                incomplete: false,
+                incomplete: !self.unbuilt_modules.is_empty(),
                 scanned_bytes: 0,
             });
         }
@@ -267,7 +267,7 @@ impl MavenIndex {
         let total_budget = self.max_source_bytes.saturating_mul(self.max_results);
         let mut results = Vec::new();
         let mut scanned_bytes = 0usize;
-        let mut incomplete = false;
+        let mut incomplete = !self.unbuilt_modules.is_empty();
         'jars: for jar in self
             .selected_jars(jar_selector)
             .into_iter()
@@ -371,7 +371,8 @@ impl MavenIndex {
                 }
             }
         }
-        let incomplete = scans.iter().any(SourceScan::is_incomplete);
+        let incomplete =
+            !self.unbuilt_modules.is_empty() || scans.iter().any(SourceScan::is_incomplete);
         let results = scans
             .into_iter()
             .flat_map(|scan| {

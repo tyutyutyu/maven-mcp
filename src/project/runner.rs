@@ -187,6 +187,19 @@ impl MavenRunner {
             .collect()
     }
 
+    /// The selector of the reactor module with the POM `pom` of [`Self::module_layout`];
+    /// `.` for the root project.
+    pub fn module_selector(&self, pom: &Path) -> String {
+        let layout_path = match pom.file_name() {
+            Some(name) if name == "pom.xml" => pom.parent(),
+            _ => Some(pom),
+        };
+        self.module_locations
+            .iter()
+            .find(|(_, location)| Some(location.layout_path().as_path()) == layout_path)
+            .map_or_else(|| ".".to_owned(), |(selector, _)| selector.clone())
+    }
+
     /// The directory of the root project (`.`) or of a reactor module.
     pub(super) fn module_directory(&self, selector: &str) -> PathBuf {
         self.module_locations

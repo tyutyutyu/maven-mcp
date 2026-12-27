@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -11,8 +12,12 @@ use serde::Deserialize;
 
 use super::{
     ArtifactKey, JarIdentity, SOURCES_CLASSIFIER, TEST_SOURCES_CLASSIFIER, TESTS_CLASSIFIER,
-    relative_slash_path, repository_identity, source_jar_candidates,
+    relative_slash_path, repository_identity, repository_root::canonicalize_lenient,
+    source_jar_candidates,
 };
+
+/// The class directories that Maven's default layout puts below a module's `target`.
+const CLASS_DIRECTORIES: [&str; 2] = ["classes", "test-classes"];
 
 pub(super) fn scoped_identity(
     repository_root: Option<&Path>,
@@ -59,6 +64,23 @@ impl ReactorLayout<'_> {
             })
             .max_by_key(|(rank, _)| *rank)
             .map(|(_, pom)| pom)
+    }
+
+    /// The POM of the module whose `target/classes` or `target/test-classes` directory `path`
+    /// names while nothing exists there: that module is not built. `None` for every other
+    /// path, also for one that exists but cannot be read.
+    pub(crate) fn unbuilt_output(&self, path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?.to_str()?;
+        if !CLASS_DIRECTORIES.contains(&name) {
+            return None;
+        }
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            _ => return None,
+        }
+        let path = canonicalize_lenient(path);
+        let pom = self.output_module(&path)?;
+        (path.parent()? == pom.parent()?.join("target")).then_some(pom)
     }
 
     /// Whether `pom` is the root's or that of a module directory, so it may be read.

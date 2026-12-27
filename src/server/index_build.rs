@@ -290,8 +290,14 @@ impl MavenMcpServer {
                 root: &stamped_root,
                 modules: &stamped_modules,
             };
-            let artifacts =
-                ArtifactFingerprint::capture_trees(stamped_paths.iter().flat_map(|path| {
+            // A class directory that does not exist yet is stamped as absent, so building
+            // its module invalidates the index.
+            let (unbuilt, present): (Vec<_>, Vec<_>) = stamped_paths
+                .iter()
+                .cloned()
+                .partition(|path| reactor.unbuilt_output(path).is_some());
+            let mut artifacts =
+                ArtifactFingerprint::capture_trees(present.iter().flat_map(|path| {
                     [path.clone()]
                         .into_iter()
                         .chain(crate::index::source_jar_stamp_paths(
@@ -300,6 +306,7 @@ impl MavenMcpServer {
                             path,
                         ))
                 }));
+            artifacts.add_class_directories(unbuilt);
             let worker_bytes = crate::index::extra_worker_bytes(
                 artifacts.file_lengths(),
                 workers,
@@ -381,6 +388,14 @@ impl MavenMcpServer {
             ));
         }
         let mut index = scoped.index;
+        let runner = &build.snapshot.runner;
+        let mut unbuilt = scoped
+            .unbuilt
+            .iter()
+            .map(|pom| runner.module_selector(pom))
+            .collect::<Vec<_>>();
+        unbuilt.sort();
+        index.set_unbuilt_modules(unbuilt);
         if state.classes_changed {
             index.mark_stale_reactor_outputs();
         }
