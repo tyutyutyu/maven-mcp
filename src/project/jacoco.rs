@@ -47,7 +47,7 @@ pub struct ModuleCoverage {
 #[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[schemars(
-    description = "JaCoCo report state: available, missing (no report), stale (older than the module sources or tests) or invalid (unreadable or malformed)"
+    description = "JaCoCo report state: available, missing (no report), stale (older than a file in the module's target/classes or target/test-classes; a source edit that was not compiled is not detected) or invalid (unreadable or malformed)"
 )]
 pub enum CoverageStatus {
     Available,
