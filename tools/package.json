@@ -9,7 +9,7 @@
   },
   "packageManager": "npm@12.2.3",
   "devDependencies": {
-    "@modelcontextprotocol/inspector": "2.19.0",
+    "@modelcontextprotocol/inspector": "2.20.0",
     "promptfoo": "0.128.0"
   }
 }
